@@ -1,0 +1,495 @@
+"""Strict static inputs, environment resolution and offline validation."""
+
+import codecs
+from collections.abc import Mapping
+import io
+import ipaddress
+import json
+import math
+from pathlib import Path, PureWindowsPath
+import re
+from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
+
+import asyncssh
+from dotenv.parser import parse_stream
+from pydantic import (
+    AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, SecretStr,
+    ValidationError, field_validator, model_validator,
+)
+
+from .errors import StartupError
+from .models import (
+    ConfigSnapshot, FilterPolicy, HTTPConfig, Limits, LoggingConfig,
+    ResolvedNode, StateConfig,
+)
+
+
+def _nonblank(value: str) -> str:
+    """Check significant text while preserving its original spelling."""
+    if not value or not value.strip():
+        raise ValueError("nonblank text required")
+    return value
+
+
+def _label(value: str) -> str:
+    """Validate a name/tag without normalization."""
+    if not 1 <= len(value) <= 128 or value != value.strip():
+        raise ValueError("invalid label")
+    return value
+
+
+def _duration(value: object) -> object:
+    """Accept only finite, positive JSON numbers, excluding booleans."""
+    if type(value) not in (int, float) or value <= 0:
+        raise ValueError("positive number required")
+    try:
+        if not math.isfinite(value):
+            raise ValueError("finite number required")
+    except OverflowError:
+        raise ValueError("finite number required") from None
+    return value
+
+
+Nonblank = Annotated[str, AfterValidator(_nonblank)]
+Label = Annotated[str, AfterValidator(_label)]
+Port = Annotated[int, Field(ge=1, le=65535)]
+PositiveInt = Annotated[int, Field(gt=0)]
+Duration = Annotated[float, BeforeValidator(_duration)]
+
+
+class InputModel(BaseModel):
+    """Shared strict settings apply at every input nesting level."""
+
+    model_config = ConfigDict(
+        strict=True, extra="forbid", hide_input_in_errors=True,
+        validate_default=True,
+    )
+
+
+class SecretSpec(InputModel):
+    """A whole secret source; exactly one non-null source must appear."""
+
+    value: SecretStr | None = Field(default=None, repr=False)
+    env: str | None = Field(default=None, repr=False)
+
+    @model_validator(mode="before")
+    @classmethod
+    def source(cls, data: Any) -> Any:
+        """Require one actual source, independently of internal defaults."""
+        if isinstance(data, dict):
+            sources = set(data) & {"value", "env"}
+            if len(sources) != 1:
+                raise ValueError("one source required")
+            source = next(iter(sources))
+            value = data[source]
+            if type(value) is not str or not value:
+                raise ValueError("nonempty source required")
+            if source == "env" and (
+                value != value.strip() or "\x00" in value or "=" in value
+            ):
+                raise ValueError("invalid environment name")
+        return data
+
+
+class Defaults(InputModel):
+    """Only explicitly present fields participate in inheritance."""
+
+    host: Nonblank | None = None
+    port: Port | None = None
+    username: Nonblank | None = None
+    password: SecretSpec | None = Field(default=None, repr=False)
+    private_key: Nonblank | None = Field(default=None, repr=False)
+    passphrase: SecretSpec | None = Field(default=None, repr=False)
+    tags: list[Label] | None = None
+    description: str | None = None
+    os_type: Literal["linux", "windows"] | None = None
+    encoding: Nonblank | None = None
+
+    @model_validator(mode="after")
+    def presence(self) -> "Defaults":
+        """Reject nulls without conflating them with omitted fields."""
+        for name in self.model_fields_set - {
+            "password", "private_key", "passphrase", "os_type",
+        }:
+            if getattr(self, name) is None:
+                raise ValueError("field cannot be null")
+        return self
+
+    @field_validator("tags")
+    @classmethod
+    def unique_tags(cls, value: list[str] | None) -> list[str] | None:
+        """Reject duplicate tags even in overridden templates."""
+        if value is not None and len(value) != len(set(value)):
+            raise ValueError("duplicate tags")
+        return value
+
+
+class Node(Defaults):
+    """A named leaf; group membership comes only from its container."""
+
+    name: Label
+
+
+class Group(InputModel):
+    """A single, non-nesting group with its own independent defaults."""
+
+    name: Label
+    defaults: Defaults = Field(default_factory=Defaults)
+    nodes: list[Node]
+
+
+class HTTPInput(InputModel):
+    """Validate future listener inputs without opening sockets."""
+
+    host: Nonblank = "127.0.0.1"
+    port: Port = 8765
+    allowed_origins: list[str] = Field(default_factory=list)
+
+    @field_validator("allowed_origins")
+    @classmethod
+    def origins(cls, values: list[str]) -> list[str]:
+        """Accept exact absolute HTTP(S) origins with no other URL parts."""
+        for value in values:
+            try:
+                if any(c.isspace() or ord(c) < 32 for c in value):
+                    raise ValueError("invalid origin")
+                url = urlsplit(value)
+                if (
+                    url.scheme not in ("http", "https") or not url.hostname
+                    or url.username is not None or url.password is not None
+                    or url.path or url.query or url.fragment
+                    or any(c in value for c in "*?#\\")
+                    or url.netloc.endswith(":")
+                    or (url.port is not None and not 1 <= url.port <= 65535)
+                ):
+                    raise ValueError("invalid origin")
+                if ":" in url.hostname:
+                    ipaddress.IPv6Address(url.hostname)
+                else:
+                    host = url.hostname.encode("idna").decode("ascii")
+                    if not all(
+                        re.fullmatch(
+                            r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?",
+                            label,
+                        )
+                        for label in host.rstrip(".").split(".")
+                    ):
+                        raise ValueError("invalid origin")
+            except (ValueError, UnicodeError):
+                raise ValueError("invalid origin") from None
+        return values
+
+
+class StateInput(InputModel):
+    """State path is interpreted relative to the configuration file."""
+
+    known_hosts: Nonblank = "./runtime/known_hosts"
+
+
+class LimitsInput(InputModel):
+    """Strict integer capacities and finite positive durations."""
+
+    connect_timeout_s: Duration = 15
+    command_timeout_s: Duration = 60
+    transfer_timeout_s: Duration = 300
+    idle_connection_s: Duration = 300
+    shutdown_grace_s: Duration = 5
+    max_output_bytes: PositiveInt = 1048576
+    max_concurrent_operations: PositiveInt = 16
+    max_operations_per_node: PositiveInt = 4
+
+
+class FilterInput(InputModel):
+    """Regex syntax is checked after structural validation."""
+
+    mode: Literal["blacklist", "whitelist"] = "blacklist"
+    blacklist: list[str] = Field(default_factory=list)
+    whitelist: list[str] = Field(default_factory=list)
+
+
+class LoggingInput(InputModel):
+    """Future file rotation settings and redaction regex sources."""
+
+    path: Nonblank = "./runtime/operations.jsonl"
+    max_bytes: PositiveInt = 10485760
+    backup_count: Annotated[int, Field(ge=0)] = 5
+    redact_patterns: list[str] = Field(default_factory=list)
+
+
+class ConfigInput(InputModel):
+    """Full static configuration schema, including unused defaults."""
+
+    http: HTTPInput = Field(default_factory=HTTPInput)
+    state: StateInput = Field(default_factory=StateInput)
+    limits: LimitsInput = Field(default_factory=LimitsInput)
+    filter: FilterInput = Field(default_factory=FilterInput)
+    logging: LoggingInput = Field(default_factory=LoggingInput)
+    groups: list[Group]
+
+
+def resolve_path(
+    value: str | Path, base: Path, location: tuple[str | int, ...],
+    code: str = "CONFIG_SCHEMA_INVALID", *, follow_symlinks: bool = True,
+) -> Path:
+    """Anchor paths; optionally preserve a link for file-presence checks."""
+    try:
+        text = str(value)
+        windows = PureWindowsPath(text)
+        if (
+            not text or "\x00" in text
+            or (windows.drive and not windows.is_absolute())
+            or (windows.root and not windows.drive)
+        ):
+            raise ValueError("ambiguous path")
+        path = Path(text)
+        path = path if path.is_absolute() else base / path
+        return path.resolve() if follow_symlinks else path
+    except (OSError, ValueError, RuntimeError):
+        raise StartupError(code, location) from None
+
+
+def _read_file(path: Path, code: str, location: tuple = ()) -> bytes:
+    """Read a regular file, suppressing all filesystem exception details."""
+    try:
+        if not path.is_file():
+            raise OSError("regular file required")
+        return path.read_bytes()
+    except (OSError, ValueError):
+        raise StartupError(code, location) from None
+
+
+def _environment(environ: Mapping[str, str]) -> dict[str, str]:
+    """Copy Windows environment names case-insensitively, never values."""
+    return {key.upper(): value for key, value in environ.items()}
+
+
+def load_environment(
+    env_file: Path, *, explicit: bool, environ: Mapping[str, str],
+) -> Mapping[str, str]:
+    """Read only the selected dotenv; do not interpolate or change globals."""
+    environment: dict[str, str] = {}
+    try:
+        try:
+            env_file.stat()
+        except FileNotFoundError:
+            if explicit or env_file.is_symlink():
+                raise StartupError("ENV_FILE_INVALID") from None
+            return _environment(environ)
+        text = _read_file(env_file, "ENV_FILE_INVALID").decode("utf-8")
+        for binding in parse_stream(io.StringIO(text)):
+            if binding.error or (
+                binding.key is not None and binding.value is None
+            ):
+                raise StartupError("ENV_FILE_INVALID")
+            if binding.key is not None:
+                if (
+                    not binding.key or "\x00" in binding.key
+                    or "=" in binding.key
+                ):
+                    raise StartupError("ENV_FILE_INVALID")
+                environment[binding.key.upper()] = binding.value
+    except (OSError, UnicodeError, ValueError):
+        raise StartupError("ENV_FILE_INVALID") from None
+    environment.update(_environment(environ))
+    return environment
+
+
+def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject duplicate object keys before a dict can discard them."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise StartupError("CONFIG_DUPLICATE_KEY")
+        result[key] = value
+    return result
+
+
+def _bad_constant(value: str) -> Any:
+    """Reject nonstandard JSON numeric constants."""
+    raise StartupError("CONFIG_JSON_INVALID")
+
+
+def _finite_float(value: str) -> float:
+    """Reject JSON exponent overflow as well as explicit Infinity."""
+    result = float(value)
+    if not math.isfinite(result):
+        raise StartupError("CONFIG_JSON_INVALID")
+    return result
+
+
+def _read_input(path: Path) -> ConfigInput:
+    """Decode strict JSON and convert validation errors to safe locations."""
+    raw = _read_file(path, "CONFIG_READ_FAILED")
+    try:
+        data = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_pairs,
+            parse_constant=_bad_constant, parse_float=_finite_float,
+        )
+    except (UnicodeError, ValueError, RecursionError):
+        raise StartupError("CONFIG_JSON_INVALID") from None
+    try:
+        return ConfigInput.model_validate(data)
+    except ValidationError as error:
+        first = error.errors(
+            include_input=False, include_context=False, include_url=False,
+        )[0]
+        location = first["loc"]
+        code = (
+            "SECRET_SOURCE_INVALID"
+            if "password" in location or "passphrase" in location
+            else "CONFIG_SCHEMA_INVALID"
+        )
+        raise StartupError(code, location) from None
+
+
+def _secret(
+    spec: SecretSpec | None, environment: Mapping[str, str], location: tuple,
+) -> str | None:
+    """Resolve a validated whole secret source against one environment copy."""
+    if spec is None:
+        return None
+    if spec.value is not None:
+        return spec.value.get_secret_value()
+    value = environment.get(spec.env.upper())
+    if value is None or value == "":
+        raise StartupError("SECRET_REFERENCE_MISSING", location)
+    return value
+
+
+def _explicit(
+    model: Defaults, environment: Mapping[str, str], location: tuple,
+    secrets: set[str],
+) -> dict[str, Any]:
+    """Resolve every declared secret, even if the node later replaces it."""
+    result = {}
+    for name in model.model_fields_set - {"name"}:
+        value = getattr(model, name)
+        if name in ("password", "passphrase"):
+            value = _secret(value, environment, (*location, name))
+            if value is not None:
+                secrets.add(value)
+        result[name] = value
+    return result
+
+
+def _encoding(value: str, location: tuple) -> None:
+    """Check a registered bytes-to-text incremental codec without IO."""
+    try:
+        codec = codecs.lookup(value)
+        if not codec._is_text_encoding or codec.incrementaldecoder is None:
+            raise ValueError("text decoder required")
+        decoder = codec.incrementaldecoder(errors="replace")
+        if not isinstance(decoder.decode(b"", final=False), str):
+            raise ValueError("text decoder required")
+    except (LookupError, ValueError, TypeError, AttributeError):
+        raise StartupError("ENCODING_INVALID", location) from None
+
+
+def _patterns(patterns: list[str], location: tuple) -> None:
+    """Validate all regex sources, including an inactive filter list."""
+    for index, pattern in enumerate(patterns):
+        try:
+            re.compile(pattern)
+        except (re.error, OverflowError, RecursionError):
+            raise StartupError("REGEX_INVALID", (*location, index)) from None
+
+
+def _node(
+    name: str, group: str, values: dict[str, Any], base: Path, location: tuple,
+) -> ResolvedNode:
+    """Validate one complete candidate and freeze offline key material."""
+    if not values.get("host") or not values.get("username"):
+        raise StartupError("CREDENTIALS_INVALID", location)
+    if values["password"] is None and values["private_key"] is None:
+        raise StartupError("CREDENTIALS_INVALID", location)
+    if values["passphrase"] is not None and values["private_key"] is None:
+        raise StartupError("CREDENTIALS_INVALID", location)
+    key_path = None
+    key_bytes = None
+    if values["private_key"] is not None:
+        key_location = (*location, "private_key")
+        key_path = resolve_path(
+            values["private_key"], base, key_location, "KEY_LOAD_FAILED",
+        )
+        key_bytes = _read_file(key_path, "KEY_LOAD_FAILED", key_location)
+        try:
+            asyncssh.import_private_key(key_bytes, values["passphrase"])
+        except (ValueError, TypeError, asyncssh.KeyImportError):
+            raise StartupError("KEY_LOAD_FAILED", key_location) from None
+    _encoding(values["encoding"], (*location, "encoding"))
+    return ResolvedNode(
+        name=name, group=group, host=values["host"], port=values["port"],
+        username=values["username"], tags=tuple(values["tags"]),
+        description=values["description"], os_type=values["os_type"],
+        encoding=values["encoding"], password=values["password"],
+        private_key=key_path, passphrase=values["passphrase"],
+        private_key_bytes=key_bytes,
+    )
+
+
+def load_config(
+    config_path: Path, environ: Mapping[str, str],
+) -> ConfigSnapshot:
+    """Return a complete immutable snapshot without starting a service."""
+    environment = _environment(environ)
+    token = environment.get("SSH_MCP_BEARER_TOKEN")
+    if token is None or not token.strip():
+        raise StartupError("TOKEN_MISSING", ("token",))
+    path = resolve_path(config_path, Path.cwd(), ("config",))
+    config = _read_input(path)
+    base = path.parent
+    secrets = {token}
+    nodes = []
+    groups_seen: set[str] = set()
+    nodes_seen: set[str] = set()
+    for gi, group in enumerate(config.groups):
+        group_location = ("groups", gi)
+        if group.name in groups_seen:
+            raise StartupError(
+                "CONFIG_NAME_DUPLICATE", (*group_location, "name"),
+            )
+        groups_seen.add(group.name)
+        defaults = _explicit(
+            group.defaults, environment, (*group_location, "defaults"),
+            secrets,
+        )
+        for ni, node in enumerate(group.nodes):
+            location = (*group_location, "nodes", ni)
+            if node.name in nodes_seen:
+                raise StartupError(
+                    "CONFIG_NAME_DUPLICATE", (*location, "name"),
+                )
+            nodes_seen.add(node.name)
+            values = {
+                "port": 22, "password": None, "private_key": None,
+                "passphrase": None, "tags": (), "description": "",
+                "os_type": None, "encoding": "utf-8",
+            }
+            values.update(defaults)
+            values.update(_explicit(node, environment, location, secrets))
+            nodes.append(_node(node.name, group.name, values, base, location))
+    _patterns(config.filter.blacklist, ("filter", "blacklist"))
+    _patterns(config.filter.whitelist, ("filter", "whitelist"))
+    _patterns(config.logging.redact_patterns, ("logging", "redact_patterns"))
+    return ConfigSnapshot(
+        http=HTTPConfig(
+            config.http.host, config.http.port,
+            tuple(config.http.allowed_origins),
+        ),
+        state=StateConfig(resolve_path(
+            config.state.known_hosts, base, ("state", "known_hosts"),
+        )),
+        limits=Limits(**config.limits.model_dump()),
+        filter=FilterPolicy(
+            config.filter.mode, tuple(config.filter.blacklist),
+            tuple(config.filter.whitelist),
+        ),
+        logging=LoggingConfig(
+            resolve_path(config.logging.path, base, ("logging", "path")),
+            config.logging.max_bytes, config.logging.backup_count,
+            tuple(config.logging.redact_patterns),
+        ),
+        nodes=tuple(nodes), bearer_token=token,
+        known_secrets=tuple(sorted(secrets, key=lambda s: (-len(s), s))),
+    )

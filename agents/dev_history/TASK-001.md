@@ -93,3 +93,11 @@
 - dist/ssh_mcp_server-0.1.0.tar.gz：SHA256 744E38470DA435BACDA2525B4FAF63E52198CF7ADDE8212FE5C8600CAFCCFDD4。
 - session scratch 中 task001-acceptance- 前缀日志包含 sync、lock、pytest、focused.log/xml、version、build、artifact-smoke、provenance、environment、hashes 和 Git 核验。
 - 本文件保留阶段结论和验收映射；测试/构建产物与临时日志不加入 Git。
+
+## 2026-11-03 13:35 +08:00 — 用户验收确认，合并 main
+
+- 用户明确回复“已验收”，授权完成验收后的合并流程。
+- 从干净工作区切换 main，以 git merge --no-ff task/TASK-001 合并验收提交 8cdab59，无冲突。
+- TASKS.md 状态更新为已完成；更新时间为本地当前日期 2026-11-03，与原日期一致。
+- 业务代码与验收版本一致；沿用最终验收的 368 项通过、构建及新版 wheel 隔离验证证据。本次仅合并与更新流程记录，不重复运行测试或构建。
+- 已通过 git branch -d 删除本地 task/TASK-001；已核验验收提交属于 main 的祖先，除 TASKS.md 与本流程记录外无内容差异，diff --check 通过；未推送远程。

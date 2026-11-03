@@ -11,3 +11,29 @@ wheels/
 
 # artifacts
 dist/
+
+# Local configuration and secrets (examples remain trackable)
+config.json
+config.*.json
+!config.example.json
+!config.*.example.json
+.env
+.env.*
+!.env.example
+secrets/
+runtime/
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+*.pem
+*.key
+*.ppk
+
+# Test caches and local logs
+.pytest_cache/
+.coverage
+htmlcov/
+.ruff_cache/
+*.log
+*.jsonl

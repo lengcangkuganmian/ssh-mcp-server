@@ -44,3 +44,21 @@
 - Git diff（暂存及工作区）空白检查通过；受保护实际配置/秘密/runtime 的 tracked 命中 0；示例和 uv.lock 可跟踪。
 - 辅助诊断：运行环境无 uv_build 是预期隔离构建行为；旧 wheel Generator 差异已通过全新安装消除。均非实现缺陷，无遗留阻塞。
 - 证据日志位于 session scratch，前缀 task001-independent-，包含 sync、lock、pytest、version、build、wheel-install、artifact-smoke、artifact-provenance、check-ignore、tracked、staged。
+
+## 2026-11-03 — 审查发现及修复调度（1/3）
+
+- 执行者：code-reviewer-gccode-61sol-xhigh；一次只读审查完成。
+- 关键问题：cli.py 在加载默认 .env 前通过 Path.resolve 提前解引用；悬空符号链接变为普通缺失目标，默认缺失规则会错误忽略该无效环境文件。设计要求现存无效 .env 安全失败。
+- 无次要问题或优化建议；其余已审查的严格配置、继承/秘密、编码/密钥、快照和脱敏路径未发现有证据的缺陷。
+- 主 agent 加载 debugging-strategies，回到开发中，由 fixer 先复现后修根因、添加 CLI 级回归测试；随后独立 test-runner 复测。
+- 按当前会话一次审查限制，不再扩大或重启审查；以明确的失败复现/修复回归和最新全量验证核实修复。
+
+## 2026-11-03 — 审查问题修复完成
+
+- 执行者：fixer-gccode-61sol-high；主 agent 检查限定的生产 diff（CLI 一处调用、resolve_path 可选参数），其余原路径解析保持默认行为。
+- 根因修复：.env 路径锚定 cwd 后暂不解引用，交由 load_environment 先判断文件/链接存在性；避免将默认悬空链接错误视为可忽略文件缺失。
+- 先只增加 CLI 回归测试，旧实现 1 failed / 7 passed，默认悬空 .env 实际返回 0（预期 2）；修复后 8 passed / 30 deselected，全量 368 passed（2.53s），uv build 通过。
+- 回归覆盖默认与显式悬空链接、普通默认/显式缺失、有效链接读取和环境优先；检查受控错误、无秘密/路径回显、无运行文件和网络入口调用。
+- 限制：Windows 真实 symlink 创建返回 WinError 1314；六个链接用例采用仅作用于指定路径的替身。修复前后 XML 记录该限制，未将替身结果称作真实链接实测。
+- 唯一关键问题已通过失败复现及修复回归闭合，无未处理次要项；不追加审查轮次。下一阶段由独立 test-runner 在当前代码上运行最终验收与新产物验证。
+- 证据：session scratch 中 task001-review1-before.log/xml、task001-review1-focused-final.log/xml、task001-review1-full.log、task001-review1-build.log。

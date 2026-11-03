@@ -230,9 +230,9 @@ class ConfigInput(InputModel):
 
 def resolve_path(
     value: str | Path, base: Path, location: tuple[str | int, ...],
-    code: str = "CONFIG_SCHEMA_INVALID",
+    code: str = "CONFIG_SCHEMA_INVALID", *, follow_symlinks: bool = True,
 ) -> Path:
-    """Anchor relative paths; reject ambiguous Windows roots and drives."""
+    """Anchor paths; optionally preserve a link for file-presence checks."""
     try:
         text = str(value)
         windows = PureWindowsPath(text)
@@ -243,7 +243,8 @@ def resolve_path(
         ):
             raise ValueError("ambiguous path")
         path = Path(text)
-        return (path if path.is_absolute() else base / path).resolve()
+        path = path if path.is_absolute() else base / path
+        return path.resolve() if follow_symlinks else path
     except (OSError, ValueError, RuntimeError):
         raise StartupError(code, location) from None
 

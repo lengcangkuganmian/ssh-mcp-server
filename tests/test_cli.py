@@ -1,5 +1,6 @@
 """CLI contracts: no service, safe failures, metadata and cwd paths."""
 
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -232,3 +233,139 @@ def test_ignore_rules_in_disposable_repository(tmp_path):
     assert result.returncode == 0
     ignored = result.stdout.decode().rstrip("\x00").split("\x00")
     assert set(ignored) == set(paths[:-4])
+
+
+@pytest.fixture
+def env_link(monkeypatch, record_property):
+    """Use real symlinks, or emulate only that path when Windows denies it."""
+    def create(link, target):
+        try:
+            link.symlink_to(target)
+        except OSError as error:
+            if os.name != "nt" or not (
+                isinstance(error, PermissionError)
+                or error.winerror == 1314
+            ):
+                raise
+            record_property("env_link_backend", "targeted Windows substitute")
+            record_property("env_link_creation_winerror", error.winerror)
+            original_stat = Path.stat
+            original_resolve = Path.resolve
+            original_is_symlink = Path.is_symlink
+            original_is_file = Path.is_file
+            original_read_bytes = Path.read_bytes
+
+            def stat(self, *args, **kwargs):
+                return original_stat(
+                    target if self == link else self, *args, **kwargs,
+                )
+
+            def resolve(self, *args, **kwargs):
+                return original_resolve(
+                    target if self == link else self, *args, **kwargs,
+                )
+
+            def is_symlink(self):
+                return self == link or original_is_symlink(self)
+
+            def is_file(self, *args, **kwargs):
+                return original_is_file(
+                    target if self == link else self, *args, **kwargs,
+                )
+
+            def read_bytes(self):
+                return original_read_bytes(target if self == link else self)
+
+            monkeypatch.setattr(Path, "stat", stat)
+            monkeypatch.setattr(Path, "resolve", resolve)
+            monkeypatch.setattr(Path, "is_symlink", is_symlink)
+            monkeypatch.setattr(Path, "is_file", is_file)
+            monkeypatch.setattr(Path, "read_bytes", read_bytes)
+        else:
+            record_property("env_link_backend", "real Windows symlink")
+            assert link.is_symlink()
+        return link
+
+    return create
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_cli_dangling_env_link_rejected(
+    explicit, document, write_config, tmp_path, monkeypatch, capsys, env_link,
+):
+    write_config(document)
+    monkeypatch.setenv("SSH_MCP_BEARER_TOKEN", FAKE_TOKEN)
+    link = env_link(tmp_path / ".env", tmp_path / "TEST_ONLY_MISSING_TARGET")
+    args = ["--env-file", str(link)] if explicit else []
+    before = set(tmp_path.rglob("*"))
+
+    status = cli.run(args)
+
+    output = capsys.readouterr()
+    assert status == 2, (status, output.out, output.err)
+    assert output.out == ""
+    assert "ENV_FILE_INVALID" in output.err
+    assert "TEST_ONLY" not in output.err
+    assert str(tmp_path) not in output.err
+    assert "Traceback" not in output.err
+    assert set(tmp_path.rglob("*")) == before
+    assert not (tmp_path / "runtime").exists()
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_cli_missing_env_path_semantics(
+    explicit, document, write_config, tmp_path, monkeypatch, capsys,
+):
+    write_config(document)
+    monkeypatch.setenv("SSH_MCP_BEARER_TOKEN", FAKE_TOKEN)
+    args = ["--env-file", ".env"] if explicit else []
+    before = set(tmp_path.rglob("*"))
+
+    assert cli.run(args) == (2 if explicit else 0)
+
+    output = capsys.readouterr()
+    if explicit:
+        assert output.out == ""
+        assert "ENV_FILE_INVALID" in output.err
+    else:
+        assert output.out == cli.SUCCESS + "\n"
+        assert output.err == ""
+    assert "TEST_ONLY" not in output.out + output.err
+    assert set(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("process_token", [None, FAKE_TOKEN])
+def test_cli_valid_env_link_and_environment_priority(
+    explicit, process_token, document, write_config, tmp_path,
+    monkeypatch, capsys, env_link,
+):
+    write_config(document)
+    target = tmp_path / "TEST_ONLY_ENV_TARGET"
+    target.write_text(
+        "SSH_MCP_BEARER_TOKEN=TEST_ONLY_FILE_TOKEN\n", encoding="utf-8",
+    )
+    link = env_link(tmp_path / ".env", target)
+    if process_token is not None:
+        monkeypatch.setenv("SSH_MCP_BEARER_TOKEN", process_token)
+    original_prepare = app.prepare
+    snapshots = []
+
+    def prepare(*args, **kwargs):
+        snapshot = original_prepare(*args, **kwargs)
+        snapshots.append(snapshot)
+        return snapshot
+
+    monkeypatch.setattr(app, "prepare", prepare)
+    args = ["--env-file", str(link)] if explicit else []
+    before = set(tmp_path.rglob("*"))
+
+    assert cli.run(args) == 0
+
+    output = capsys.readouterr()
+    assert output.out == cli.SUCCESS + "\n"
+    assert output.err == ""
+    expected = process_token or "TEST_ONLY_FILE_TOKEN"
+    assert snapshots[0].bearer_token == expected
+    assert "TEST_ONLY" not in output.out
+    assert set(tmp_path.rglob("*")) == before

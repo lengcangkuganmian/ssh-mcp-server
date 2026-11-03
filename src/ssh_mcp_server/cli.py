@@ -58,6 +58,7 @@ def run(argv: Sequence[str] | None = None) -> int:
         env_file = resolve_path(
             args.env_file if args.env_file is not None else ".env",
             cwd, ("env_file",), "CLI_INVALID",
+            follow_symlinks=False,
         )
         prepare(
             config, env_file, env_file_explicit=args.env_file is not None,

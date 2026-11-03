@@ -62,3 +62,34 @@
 - 限制：Windows 真实 symlink 创建返回 WinError 1314；六个链接用例采用仅作用于指定路径的替身。修复前后 XML 记录该限制，未将替身结果称作真实链接实测。
 - 唯一关键问题已通过失败复现及修复回归闭合，无未处理次要项；不追加审查轮次。下一阶段由独立 test-runner 在当前代码上运行最终验收与新产物验证。
 - 证据：session scratch 中 task001-review1-before.log/xml、task001-review1-focused-final.log/xml、task001-review1-full.log、task001-review1-build.log。
+
+## 2026-11-03 — 最终技术验收通过，待用户确认
+
+- 执行者：test-runner-gccode-61sol-medium；验收代码提交 838a613，分支 task/TASK-001。主 agent 仅整理与核对证据，未自行运行测试或构建。
+- 最新命令：uv sync --locked --python 3.14、uv lock --check --python 3.14、uv run --locked python -m pytest、uv run --locked ssh-mcp-server --version、uv build；全部 exitCode 0。
+- 全量 368 passed / 0 failed，2.54s；新增 CLI 回归独立 8 passed / 30 deselected，0.30s。唯一审查问题的旧代码失败及新代码通过日志/XML 已核对。
+- 环境：Windows Python 3.14.8、uv 0.13.0；mcp 1.30.0、asyncssh 2.24.1、bcrypt 5.0.0、pydantic 2.14.2、python-dotenv 1.2.4、pytest 9.2.0。入口输出 ssh-mcp-server 0.1.0。
+- 新构建生成 sdist 并从其构建 wheel；按锁约束在 scratch 新建 task001-acceptance-wheel-venv 安装本次 wheel。33 个安装包与锁版本不匹配 0；9 个 wheel 文件与安装字节一致，导入位于新 venv 的 site-packages。
+- 从 scratch cwd 运行原产物 smoke，新版依赖 API/asyncio 清理、安装元数据、真实入口、配置成功与安全失败均通过；未使用旧安装结果替代新产物。
+
+### 逐条验收核对
+
+| 验收项 | 结果 | 当前证据 |
+| --- | --- | --- |
+| 1. Windows Python 3.14 运行、依赖/锁、导入异步、入口与 0.1.0 | 通过 | 最新 locked sync/check、tests/test_dependency_smoke.py、版本命令、新构建和源码外新 wheel 安装/smoke |
+| 2. 组内 defaults、出现/省略、列表/null、重名/重复键/未知字段/类型、无效拒启动 | 通过 | test_config_input.py 与 test_config_resolution.py 中完整严格输入/继承矩阵；test_cli.py 非零安全失败与网络阻断 |
+| 3. value/env 凭据、组合、密钥和配置相对路径、encoding、错误脱敏 | 通过 | SecretSpec、引用/组合、临时生成加密/未加密密钥、路径/冻结、文本 encoding 与 sentinel 失败测试 |
+| 4. Token 环境/.env、环境优先/空值覆盖、CLI 路径和缺失语义 | 通过 | Token、dotenv 严格解析/禁插值、cwd/父目录不搜索、默认/显式缺失、CLI 链接回归；真实链接权限限制见下 |
+| 5. 实际文件保护、占位示例、隔离假凭据、配置失败不监听 | 通过 | conftest 隔离/阻断网络/临时密钥、示例替换加载、实际 Git check-ignore/tracked 核验与无新增运行文件断言 |
+
+- Git：工作区与 index 的 diff --check 均通过；31 个 tracked 路径中实际配置/秘密/runtime 命中 0；实际配置/env/密钥/日志被忽略，示例和 uv.lock 可跟踪且已 tracked。
+- 已知验证限制：Windows 创建真实符号链接返回 WinError 1314，六个链接用例用限定路径替身；独立 focused XML 明确记录。CLI 传递路径身份和 loader 分支已核验，真实 Windows symlink 文件系统行为仍待有权限环境验证；不构成本次配置骨架阻塞。
+- 任务边界：当前 CLI 完整校验后明确提示 HTTP MCP 尚未实现并退出；HTTP/SSH、日志/状态实际服务由后续任务交付，本次不声称完成这些集成。
+- 无未解决技术阻塞；TASKS.md 维持待验收。按 AGENTS.md 第 226 行，等待用户确认后才合并 main、删除任务分支并标记已完成；未推送。
+
+### 最终产物与证据
+
+- dist/ssh_mcp_server-0.1.0-py3-none-any.whl：SHA256 1D3B926499BE6545C4D33A7AAEF48D3176D67CC3C811D54F92FF7A33644CBBED。
+- dist/ssh_mcp_server-0.1.0.tar.gz：SHA256 744E38470DA435BACDA2525B4FAF63E52198CF7ADDE8212FE5C8600CAFCCFDD4。
+- session scratch 中 task001-acceptance- 前缀日志包含 sync、lock、pytest、focused.log/xml、version、build、artifact-smoke、provenance、environment、hashes 和 Git 核验。
+- 本文件保留阶段结论和验收映射；测试/构建产物与临时日志不加入 Git。

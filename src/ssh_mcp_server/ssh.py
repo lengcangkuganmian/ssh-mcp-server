@@ -121,6 +121,24 @@ class AsyncSSHSessionLease:
     def connection(self) -> asyncssh.SSHClientConnection:
         return self._handle.connection
 
+    async def open_exec(self, command: str):
+        """Open one exec channel; uncertain ownership retires its generation."""
+        try:
+            process = await self._handle.connection.create_process(
+                command, encoding=None, request_pty=False,
+            )
+            process.stdin.write_eof()
+            return process
+        except BaseException:
+            _, cancelled = await _settle(asyncio.create_task(self.invalidate()))
+            if cancelled:
+                raise asyncio.CancelledError
+            raise
+
+    async def invalidate(self) -> None:
+        async with self._manager._lock:
+            self._manager._retire(self._entry, self._handle, block=False, abort=True)
+
     async def aclose(self) -> None:
         """Release once, even when cleanup is called after forced shutdown."""
         _, cancelled = await _settle(asyncio.create_task(self._manager._release(self)))

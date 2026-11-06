@@ -45,7 +45,7 @@ class _SSHNetworkPolicy:
         if host != "127.0.0.1" or type(port) is not int:
             raise AssertionError("numeric fixture loopback required")
         if bind:
-            if not self.listener.get() or port != 0:
+            if not self.listener.get() or (port != 0 and (host, port) not in self.endpoints):
                 raise AssertionError("only fixture may bind an ephemeral listener")
         elif (host, port) not in self.endpoints:
             raise AssertionError("endpoint is not owned by this fixture")
@@ -83,9 +83,7 @@ def isolated(tmp_path, monkeypatch, request):
     http = request.node.get_closest_marker("http_integration")
     ssh = request.node.get_closest_marker("ssh_integration")
     runtime = request.node.get_closest_marker("async_runtime")
-    if ssh and http:
-        raise AssertionError("SSH and HTTP test permissions must stay separate")
-    if http:
+    if http and not ssh:
         class LoopbackSocket(original_socket):
             def _local(self, address):
                 if not isinstance(address, tuple) or address[0] not in {"127.0.0.1", "::1", "localhost"}:
@@ -104,7 +102,8 @@ def isolated(tmp_path, monkeypatch, request):
                 return super().connect_ex(address)
         monkeypatch.setattr(socket, "socket", LoopbackSocket)
         return
-    monkeypatch.setattr(Server, "run", forbidden)
+    if not http:
+        monkeypatch.setattr(Server, "run", forbidden)
     policy = _SSHNetworkPolicy(original_connect, original_listen) if ssh else None
     original_bind = original_socket.bind
     original_sock_connect = original_socket.connect
@@ -189,7 +188,8 @@ def ssh_service(isolated):
 
     @asynccontextmanager
     async def running(*, host_key=None, user_key=None, password=FAKE_PASSWORD,
-                      accept_key=True, none_auth=False, auth_gate=None, blackhole=False):
+                      accept_key=True, none_auth=False, auth_gate=None, blackhole=False,
+                      process_factory=None):
         host_key = host_key or asyncssh.generate_private_key("ssh-ed25519")
         connections, methods, users, handlers = [], [], [], set()
         auth_entered = asyncio.Event()
@@ -242,7 +242,7 @@ def ssh_service(isolated):
             else:
                 listener = await asyncssh.listen(
                     "127.0.0.1", 0, config=None, server_factory=TestServer,
-                    server_host_keys=[host_key],
+                    server_host_keys=[host_key], process_factory=process_factory,
                 )
                 port = listener.get_port()
         finally:
@@ -324,7 +324,7 @@ def keys(tmp_path):
 
 
 @pytest.fixture
-def http_service(load, document, tmp_path, monkeypatch):
+def http_service(load, document, tmp_path, monkeypatch, isolated):
     """Run the production lifecycle on loopback; no health or shutdown route."""
     import asyncio
     from contextlib import asynccontextmanager
@@ -338,9 +338,17 @@ def http_service(load, document, tmp_path, monkeypatch):
         nonlocal run_number
         run_number += 1
         snapshot = load(document if config is None else config)
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
+        policy = isolated if isinstance(isolated, _SSHNetworkPolicy) else None
+        token = policy.listener.set(True) if policy else None
+        try:
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            if policy:
+                policy.endpoints.add(("127.0.0.1", port))
+        finally:
+            if policy:
+                policy.listener.reset(token)
         snapshot = replace(
             snapshot,
             http=replace(snapshot.http, host="127.0.0.1", port=port, allowed_origins=origins),
@@ -363,7 +371,12 @@ def http_service(load, document, tmp_path, monkeypatch):
 
         with monkeypatch.context() as patch:
             patch.setattr(app, "_Server", ObservedServer)
-            task = asyncio.create_task(app.serve(snapshot))
+            token = policy.listener.set(True) if policy else None
+            try:
+                task = asyncio.create_task(app.serve(snapshot))
+            finally:
+                if policy:
+                    policy.listener.reset(token)
             waiter = asyncio.create_task(ready.wait())
             try:
                 done, _ = await asyncio.wait((task, waiter), timeout=5, return_when=asyncio.FIRST_COMPLETED)
@@ -384,4 +397,6 @@ def http_service(load, document, tmp_path, monkeypatch):
                 await asyncio.wait_for(task, timeout=5)
                 assert not servers or not servers[0].runner._active
                 assert not servers or not servers[0].runner.sessions._tasks
+                if policy:
+                    policy.endpoints.remove(("127.0.0.1", port))
     return running

@@ -19,9 +19,12 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ssh_mcp_server.ports import AuditSink
 from ssh_mcp_server.catalog import Catalog
+from ssh_mcp_server.commands import CommandService, CommandState
+from ssh_mcp_server.policy import CompiledCommandPolicy
 from ssh_mcp_server.errors import OperationError, public_message
 from ssh_mcp_server.models import (
-    ConfigSnapshot, ListNodesData, ListNodesInput, SecurityRecord, ToolResult,
+    CommandData, ConfigSnapshot, ExecuteCommandInput, ListNodesData, ListNodesInput,
+    SecurityRecord, ToolResult,
 )
 from ssh_mcp_server.operations import OperationOutcome, OperationRunner
 
@@ -63,6 +66,10 @@ class McpAdapter:
         self.server = Server("ssh-mcp-server", version=version("ssh-mcp-server"))
         self.catalog = catalog
         self.runner = runner
+        self.snapshot = snapshot
+        policy = CompiledCommandPolicy.from_config(snapshot.filter)
+        self.commands = (CommandService(catalog, runner.sessions, snapshot.limits, policy, runner)
+                         if runner.sessions is not None else None)
         self.tool = types.Tool(
             name="list_nodes", description="列出配置节点并按精确条件筛选。",
             inputSchema=_tool_schema(),
@@ -70,6 +77,15 @@ class McpAdapter:
             annotations=types.ToolAnnotations(
                 readOnlyHint=True, destructiveHint=False, openWorldHint=False,
             ),
+        )
+        self.command_tool = types.Tool(
+            name="execute_command", description="同步执行节点默认 shell 命令。",
+            inputSchema={"type": "object", "additionalProperties": False,
+                         "required": ["name", "command"], "properties": {
+                             "name": {"type": "string", "minLength": 1, "maxLength": 128},
+                             "command": {"type": "string", "minLength": 1},
+                         }},
+            outputSchema=ToolResult[CommandData].model_json_schema(),
         )
         self.server.request_handlers[types.ListToolsRequest] = self._list_tools
         self.server.request_handlers[types.CallToolRequest] = self._call_tool
@@ -112,13 +128,13 @@ class McpAdapter:
         )
 
     async def _list_tools(self, request: types.ListToolsRequest) -> types.ServerResult:
-        return types.ServerResult(types.ListToolsResult(tools=[self.tool]))
+        return types.ServerResult(types.ListToolsResult(tools=[self.tool, self.command_tool]))
 
     async def _call_tool(self, request: types.CallToolRequest) -> types.ServerResult:
         params = request.params
         name = params.name
         args = params.arguments
-        tool_name = "list_nodes" if name == "list_nodes" else "unknown"
+        tool_name = name if name in {"list_nodes", "execute_command"} else "unknown"
         safe_inputs: dict[str, object] = {}
         if tool_name == "list_nodes" and isinstance(args, dict):
             for key in ("name", "group", "tags"):
@@ -129,9 +145,29 @@ class McpAdapter:
                 except ValidationError:
                     continue
                 safe_inputs[key] = args[key]
+        if tool_name == "execute_command" and isinstance(args, dict):
+            try:
+                ListNodesInput.model_validate({"name": args.get("name")})
+                safe_inputs["name"] = args["name"]
+            except (ValidationError, KeyError):
+                pass
+            command = args.get("command")
+            if type(command) is str and command:
+                safe_inputs["command"] = command
+        state = CommandState(self.snapshot.limits.max_output_bytes)
 
-        async def invoke(_: Any) -> OperationOutcome[ListNodesData]:
-            if name != "list_nodes" or params.model_extra or params.task is not None:
+        async def invoke(context: Any) -> OperationOutcome:
+            if params.model_extra or params.task is not None:
+                raise OperationError("INVALID_ARGUMENT")
+            if name == "execute_command":
+                try:
+                    command_input = ExecuteCommandInput.model_validate(args)
+                except ValidationError:
+                    raise OperationError("INVALID_ARGUMENT") from None
+                if self.commands is None:
+                    raise OperationError("INTERNAL_ERROR")
+                return await self.commands.execute(command_input.name, command_input.command, context, state)
+            if name != "list_nodes":
                 raise OperationError("INVALID_ARGUMENT")
             try:
                 filters = ListNodesInput.model_validate({} if args is None else args)
@@ -143,10 +179,16 @@ class McpAdapter:
             return OperationOutcome(data=result)
 
         envelope = await self.runner.run(
-            tool_name, "list", safe_inputs, invoke,
+            tool_name, "execute" if tool_name == "execute_command" else "list", safe_inputs, invoke,
+            node_name=safe_inputs.get("name") if tool_name == "execute_command" else None,
+            timeout_s=self.snapshot.limits.command_timeout_s if tool_name == "execute_command" else None,
+            on_timeout=(lambda context: state.result(context, code=(
+                "OUTPUT_LIMIT_EXCEEDED" if state.limit_confirmed else "OPERATION_TIMEOUT")))
+            if tool_name == "execute_command" else None,
         )
         try:
-            envelope = ToolResult[ListNodesData].model_validate(envelope.model_dump())
+            result_type = ToolResult[CommandData] if tool_name == "execute_command" else ToolResult[ListNodesData]
+            envelope = result_type.model_validate(envelope.model_dump())
             payload = envelope.model_dump(mode="json", exclude_none=False)
             text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
             result = types.CallToolResult(

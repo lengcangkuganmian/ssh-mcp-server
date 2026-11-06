@@ -144,7 +144,7 @@ class JsonlAuditSink:
                 safe = self._sanitize(record)
                 line = (json.dumps(
                     safe, ensure_ascii=False, allow_nan=False, separators=(",", ":"),
-                ) + "\n").encode("utf-8")
+                ) + "\n").encode("utf-8", errors="backslashreplace")
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 if self.path.exists():
                     with self.path.open("rb") as current:

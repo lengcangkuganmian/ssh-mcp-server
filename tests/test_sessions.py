@@ -623,3 +623,186 @@ def test_S5_disconnect_before_old_waiter_leaves_flight_reconnects(load, monkeypa
             await new_ctx.cleanup.aclose()
             assert s.manager._global._value == entry.quota._value == 2
     asyncio.run(scenario())
+
+
+async def command_call(s, command="command", timeout=0.1, limit=100, runner=None):
+    from ssh_mcp_server.commands import CommandService, CommandState
+    from ssh_mcp_server.policy import CompiledCommandPolicy
+    from test_commands import Sink
+    runner = runner or OperationRunner(Sink(), sessions=s.manager)
+    state = CommandState(limit)
+    service = CommandService(Catalog(s.snapshot.nodes), s.manager, s.snapshot.limits,
+                             CompiledCommandPolicy.from_config(s.snapshot.filter), runner)
+    async def invoke(ctx):
+        return await service.execute("node", command, ctx, state)
+    return await runner.run("execute_command", "execute", {}, invoke, node_name="node",
+                            timeout_s=timeout,
+                            on_timeout=lambda ctx: state.result(ctx, code="OPERATION_TIMEOUT"))
+
+
+def test_command_real_manager_queue_and_shared_connect_deadlines(load, monkeypatch):
+    async def scenario():
+        async with setup(load, monkeypatch, global_slots=2, node_slots=2) as s:
+            s.connector.gate = asyncio.Event()
+            long_ctx = context()
+            first = asyncio.create_task(s.manager.acquire("node", long_ctx))
+            await s.connector.entered.get()
+            result = await command_call(s, timeout=0.05)
+            assert result.error.code == "OPERATION_TIMEOUT" and result.data.stdout == ""
+            assert len(s.connector.calls) == 1 and not first.done()
+            assert s.manager._global._value == s.manager._entries["node"].quota._value == 1
+            s.connector.gate.set()
+            lease = await first
+            held_ctx = context()
+            await s.manager.acquire("node", held_ctx)
+            result = await command_call(s, timeout=0.05)
+            assert result.error.code == "OPERATION_TIMEOUT" and result.data.stdout == ""
+            assert len(s.connector.calls) == 1
+            await held_ctx.cleanup.aclose()
+            await long_ctx.cleanup.aclose()
+            assert s.manager._global._value == s.manager._entries["node"].quota._value == 2
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_command_half_open_exec_invalidates_and_reconnects(load, monkeypatch, cancel):
+    async def scenario():
+        async with setup(load, monkeypatch, global_slots=1, node_slots=1) as s:
+            ctx = context()
+            lease = await s.manager.acquire("node", ctx)
+            connection = lease.connection
+            await ctx.cleanup.aclose()
+            entered = asyncio.Event()
+            sent = []
+            async def half_open(command, **kwargs):
+                sent.append(command)
+                entered.set()
+                await asyncio.Event().wait()
+            connection.create_process = half_open
+            task = asyncio.create_task(command_call(s, command="raw exec", timeout=2 if cancel else 0.05))
+            await entered.wait()
+            if cancel:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                result = await task
+                assert result.error.code == "OPERATION_TIMEOUT" and result.data.stdout == ""
+            assert sent == ["raw exec"]
+            assert s.manager._entries["node"].handle is None
+            assert s.manager._global._value == s.manager._entries["node"].quota._value == 1
+            new_ctx = context()
+            new = await s.manager.acquire("node", new_ctx)
+            assert new.connection is not connection and len(s.connector.calls) == 2
+            await new_ctx.cleanup.aclose()
+    asyncio.run(scenario())
+
+
+def test_invalidate_old_generation_does_not_retire_new_generation(load, monkeypatch):
+    async def scenario():
+        async with setup(load, monkeypatch) as s:
+            old_ctx, new_ctx = context(), context()
+            old = await s.manager.acquire("node", old_ctx)
+            old.connection.observer.connection_lost(None)
+            new = await s.manager.acquire("node", new_ctx)
+            await asyncio.gather(old.invalidate(), old.invalidate())
+            assert s.manager._entries["node"].handle is new._handle
+            assert not new.connection.is_closed() and len(s.connector.calls) == 2
+            await old_ctx.cleanup.aclose()
+            await new_ctx.cleanup.aclose()
+    asyncio.run(scenario())
+
+
+def test_command_stubborn_reader_released_by_connection_abort(load, monkeypatch):
+    from test_commands import Channel, Stream
+    async def scenario():
+        async with setup(load, monkeypatch, global_slots=1, node_slots=1) as s:
+            ctx = context()
+            lease = await s.manager.acquire("node", ctx)
+            conn = lease.connection
+            await ctx.cleanup.aclose()
+            entered, aborted, exited = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            class Reader:
+                async def read(self, size):
+                    entered.set()
+                    try:
+                        try:
+                            await aborted.wait()
+                        except asyncio.CancelledError:
+                            await aborted.wait()
+                        return b""
+                    finally:
+                        exited.set()
+            original_abort = conn.abort
+            def abort():
+                original_abort()
+                aborted.set()
+            conn.abort = abort
+            channel = Channel()
+            channel.stdout, channel.stderr = Reader(), Stream(())
+            channel.stdin = SimpleNamespace(write_eof=lambda: None)
+            async def open_exec(command, **kwargs):
+                return channel
+            conn.create_process = open_exec
+            from test_commands import Sink
+            runner = OperationRunner(Sink(), sessions=s.manager)
+            start = time.monotonic()
+            task = asyncio.create_task(command_call(s, timeout=0.05, runner=runner))
+            await entered.wait()
+            await asyncio.sleep(0.1)
+            assert not task.done() and task in runner._active
+            closing = asyncio.create_task(runner.aclose(time.monotonic() + 3))
+            await checkpoint()
+            assert not closing.done()
+            result = await task
+            await closing
+            assert not runner._active
+            assert result.error.code == "OPERATION_TIMEOUT"
+            assert time.monotonic() - start >= 1
+            assert aborted.is_set() and exited.is_set() and channel.closed
+            assert not [t for t in asyncio.all_tasks() if t is not asyncio.current_task()
+                        and not t.done() and getattr(t.get_coro(), "__qualname__", "").startswith("CommandState.read")]
+            assert s.manager._global._value == s.manager._entries["node"].quota._value == 1
+    asyncio.run(scenario())
+
+
+def test_open_exec_repeated_cancel_while_invalidate_locked(load, monkeypatch):
+    async def scenario():
+        async with setup(load, monkeypatch, global_slots=1, node_slots=1) as s:
+            ctx = context()
+            lease = await s.manager.acquire("node", ctx)
+            conn = lease.connection
+            entered = asyncio.Event()
+            sent = []
+            async def half_open(command, **kwargs):
+                sent.append(command)
+                entered.set()
+                await asyncio.Event().wait()
+            conn.create_process = half_open
+            task = asyncio.create_task(lease.open_exec("one command"))
+            await entered.wait()
+            await s.manager._lock.acquire()
+            try:
+                task.cancel()
+                await checkpoint()
+                assert s.manager._lock._waiters
+                task.cancel()
+                task.cancel()
+                await checkpoint()
+                assert not task.done()
+            finally:
+                s.manager._lock.release()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await conn.abort_entered.wait()
+            assert conn.closed.is_set() and s.manager._entries["node"].handle is None
+            await ctx.cleanup.aclose()
+            assert s.manager._global._value == s.manager._entries["node"].quota._value == 1
+            fresh_ctx = context()
+            fresh = await s.manager.acquire("node", fresh_ctx)
+            assert fresh.connection is not conn and len(s.connector.calls) == 2
+            assert sent == ["one command"]
+            await fresh_ctx.cleanup.aclose()
+            await checkpoint()
+            assert not [t for t in s.manager._tasks if t is not s.manager._reaper and not t.done()]
+    asyncio.run(scenario())

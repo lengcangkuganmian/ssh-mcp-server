@@ -172,6 +172,37 @@ class ListNodesInput(StrictModel):
         return tuple(_label(item) for item in value) if value is not None else None
 
 
+class ExecuteCommandInput(StrictModel):
+    """Strict command invocation without modifying the command string."""
+
+    name: str
+    command: str
+
+    @field_validator("name")
+    @classmethod
+    def valid_name(cls, value: str) -> str:
+        return _label(value)
+
+    @field_validator("command")
+    @classmethod
+    def nonempty_command(cls, value: str) -> str:
+        if not value:
+            raise ValueError("empty command")
+        return value
+
+
+class CommandData(StrictModel):
+    """Bounded command output and conservative remote-process warning."""
+
+    stdout: str
+    stderr: str
+    exit_code: int | None
+    duration_ms: int
+    timed_out: bool
+    output_limited: bool
+    remote_process_may_continue: bool = True
+
+
 class ListNodesData(StrictModel):
     """List response payload."""
 

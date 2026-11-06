@@ -29,3 +29,32 @@
 - 设计阶段已检查现有 SDK 默认错误回显及 Origin 行为，实施要求覆盖 SDK/ASGI 响应与运行日志的安全边界。
 - 设计阶段未安装依赖、构建、运行测试或连接 SSH 目标；这些由实施与独立测试阶段提供证据。
 - 已提交设计文档；后续由 fixer 按设计实施，test-runner 执行独立验证，不提交实现改动。
+
+## 2026-11-05 08:31 +08:00 — 中断恢复 / 开发中
+
+- 用户要求“继续”；当前 task/TASK-002，最后提交 b42d42e（设计完成），无运行中的旧代理。
+- 已保留上次实施产生的 app/cli/models/errors、audit/catalog/mcp_server/operations/ports、依赖锁和四组新增测试等未提交改动；未将这些改动认定为已验证交付。
+- 由新的 fixer 接续现有工作，补齐实现/README/测试并运行自身验证，再交独立 test-runner 与一次只读审查。
+- 沿用六项标准与已提交设计，不重建设计、不覆盖已有实现，不合并或推送。
+
+## 2026-11-06 08:31 +08:00 — 再次恢复 / 独立实施验证
+
+- 用户再次要求“继续”；上次 fixer 已中断，业务实现与七组新增测试、README 均保留在 task/TASK-002 工作区。
+- 上次完整自测日志 task002-full.log 记录 516 passed（2026-11-05），边界测试 72 passed；随后仍有文件改动，不能作为当前代码最终验证。
+- 不重做设计或扩展实现，直接调度独立 test-runner 对当前代码重新运行锁同步/检查、全量 pytest、入口版本和 uv build。
+- 只有验证失败或审查发现具体缺陷时再由 fixer 定向修复；剩余步骤为一次审查、修复复测及最终验收证据提交。
+
+## 2026-11-06 — 实施阶段独立验证通过 / 审查中
+
+- 执行者：test-runner-gccode-61sol-medium；主 agent 已核对新生成的命令日志、Git 暂存文件清单和 diff 空白检查。
+- 本次当前代码全量 522 passed / 0 failed / 0 errors / 0 skipped，12.44s；6 条警告为既有 CLI record_property 与 JUnit xunit2 的兼容提示，不影响执行。
+- uv sync --locked --python 3.14、uv lock --check --python 3.14、全量 pytest（JUnit）、版本命令、uv build 均 exitCode 0。版本 ssh-mcp-server 0.1.0；Windows 11 x64 / Python 3.14.8 / uv 0.13.0 / MCP 1.30.0 / AsyncSSH 2.24.1 / Starlette 1.10.0 / Uvicorn 0.54.0。
+- 实施文件：app/cli 生命周期、公开 models/errors、catalog、audit、ports、operations、mcp_server；README/显式运行与测试依赖及 uv.lock；七组新增测试及既有 CLI/fixture/依赖 smoke 调整，共 22 个实现文件。
+- 真实本机 TCP 的官方 SDK 测试覆盖 initialize/list_tools/list_nodes/ping/DELETE、各请求认证、Origin 与 session 不能替代认证；默认 127.0.0.1:8765 由配置断言证明，集成使用动态端口。
+- 模型与筛选矩阵证明白名单字段、严格 schema、精确 AND/ALL；HTTP/工具/日志异常注入证明固定错误与秘密隔离。
+- JSONL 测试覆盖秘密/正则、UTF-8 轮转、并发完整行、started/finished、I/O 故障；runner 与真实 HTTP 故障注入证明开始失败不执行、完成失败保真警告且熔断、不重放。
+- 生命周期覆盖正常关闭、取消、绑定及 SDK 启动失败、在途操作先于审计关闭、日志线程落定/句柄释放/端口重绑；仅提供 list_nodes 与 /mcp，无范围外工具或端点。
+- 全部 AsyncSSH connect/listen 始终被测试 fixture 阻断；真实 HTTP socket 限 loopback，无生产目标访问。远端副作用以合成回调证明，不冒充真实 SSH。
+- 构建成功：dist/ssh_mcp_server-0.1.0.tar.gz 和 dist/ssh_mcp_server-0.1.0-py3-none-any.whl；运行产物不入 Git。
+- 证据位于 session scratch：task002-independent-{sync,lock,pytest,version,build,results}.log 和 task002-independent.xml。未发现整项验收缺证。
+- 实施阶段提交后调度一次只读审查，仅处理有依据的本任务缺陷；审查后独立重新运行当前代码的最终构建测试。

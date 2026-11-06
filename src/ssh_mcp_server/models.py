@@ -1,13 +1,23 @@
-"""Deeply immutable startup settings without transport dependencies."""
+"""Immutable configuration and strict public operation models."""
 
+from contextlib import AsyncExitStack
+import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Generic, Literal, TypeVar
+from uuid import UUID
+
+from pydantic import (
+    BaseModel, ConfigDict, field_validator, model_serializer, model_validator,
+)
+
+from ssh_mcp_server.errors import ErrorCode, public_message
 
 
 @dataclass(frozen=True, slots=True)
 class HTTPConfig:
-    """Future HTTP listener settings; no listener is created here."""
+    """Validated listener configuration."""
 
     host: str
     port: int
@@ -16,14 +26,14 @@ class HTTPConfig:
 
 @dataclass(frozen=True, slots=True)
 class StateConfig:
-    """Resolved state location; the path is not opened at this stage."""
+    """Resolved state location."""
 
     known_hosts: Path
 
 
 @dataclass(frozen=True, slots=True)
 class Limits:
-    """Validated operation budgets reserved for later adapters."""
+    """Validated operation budgets."""
 
     connect_timeout_s: float
     command_timeout_s: float
@@ -37,7 +47,7 @@ class Limits:
 
 @dataclass(frozen=True, slots=True)
 class FilterPolicy:
-    """Validated regex source strings, without executing a policy."""
+    """Validated regex sources."""
 
     mode: Literal["blacklist", "whitelist"]
     blacklist: tuple[str, ...]
@@ -46,7 +56,7 @@ class FilterPolicy:
 
 @dataclass(frozen=True, slots=True)
 class LoggingConfig:
-    """Resolved future log settings; no file is created."""
+    """Resolved log settings."""
 
     path: Path
     max_bytes: int
@@ -56,7 +66,7 @@ class LoggingConfig:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class ResolvedNode:
-    """One complete node, including the exact offline-validated key bytes."""
+    """Complete private connection configuration."""
 
     name: str
     group: str
@@ -75,7 +85,7 @@ class ResolvedNode:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class ConfigSnapshot:
-    """Atomic startup result; contains no raw input or mutable containers."""
+    """Atomic startup result."""
 
     http: HTTPConfig
     state: StateConfig
@@ -85,3 +95,181 @@ class ConfigSnapshot:
     nodes: tuple[ResolvedNode, ...]
     bearer_token: str = field(repr=False)
     known_secrets: tuple[str, ...] = field(repr=False)
+
+
+class StrictModel(BaseModel):
+    """Base for immutable public DTOs."""
+
+    model_config = ConfigDict(
+        strict=True, extra="forbid", frozen=True, hide_input_in_errors=True,
+    )
+
+
+def _label(value: str) -> str:
+    if not 1 <= len(value) <= 128 or value != value.strip():
+        raise ValueError("invalid label")
+    return value
+
+
+class PublicNode(StrictModel):
+    """Safe allowlisted projection of a configured node."""
+
+    name: str
+    group: str
+    tags: tuple[str, ...]
+    description: str
+    os_type: Literal["linux", "windows"] | None = None
+
+    @field_validator("name", "group")
+    @classmethod
+    def valid_label(cls, value: str) -> str:
+        return _label(value)
+
+    @field_validator("tags")
+    @classmethod
+    def valid_tags(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(_label(item) for item in value)
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        """Omit only an unset OS hint, retaining all envelope null fields."""
+        value = handler(self)
+        if self.os_type is None:
+            value.pop("os_type", None)
+        return value
+
+
+class ListNodesInput(StrictModel):
+    """Strict filters accepted by the sole public tool."""
+
+    name: str | None = None
+    group: str | None = None
+    tags: tuple[str, ...] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_explicit_null(cls, value: object) -> object:
+        if isinstance(value, dict) and any(
+            key in value and value[key] is None for key in ("name", "group", "tags")
+        ):
+            raise ValueError("null not allowed")
+        return value
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def json_tags(cls, value: object) -> object:
+        """Freeze JSON arrays while rejecting other implicit conversions."""
+        return tuple(value) if type(value) is list else value
+
+    @field_validator("name", "group")
+    @classmethod
+    def valid_label(cls, value: str | None) -> str | None:
+        return _label(value) if value is not None else None
+
+    @field_validator("tags")
+    @classmethod
+    def valid_tags(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        return tuple(_label(item) for item in value) if value is not None else None
+
+
+class ListNodesData(StrictModel):
+    """List response payload."""
+
+    nodes: tuple[PublicNode, ...]
+
+
+class PublicError(StrictModel):
+    """Fixed public error envelope member."""
+
+    code: ErrorCode
+    message: str
+
+    @model_validator(mode="after")
+    def fixed_message(self) -> "PublicError":
+        if self.message != public_message(self.code):
+            raise ValueError("invalid public message")
+        return self
+
+
+T = TypeVar("T")
+
+
+class ToolResult(StrictModel, Generic[T]):
+    """Stable result envelope shared by all tools."""
+
+    ok: bool
+    operation_id: str
+    data: T | None
+    error: PublicError | None
+    audit_warning: bool
+
+    @model_validator(mode="after")
+    def consistent(self) -> "ToolResult[T]":
+        if self.ok != (self.error is None):
+            raise ValueError("inconsistent result")
+        UUID(self.operation_id)
+        return self
+
+
+@dataclass(slots=True)
+class OperationContext:
+    """Per-call timing and cleanup state, never shared between calls."""
+
+    operation_id: str
+    started_at: datetime
+    started_monotonic: float
+    deadline_monotonic: float | None
+    node_name: str | None
+    tool: str
+    operation: str
+    cleanup: AsyncExitStack
+    terminal: bool = False
+
+    def remaining_s(self, now: float | None = None) -> float | None:
+        """Return remaining budget, or None for an unbounded operation."""
+        if self.deadline_monotonic is None:
+            return None
+        current = time.monotonic() if now is None else now
+        return max(0.0, self.deadline_monotonic - current)
+
+
+@dataclass(frozen=True, slots=True)
+class OperationRecord:
+    """Typed audit record payload; serialization is owned by AuditSink."""
+
+    event: Literal["started", "finished"]
+    operation_id: str
+    started_at: str
+    recorded_at: str
+    node_name: str | None
+    tool: str
+    operation: str
+    inputs: dict[str, object]
+    duration_ms: int | None = None
+    success: bool | None = None
+    error_code: str | None = None
+    exit_code: int | None = None
+    partial: bool | None = None
+    files_transferred: int | None = None
+    directories_created: int | None = None
+    bytes_transferred: int | None = None
+    skipped_links: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceRecord:
+    """Fixed startup audit event."""
+
+    recorded_at: str
+    event: Literal["service_started"] = "service_started"
+
+
+@dataclass(frozen=True, slots=True)
+class SecurityRecord:
+    """Fixed rejection category, without headers or request data."""
+
+    event: Literal["http_auth_rejected", "http_origin_rejected"]
+    recorded_at: str
+
+
+AuditRecord = OperationRecord | ServiceRecord | SecurityRecord

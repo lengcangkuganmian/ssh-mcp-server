@@ -54,3 +54,38 @@
 - 红绿证据：旧实现新增用例1 failed（SSH_CONNECT_FAILED）；修复后1 passed；完整test_sessions.py 31 passed；两文件git diff --check通过。
 - 原始日志：scratch/task003-p2-{red,green,sessions}.log。未做第二轮审查，按一次审查限制以定向复现/回归证据收敛具体问题。
 - 本次修复后尚未运行全量/构建，不能沿用先前705项作为最终结论；提交审查修复后由独立runner对新HEAD重新运行五命令、全量及新增竞态回归，逐项核对验收标准。
+
+## 2026-11-06 — 最终技术验收通过，待用户确认
+
+- 执行者：test-runner-gccode-61sol-medium；验证HEAD 939dd13a6595a2cdf1d028e1db46c666efb9dc4e，task/TASK-003。主 agent已核对原始pytest摘要、五条命令result.json及metadata/JUnit统计，不自行运行构建测试或检查业务代码。
+- 重新独立执行五命令全部exitCode0：uv sync --locked --python 3.14；uv lock --check --python 3.14；uv run --locked python -m pytest -q -rs -o junit_family=xunit1 --junitxml=<scratch>/task003-acceptance.xml；uv run --locked ssh-mcp-server --version；uv build。
+- 全量707项：706 passed / 0 failed / 0 errors / 1 skipped / 0 pytest warnings，16.33s；未过滤marker，未重复测试。本次不沿用修复前705项结果。
+- 唯一skip为POSIX flock/0600真实权限条件测试（test_known_hosts.py:1014）；当前Windows下无失败、无挂起、无技术阻塞，sync亦无hardlink警告。
+- 当前测试族：真实SSH21/21、会话31/31、known_hosts121通过+1平台skip、生命周期29/29、operations10/10、HTTP集成27/27；前置配置、公开模型、认证、审计与HTTP安全回归均包含在全量中。
+
+### 六项验收标准核对
+
+| 标准 | 结果 | 当前证据 |
+| --- | --- | --- |
+| 1. 三类认证、认证失败/超时/重连，无隐式本机身份 | 通过 | test_ssh_integration.py:57三类真实认证及冻结私钥，禁止默认key/agent/用户SSH文件；:106认证顺序/拒绝；:264、:341超时/断开重连；test_sessions A3参数检查 |
+| 2. singleflight、等待者取消隔离、失败重试、半连接与租约/回收竞争 | 通过 | test_sessions.py:146、:177、:198、:216、:247、:291、:306、:388；新增:579覆盖旧成功flight未收尾且连接已死时的新调用重连，31项全部通过 |
+| 3. 实际握手、认证后持久化再发布、重启复用、换key及别名拒绝 | 通过 | test_ssh_integration.py:127无效签名/none不落pin；:152认证/提交双屏障；:201重启/同算法和不同算法换key/别名拒绝；:314失败认证不固化信任 |
+| 4. 别名/多端点并发、原子提交、坏状态/写失败、第二写者及保存失败不使用 | 通过（Windows） | test_ssh_integration.py:232、:358并发保存，:179真实认证后replace失败不发布；test_known_hosts.py:205、:298、:372、:481、:581损坏/合并/写故障/原子性/取消；:913、:949、:963真实Windows同进程/跨进程排他及退出释放；POSIX实测未运行 |
+| 5. 全局/节点额度、总截止期/建连限时、空闲回收、取消与退出释放 | 通过 | test_sessions.py:344、:367、:388、:419、:443、:505、:532、:558；test_lifecycle.py:314反序清理与日志保护；test_ssh_integration.py:413真实提交中重复取消仍落定 |
+| 6. 隔离SSH及替身，公开错误/日志不泄露，不连接生产 | 通过 | test_ssh_integration.py:288网络guard自检及:382真实失败结果/JSONL/stderr；test_sessions.py:469底层payload隔离；test_lifecycle.py:314、:363、:371日志/marker隔离；fixture仅注册数字loopback临时端点 |
+
+### 审查P2回归与证据边界
+
+- 新增test_S5_disconnect_before_old_waiter_leaves_flight_reconnects在当前JUnit中执行通过（tests.test_sessions，line578，0.008s，无failure/error/skip）。runner确认gate在旧_leave_flight实际逻辑前，旧flight仍在entry且pending claim未退出；observer.dead=true但is_closed=false时新acquire工厂次数2，新handle在旧等待者/租约收尾后仍开放且保持当前缓存，最终额度完整。具体P2已由红绿及独立当前回归证据解决，未重启第二轮广泛审查。
+- 资源结论限测试明确断言：真实SSH fixture关闭listener及所有接受连接、移除许可；manager关闭后tasks/leases/handles集合为空，再关闭store。未做外部抓包或宣称任意系统故障下的全局资源/网络保证。
+- 未读取生产配置或连接生产节点。loopback AsyncSSH不替代真实Linux/Windows目标兼容证据；该部分仍属TASK-006。Linux/POSIX flock/权限尚未实测，已明确记录，不作为Windows交付阻塞。
+- runner起止均939dd13、工作区干净、git diff --check exit0；Git文件名核查仅有允许跟踪的.env.example/config.example.json，无实际配置/私钥/日志/运行产物被跟踪，产物及代表性运行路径忽略规则生效。
+- 环境Windows11 x64（10.0.26300）/CPython3.14.8/AsyncSSH2.24.1/uv0.13.0；CLI ssh-mcp-server0.1.0。
+
+### 最终产物与原始证据
+
+- dist/ssh_mcp_server-0.1.0-py3-none-any.whl：45004bytes，SHA256 07DC274D8C9708D565C8EED6A05A38C7736C01B007D97B6425BCB5C299506E0D。
+- dist/ssh_mcp_server-0.1.0.tar.gz：39709bytes，SHA256 E00CCFD646506C15DD709E1ED2E1BF707300C25EACCDD03702C64ED14F0677B9。
+- 两产物元数据均确认Name=ssh-mcp-server、Version=0.1.0、Requires-Python>=3.14，未额外做产物隔离安装（TASK-006）。
+- 证据目录：C:\Users\charleskang\.pi-desktop\scratch\9336c88c-d867-419e-bcf7-4b9db881fd6a。文件task003-acceptance-{01-sync,02-lock-check,03-pytest,04-version,05-build}.log及各result.json、task003-acceptance.xml、task003-acceptance-start.log、task003-acceptance-metadata.log；保留之前independent与P2红绿日志。
+- 此后只提交本验收记录，不改业务代码。TASKS.md保持待验收；依项目AGENTS.md验收确认规则，等待用户确认后才合并master并标记已完成。不推送、不部署。

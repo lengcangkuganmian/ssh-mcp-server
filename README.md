@@ -1,6 +1,6 @@
 # ssh-mcp-server 0.1.0
 
-为同机 AI Agent 提供带 Bearer 认证的 HTTP MCP 网关。当前提供 `list_nodes`、同步 `execute_command`、轮转 JSONL 操作日志、SSH 共享会话和 TOFU 主机密钥存储。SFTP/SCP 和节点维护属于后续任务；启动及目录查询不会主动连接 SSH 目标。
+为同机 AI Agent 提供带 Bearer 认证的 HTTP MCP 网关。当前提供 `list_nodes`、同步 `execute_command`、`upload`、`download`、轮转 JSONL 操作日志、SSH 共享会话和 TOFU 主机密钥存储。启动及目录查询不会主动连接 SSH 目标。
 
 ## Windows 环境与运行
 
@@ -74,6 +74,14 @@ asyncio.run(main())
 
 关闭通道或发送终止请求不证明远端进程已经终止；不提供后台任务、查询或停止工具。网关错误使用固定消息，审计不保存输出，脱敏仅作用于日志副本。真实 Linux/Windows SSH 目标的兼容验收留待 TASK-006。
 取消或超限时关闭命令通道；读取任务在清理预算耗尽后仍未退出时，连接代际会被 abort 并等待读取任务收敛，关停也等待已登记的操作。对完全不响应取消且不随连接关闭结束的任意协程或系统调用，不能保证硬实时结束。
+
+## upload 与 download
+
+两工具均接受 `name`、`local_path`、`remote_path`，可选 `protocol`（默认 `sftp`，也可选 `scp`）、`recursive` 和 `overwrite`（均默认 false）。`local_path` 是服务进程所在机器的 Windows 驱动器或 UNC 绝对路径，不是 MCP 客户端机器的路径；远端路径由服务器解释。单文件目标为精确文件名，目录目标为精确目录根，目录须显式设置 `recursive=true`，保留空目录。
+
+默认拒绝覆盖文件；`overwrite=true` 只替换普通文件，目录合并但不转换冲突类型。源链接及 Windows reparse 项跳过并计数，目标链接拒绝；完成文件与新建目录不会在后续失败时回滚。结果和审计包含文件、字节、创建目录、跳过链接及 partial 计数，不包含文件内容。单次总超时包括排队和连接，不自动重试。
+
+SCP 内容使用原生 SCP，目录和提交元数据需要同一 SSH 连接提供 SFTP；缺少协议不会回退。为避免默认 shell 歧义，SCP 路径仅接受字母、数字、中文等字母数字、空格及 `/._-:`，不支持反斜杠和 shell 元字符；不支持的路径返回 `SCP_PATH_UNSUPPORTED`。Windows 目标默认 shell、SCP 中文与空格路径及 SFTP 路径映射尚需真实目标核验；隔离 SSH 测试不代表实机兼容。默认无覆盖发布依赖目标 SFTP 无覆盖 rename 或本地硬链接能力，能力不足会失败。
 
 ## 配置结构与严格校验
 

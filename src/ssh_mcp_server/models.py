@@ -1,6 +1,7 @@
 """Immutable configuration and strict public operation models."""
 
 from contextlib import AsyncExitStack
+import ntpath
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -9,7 +10,7 @@ from typing import Generic, Literal, TypeVar
 from uuid import UUID
 
 from pydantic import (
-    BaseModel, ConfigDict, field_validator, model_serializer, model_validator,
+    BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator,
 )
 
 from ssh_mcp_server.errors import ErrorCode, public_message
@@ -188,6 +189,66 @@ class ExecuteCommandInput(StrictModel):
     def nonempty_command(cls, value: str) -> str:
         if not value:
             raise ValueError("empty command")
+        return value
+
+
+class TransferInput(StrictModel):
+    """Strict transfer request; local paths refer to the server machine."""
+
+    name: str = Field(min_length=1, max_length=128)
+    local_path: str = Field(min_length=1)
+    remote_path: str = Field(min_length=1)
+    protocol: Literal["sftp", "scp"] = "sftp"
+    recursive: bool = False
+    overwrite: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def valid_name(cls, value: str) -> str:
+        return _label(value)
+
+    @field_validator("local_path")
+    @classmethod
+    def valid_local_path(cls, value: str) -> str:
+        drive, tail = ntpath.splitdrive(value)
+        if not value or "\x00" in value or not drive:
+            raise ValueError("absolute Windows path required")
+        if drive.startswith(("\\\\?\\", "\\\\.\\", "//?/", "//./")):
+            raise ValueError("device path not allowed")
+        if drive.startswith(("\\\\", "//")):
+            parts = drive[2:].replace("/", "\\").split("\\")
+            if len(parts) != 2 or not all(parts) or (tail and not tail.startswith(("\\", "/"))):
+                raise ValueError("invalid UNC path")
+        elif (len(drive) != 2 or not drive[0].isascii() or not drive[0].isalpha()
+              or drive[1] != ":" or not tail.startswith(("\\", "/"))):
+            raise ValueError("invalid drive")
+        return value
+
+    @field_validator("remote_path")
+    @classmethod
+    def valid_remote_path(cls, value: str) -> str:
+        if not value or "\x00" in value:
+            raise ValueError("invalid remote path")
+        return value
+
+
+class TransferData(StrictModel):
+    """Committed transfer statistics without file content."""
+
+    direction: Literal["upload", "download"]
+    protocol: Literal["sftp", "scp"]
+    files_transferred: int
+    directories_created: int
+    bytes_transferred: int
+    skipped_links: int
+    partial: bool
+    duration_ms: int
+
+    @field_validator("files_transferred", "directories_created", "bytes_transferred", "skipped_links", "duration_ms")
+    @classmethod
+    def nonnegative(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("negative count")
         return value
 
 

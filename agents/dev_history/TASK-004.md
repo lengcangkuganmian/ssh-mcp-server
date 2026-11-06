@@ -93,3 +93,11 @@
 - 原始证据目录：C:\Users\charleskang\.pi-desktop\scratch\270a0f93-bdcc-4ac3-83cc-bdb85b8601b6；task004-acceptance.xml，以及task004-acceptance-{sync,lock,pytest,version,build}.{stdout,stderr,metadata.json}、git-start/end.txt、environment.txt、artifact-metadata.txt、hashes.txt。保留之前independent和review-fix红绿日志。
 - 仅fixture-owned loopback SSH/HTTP与替身，无生产连接或部署；真实Linux/Windows目标兼容和产物隔离安装仍属TASK-006，未以替身或loopback冒充实机验证。
 - 无剩余已知技术阻塞。后续只提交本验收记录，业务代码保持当前验证版本；TASKS.md保留待验收，按AGENTS.md规则等待用户验收确认后才合并master、删除任务分支并标记已完成。不推送远程。
+
+## 2026-11-06 12:27 +08:00 — 用户验收确认 / 合并 master
+
+- 用户明确指示“完成，合并”，确认TASK-004验收并授权合并到实际主分支master。
+- 合并前工作区干净，任务最终提交00ea9d9；确认master为任务分支祖先，且业务代码、测试、README、pyproject.toml与uv.lock均与最终独立验证提交72c6a33一致。
+- 已切换master，使用git merge --no-ff合并task/TASK-004，合并提交5584f63，无冲突；完整合并树与00ea9d9一致。
+- TASKS.md状态更新为已完成，更新时间保持实际本地日期2026-11-06。本次仅合并和更新流程记录，业务代码保持最终747 passed、1 POSIX条件skip、构建通过的验收版本，未重复运行测试或构建。
+- 收尾删除已合并的本地task/TASK-004分支，核验验收提交祖先关系、业务内容一致性和master工作区干净；不推送远程，不部署。

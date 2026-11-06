@@ -1,7 +1,17 @@
 """Stable startup and public operation errors."""
 
 from collections.abc import Iterable
+from enum import StrEnum
 from typing import Literal, get_args
+
+
+class StartupCode(StrEnum):
+    """Additional stable startup categories for the owned trust state."""
+
+    HOST_KEY_STATE_LOCKED = "HOST_KEY_STATE_LOCKED"
+    HOST_KEY_STATE_STARTUP_FAILED = "HOST_KEY_STATE_STARTUP_FAILED"
+
+
 
 ErrorCode = Literal[
     "INVALID_ARGUMENT", "NODE_NOT_FOUND", "COMMAND_REJECTED",
@@ -20,6 +30,8 @@ _MESSAGES = {
     "TOKEN_INVALID": "服务 Token 不符合 Bearer 格式。",
     "AUDIT_STARTUP_FAILED": "操作日志无法初始化。",
     "HTTP_STARTUP_FAILED": "HTTP 服务无法启动。",
+    "HOST_KEY_STATE_LOCKED": "主机密钥状态已由另一服务实例占用。",
+    "HOST_KEY_STATE_STARTUP_FAILED": "主机密钥状态无法初始化。",
     "CONFIG_READ_FAILED": "配置文件无法读取。",
     "CONFIG_JSON_INVALID": "配置必须是严格 UTF-8 JSON 对象。",
     "CONFIG_DUPLICATE_KEY": "JSON 对象存在重复字段。",

@@ -1,6 +1,6 @@
 # ssh-mcp-server 0.1.0
 
-为同机 AI Agent 提供带 Bearer 认证的 HTTP MCP 网关。当前已实现静态配置、官方 Python MCP SDK Streamable HTTP、唯一工具 `list_nodes` 和轮转 JSONL 操作日志。SSH 会话、命令、SFTP/SCP 和节点维护属于后续任务，当前不会连接 SSH 目标。
+为同机 AI Agent 提供带 Bearer 认证的 HTTP MCP 网关。当前已实现静态配置、官方 Python MCP SDK Streamable HTTP、唯一工具 `list_nodes`、轮转 JSONL 操作日志，以及供后续工具使用的 SSH 共享会话和 TOFU 主机密钥存储。命令、SFTP/SCP 和节点维护属于后续任务；启动及目录查询不会主动连接 SSH 目标。
 
 ## Windows 环境与运行
 
@@ -74,7 +74,7 @@ asyncio.run(main())
 | 全局节 | 支持字段与默认值 |
 | --- | --- |
 | `http` | `host="127.0.0.1"`，`port=8765`（整数 1..65535），`allowed_origins=[]` |
-| `state` | `known_hosts="./runtime/known_hosts"`，当前仅解析，尚不创建 |
+| `state` | `known_hosts="./runtime/known_hosts"`，服务独占的版本化 JSON 主机公钥状态 |
 | `limits` | `connect_timeout_s=15`、`command_timeout_s=60`、`transfer_timeout_s=300`、`idle_connection_s=300`、`shutdown_grace_s=5`（有限且 >0）；`max_output_bytes=1048576`、`max_concurrent_operations=16`、`max_operations_per_node=4`（严格正整数） |
 | `filter` | `mode="blacklist"`（仅 blacklist/whitelist），`blacklist=[]`、`whitelist=[]` |
 | `logging` | `path="./runtime/operations.jsonl"`，`max_bytes=10485760`（严格正整数），`backup_count=5`（严格非负整数），`redact_patterns=[]` |
@@ -110,6 +110,20 @@ password/passphrase 使用 `{"value":"REPLACE_ME_LOCAL_SECRET"}` 或 `{"env":"EX
 
 私钥必须是可读普通文件并能使用最终 passphrase 离线导入，不交互询问。AsyncSSH bcrypt extra 用于加密 OpenSSH 私钥。启动验证同一份 bytes 并冻结，源文件变化不刷新；不证明目标可达或认证成功。
 
+## SSH 会话与主机密钥
+
+会话只使用配置快照中的密码或已导入私钥；同时配置时先尝试公钥，拒绝后才尝试已配置密码。不会读取用户 SSH config、默认私钥、相邻证书或 SSH agent，也不启用 keyboard-interactive、GSS 或 hostbased 认证。none/trivial 认证会被拒绝。私钥源文件在配置加载后被替换或删除，不改变本次服务持有的凭据。
+
+每个节点共享一条连接，并发首次请求合并为一次建连。每个操作取得独立租约，按节点再按全局取得额度；排队、端点协调、握手、认证及保存均计入原操作截止时间。取消某个等待者不影响其他等待者；最后一个等待者退出后关闭无人使用的半连接。最后一个租约归还后才开始计算空闲时间，断开后只由后续调用重建连接，不重放操作。
+
+首次信任来自真实 SSH 握手：验证交换签名、显式凭据认证成功、原子保存主机公钥后才可租用连接。信任按规范化的配置 host 与 port 共享；不同节点名和 username 不隔离信任，同端点别名不能绕过换钥拒绝。同算法或不同算法的主机密钥变化均返回 `HOST_KEY_CHANGED`，不会自动接受新 key。DNS 名与其解析 IP 分别作为配置端点处理。
+
+`state.known_hosts` 是本服务的 UTF-8 JSON（`version: 1`、`pins` 数组；每项仅有 `host`、`port`、`public_key`），不是 OpenSSH known_hosts 文件。不记录用户名、密码、私钥或口令。缺失或零字节文件代表空信任；损坏、重复或未知字段拒绝启动。新 pin 通过同目录临时文件写入、flush/fsync 后原子替换，保存失败返回 `HOST_KEY_STORE_FAILED` 并关闭该连接。
+
+监听前先持有状态路径旁的永久 `.lock` 文件上的 OS 排他锁，第二实例返回 `HOST_KEY_STATE_LOCKED`；状态无法初始化或与日志/轮转文件冲突返回 `HOST_KEY_STATE_STARTUP_FAILED`。即使节点目录为空也持锁。正常退出按 HTTP/操作 → SSH 会话 → 审计 → 状态锁顺序清理；请勿删除 `.lock` 文件来强行解除占用。运行状态应放在普通本地文件系统，不承诺 NFS/SMB 的锁与替换语义。
+
+主机换钥需要管理员停服，独立核验新主机身份，删除状态中对应端点的记录，再重启进行首次信任。删除全部 pins 意味着所有端点重新首次信任。运行中不支持人工修改、热加载或自动迁移；首次信任仍具有通常的首次连接中间人风险。
+
 ## 审计与故障恢复
 
 监听前创建日志目录并写入、flush `service_started`；失败拒绝启动。每次工具调用（包括无效参数和未知工具）有独立 UUID，最多一次 started 和一次 finished 尝试。记录 UTC 时间、节点 name（目录查询为 null）、工具/操作、脱敏输入投影、单调耗时和结果。不记录 HTTP 头/body/session、内部配置、完整 stdout/stderr 或文件内容；安全拒绝仅记录固定分类。
@@ -136,4 +150,4 @@ uv run --locked ssh-mcp-server --version
 uv build
 ```
 
-测试使用临时配置、假凭据、生成密钥及 loopback TCP 官方 SDK 客户端，不连接生产节点；全部 AsyncSSH 网络入口保持阻断。核心 HTTP 测试运行生产 app 生命周期，覆盖认证、Origin、严格参数、SDK 错误脱敏、审计 IO 故障和停止资源释放。构建产物为 dist/ 下的 0.1.0 wheel/sdist。Linux/Windows SSH 目标、TOFU、命令、传输兼容和最终四工具综合验证留后续任务，不以当前替身测试冒充实机证据。
+测试使用临时配置、假凭据、动态生成密钥及 loopback 官方 SDK/SSH 服务，不连接生产节点。SSH 集成测试仅放行 fixture 所有的数值 `127.0.0.1` 临时端口，普通、HTTP-only 和异步替身测试仍禁止 SSH；事件循环公开建连入口与 Windows ConnectEx 路径也受目的端点防护。真实 SSH 覆盖认证、签名、TOFU 保存/重启/换钥及断开；事件屏障替身覆盖共享建连、取消、配额、空闲回收和退出竞态。构建产物为 dist/ 下的 0.1.0 wheel/sdist。Linux/Windows SSH 目标的命令、传输兼容和最终四工具综合验证留后续任务，当前证据不代表实机兼容验收。

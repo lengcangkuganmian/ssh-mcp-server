@@ -193,3 +193,19 @@ def test_cleanup_failure_preserves_actual_outcome(capsys):
         assert sink.events[-1].success
     asyncio.run(scenario())
     assert "DIAGNOSTIC_SENTINEL" not in capsys.readouterr().err
+
+
+def test_session_provider_injection_and_first_shared_shutdown_deadline():
+    class Sessions:
+        def __init__(self):
+            self.deadlines = []
+        def begin_stopping(self, deadline=None):
+            self.deadlines.append(deadline)
+    sessions = Sessions()
+    runner = OperationRunner(Sink(), sessions=sessions)
+    assert runner.sessions is sessions
+    runner.begin_stopping()
+    runner.begin_stopping(100.0)
+    runner.begin_stopping(200.0)
+    assert runner.shutdown_deadline == 100.0
+    assert sessions.deadlines == [None, 100.0, 100.0]

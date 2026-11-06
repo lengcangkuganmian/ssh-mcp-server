@@ -89,3 +89,11 @@
 - 两产物元数据均确认Name=ssh-mcp-server、Version=0.1.0、Requires-Python>=3.14，未额外做产物隔离安装（TASK-006）。
 - 证据目录：C:\Users\charleskang\.pi-desktop\scratch\9336c88c-d867-419e-bcf7-4b9db881fd6a。文件task003-acceptance-{01-sync,02-lock-check,03-pytest,04-version,05-build}.log及各result.json、task003-acceptance.xml、task003-acceptance-start.log、task003-acceptance-metadata.log；保留之前independent与P2红绿日志。
 - 此后只提交本验收记录，不改业务代码。TASKS.md保持待验收；依项目AGENTS.md验收确认规则，等待用户确认后才合并master并标记已完成。不推送、不部署。
+
+## 2026-11-06 10:54 +08:00 — 用户验收确认 / 合并 master
+
+- 用户明确指示“验收合并”，授权完成TASK-003验收收尾并合并实际主分支master。
+- 合并前工作区干净，task/TASK-003最终验收提交e1f3f9b包含全部流程记录；已确认其src/tests/README.md/pyproject.toml/uv.lock与最终测试提交939dd13一致，master为任务分支祖先。
+- 从task/TASK-003切换master，以git merge --no-ff合并，合并提交bf74b28，无冲突；完整合并树与e1f3f9b一致。
+- TASKS.md状态更新为已完成；更新时间保持实际本地日期2026-11-06。此次仅合并及更新流程记录，业务代码保持最终706 passed、1 POSIX条件skip及构建通过的验收版本，未重复运行测试或构建。
+- 收尾删除已合并的本地task/TASK-003分支，核验验收提交祖先关系、业务内容一致性及master工作区干净。不推送远程，不部署。

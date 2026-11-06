@@ -16,6 +16,29 @@ class _OutputLimit(Exception):
     pass
 
 
+class _BomDecoder:
+    """Decode BOM-dependent codecs without guessing missing byte order."""
+
+    def __init__(self, encoding: str) -> None:
+        self.decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+        self.size = 2 if encoding == "utf-16" else 4
+        self.boms = ((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE) if self.size == 2
+                     else (codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE))
+        self.pending = b""
+        self.mode = None
+
+    def decode(self, data: bytes, final: bool = False) -> str:
+        if self.mode is None:
+            self.pending += data
+            if len(self.pending) < self.size and not final:
+                return ""
+            data, self.pending = self.pending, b""
+            self.mode = "decode" if data.startswith(self.boms) else "replace"
+        if self.mode == "replace":
+            return "\ufffd" * len(data)
+        return self.decoder.decode(data, final=final)
+
+
 class CommandState:
     """Per-call output; readers must stop before finalizing or snapshotting."""
 
@@ -27,8 +50,12 @@ class CommandState:
         self.finalized = False
 
     def initialize(self, encoding: str) -> None:
-        factory = codecs.getincrementaldecoder(encoding)
-        self.decoders = [factory(errors="replace"), factory(errors="replace")]
+        canonical = codecs.lookup(encoding).name
+        if canonical in {"utf-16", "utf-32"}:
+            self.decoders = [_BomDecoder(canonical), _BomDecoder(canonical)]
+        else:
+            factory = codecs.getincrementaldecoder(encoding)
+            self.decoders = [factory(errors="replace"), factory(errors="replace")]
 
     async def read(self, stream, index: int) -> None:
         while chunk := await stream.read(16384):

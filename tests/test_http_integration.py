@@ -333,3 +333,40 @@ def test_command_http_schema_and_stable_invalid_arguments(http_service):
                         result = await session.call_tool("execute_command", {"name": "missing", "command": "echo"})
                         assert result.isError and result.structuredContent["error"]["code"] == "NODE_NOT_FOUND"
     asyncio.run(scenario())
+
+
+def test_command_surrogate_audit_does_not_trip_http(http_service, monkeypatch):
+    from ssh_mcp_server.commands import CommandService
+    from ssh_mcp_server.models import CommandData
+    from ssh_mcp_server.operations import OperationOutcome
+
+    async def scenario():
+        sent = []
+        async def execute(self, name, command, context, state):
+            sent.append(command)
+            return OperationOutcome(data=CommandData(stdout="ok", stderr="", exit_code=0,
+                duration_ms=0, timed_out=False, output_limited=False))
+        monkeypatch.setattr(CommandService, "execute", execute)
+        async with http_service() as runtime:
+            async with httpx.AsyncClient(headers=auth(), trust_env=False, timeout=3) as client:
+                async with streamable_http_client(runtime.url, http_client=client) as (read, write, session_id):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        for index, command in enumerate(("中" + chr(0xd800) + FAKE_PASSWORD,
+                                                         "low" + chr(0xdc00) + "\\ud800", "正常命令")):
+                            request = {"jsonrpc": "2.0", "id": index + 20, "method": "tools/call",
+                                       "params": {"name": "execute_command", "arguments": {
+                                           "name": "测试节点", "command": command}}}
+                            response = await client.post(runtime.url, headers={**protocol_headers(session_id()),
+                                "Content-Type": "application/json"}, content=json.dumps(request, ensure_ascii=True))
+                            assert response.status_code == 200
+                            assert response.json()["result"]["structuredContent"]["ok"]
+                        assert sent == ["中" + chr(0xd800) + FAKE_PASSWORD,
+                                        "low" + chr(0xdc00) + "\\ud800", "正常命令"]
+            text = runtime.snapshot.logging.path.read_text(encoding="utf-8")
+            rows = [json.loads(line) for line in text.splitlines()]
+            commands = [row["inputs"]["command"] for row in rows if row.get("tool") == "execute_command"]
+            assert commands == (["中" + chr(0xd800) + "[REDACTED]"] * 2
+                                + ["low" + chr(0xdc00) + "\\ud800"] * 2 + ["正常命令"] * 2)
+            assert FAKE_PASSWORD not in text and "中" in text and "\\ud800" in text
+    asyncio.run(scenario())

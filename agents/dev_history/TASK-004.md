@@ -40,3 +40,22 @@
 - 原始证据：session scratch的task004-independent-{sync,lock,pytest,version,build}.{stdout,stderr,metadata.json}、task004-independent.xml、environment.txt及artifact-metadata.txt。
 - runner逐条核对六项验收：原串策略与配置无效正则、真实exec默认shell/无PTY/EOF、双流各220万字节及合计边界/中文/状态、排队与共享建连/半开超时、故障复用或重建/代际/reader收敛、真实HTTP→SSH→审计与稳定错误/文档均有当前通过证据。
 - 实机Linux/Windows目标兼容仍属TASK-006；未以loopback代替实机。当前无已知技术阻塞；下一步仅一次只读代码审查。
+
+## 2026-11-06 — 一次代码审查完成 / 定向修复
+
+- 执行者：code-reviewer-gccode-61sol-xhigh，只读审查d28ba4b相对master改动，未运行命令。
+- 关键问题1：mcp_server.py:155接收JSON孤立代理字符后，audit.py以ensure_ascii=False编码UTF-8失败并永久熔断审计；需安全JSON转义并验证后续正常操作。
+- 关键问题2：ssh.py:132在open_exec首次取消后等待invalidate锁时再次取消，可中断失效，调用方没有channel补清理；需失效流程抵抗重复取消并落定后再传播。
+- 关键问题3：commands.py:39对合法utf-16编码但无BOM输出，incrementaldecoder的errors=replace仍抛错；需定义一致替换策略，覆盖无BOM和截断输入。
+- 主agent判定三项均为本任务范围内具体缺陷，交原fixer定向修复并补红绿回归；次要问题和优化建议均无。
+- 遵循一次审查限制，不启动第二轮广泛审查；修复后由独立runner核对定向回归并重新执行全量构建测试，再逐项技术验收。
+
+## 2026-11-06 — 审查三项缺陷修复完成 / 待验收
+
+- 执行者：原fixer-gccode-61sol-high，第1次定向修复；没有启动第二轮广泛审查。
+- 审计：JSON序列化与脱敏之后UTF-8 backslashreplace，孤立代理字符转为合法JSON转义；test_command_surrogate_audit_does_not_trip_http覆盖高/低代理字符、字面转义串与后续正常命令，验证不会熔断。
+- 取消：open_exec通过现有_settle等待invalidate落定再传播取消；test_open_exec_repeated_cancel_while_invalidate_locked持有真实manager锁，重复cancel后放锁，验证abort、quota、无重发和新代际正常。
+- 解码：依赖BOM的utf-16/utf-32缺少完整BOM时不猜端序，每个保留字节输出一个替换字符；含BOM保持增量解码。test_utf16_bom_and_malformed_output_replacement与test_bom_codec_replacement_is_per_stream覆盖跨块/截断/合计字节上限/双流；README补充说明。
+- 新回归先在原实现运行：3 failed、4 passed；修复后同组7 passed；相关命令/会话/审计/HTTP/SSH共143 passed；uv build和git diff --check通过。主agent已核对红灯日志，下一步核对绿灯与独立最终验证。
+- 原始证据为session scratch/task004-review-fix-{red,green,related}.log等。修复只涉及本次具体问题，未改动依赖、架构或增加工具。
+- 三项具体缺陷由红绿回归收敛；先前736项结果不再作为修复后的最终结论。提交本次修复后，由独立runner对新HEAD重新运行五命令并核对新增回归和六项验收标准。

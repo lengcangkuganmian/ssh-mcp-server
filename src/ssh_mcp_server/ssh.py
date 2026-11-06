@@ -130,7 +130,9 @@ class AsyncSSHSessionLease:
             process.stdin.write_eof()
             return process
         except BaseException:
-            await self.invalidate()
+            _, cancelled = await _settle(asyncio.create_task(self.invalidate()))
+            if cancelled:
+                raise asyncio.CancelledError
             raise
 
     async def invalidate(self) -> None:

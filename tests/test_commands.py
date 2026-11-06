@@ -264,3 +264,37 @@ def test_policy_applies_to_original_before_session(load, document, mode, blackli
         if not allowed:
             assert result.error.code == "COMMAND_REJECTED" and result.data is None
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("chunks,limit,expected,limited", [
+    ([b"a", b"b"], 10, "\ufffd\ufffd", False),
+    ([b"a"], 10, "\ufffd", False),
+    ([b"\xff", b"\xfeA", b"\x00B", b"\x00"], 10, "AB", False),
+    ([b"\xff\xfeA\x00B"], 10, "A\ufffd", False),
+    ([b"\xff\xfeA\x00B\x00"], 5, "A\ufffd", True),
+])
+def test_utf16_bom_and_malformed_output_replacement(load, document, chunks, limit, expected, limited):
+    async def scenario():
+        snapshot = load(document)
+        snapshot = replace(snapshot, nodes=(replace(snapshot.nodes[0], encoding="utf-16"),))
+        result, _ = await run_command(snapshot, Sessions(Channel(chunks)), limit=limit)
+        assert result.data.stdout == expected
+        assert result.data.stderr == ""
+        assert result.data.output_limited is limited
+        assert result.ok is not limited
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("encoding,chunks,expected", [
+    ("utf-32", [b"a", b"bc", b"d"], "\ufffd" * 4),
+    ("utf-32", [b"\xff\xfe", b"\x00\x00A", b"\x00\x00\x00"], "A"),
+    ("utf-32", [b"\xff\xfe\x00\x00A\x00\x00"], "\ufffd"),
+    ("utf-16-be", [b"\x00A", b"\x00"], "A\ufffd"),
+])
+def test_bom_codec_replacement_is_per_stream(load, document, encoding, chunks, expected):
+    async def scenario():
+        snapshot = load(document)
+        snapshot = replace(snapshot, nodes=(replace(snapshot.nodes[0], encoding=encoding),))
+        result, _ = await run_command(snapshot, Sessions(Channel(chunks, [b"\x00"])), limit=30)
+        assert result.ok and result.data.stdout == expected and result.data.stderr == "\ufffd"
+    asyncio.run(scenario())

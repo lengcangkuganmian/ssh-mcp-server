@@ -764,3 +764,45 @@ def test_command_stubborn_reader_released_by_connection_abort(load, monkeypatch)
                         and not t.done() and getattr(t.get_coro(), "__qualname__", "").startswith("CommandState.read")]
             assert s.manager._global._value == s.manager._entries["node"].quota._value == 1
     asyncio.run(scenario())
+
+
+def test_open_exec_repeated_cancel_while_invalidate_locked(load, monkeypatch):
+    async def scenario():
+        async with setup(load, monkeypatch, global_slots=1, node_slots=1) as s:
+            ctx = context()
+            lease = await s.manager.acquire("node", ctx)
+            conn = lease.connection
+            entered = asyncio.Event()
+            sent = []
+            async def half_open(command, **kwargs):
+                sent.append(command)
+                entered.set()
+                await asyncio.Event().wait()
+            conn.create_process = half_open
+            task = asyncio.create_task(lease.open_exec("one command"))
+            await entered.wait()
+            await s.manager._lock.acquire()
+            try:
+                task.cancel()
+                await checkpoint()
+                assert s.manager._lock._waiters
+                task.cancel()
+                task.cancel()
+                await checkpoint()
+                assert not task.done()
+            finally:
+                s.manager._lock.release()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await conn.abort_entered.wait()
+            assert conn.closed.is_set() and s.manager._entries["node"].handle is None
+            await ctx.cleanup.aclose()
+            assert s.manager._global._value == s.manager._entries["node"].quota._value == 1
+            fresh_ctx = context()
+            fresh = await s.manager.acquire("node", fresh_ctx)
+            assert fresh.connection is not conn and len(s.connector.calls) == 2
+            assert sent == ["one command"]
+            await fresh_ctx.cleanup.aclose()
+            await checkpoint()
+            assert not [t for t in s.manager._tasks if t is not s.manager._reaper and not t.done()]
+    asyncio.run(scenario())

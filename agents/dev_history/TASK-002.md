@@ -67,3 +67,36 @@
 - 审查代理只读未运行测试，测试证据来自独立 runner；最终验收将重新运行当前分支构建与全量测试。
 - 主 agent 补充 Git 交付核验：45 个 tracked 路径中实际 .env/config.json、密钥、runtime 日志和dist产物命中0；完整 diff --check 通过，工作区干净。
 - 按项目流程，技术验收完成后等待用户确认再合并 master；尚未合并、删除任务分支、推送或部署。
+
+## 2026-11-06 — 最终技术验收通过，待用户确认
+
+- 执行者：test-runner-gccode-61sol-medium；验收 HEAD 6911074080ff402c63ff47bb7ee71b7578b02398，task/TASK-002。主 agent 整理证据并核对原始 pytest、退出码和产物哈希日志，未自行执行构建或测试。
+- 最新命令依次为 `uv sync --locked --python 3.14`、`uv lock --check --python 3.14`、`uv run --locked python -m pytest -q -o junit_family=xunit1 --junitxml=<scratch>/task002-acceptance.xml`、`uv run --locked ssh-mcp-server --version`、`uv build`；全部 exitCode 0。
+- 全量 522 passed / 0 failed / 0 errors / 0 skipped，12.12s，无警告；JUnit 保留12条property。未沿用上次516项自测或522项独立实施阶段结果。
+- 环境 Windows 11 x64 / Python 3.14.8 / uv 0.13.0 / MCP 1.30.0 / AsyncSSH 2.24.1 / pytest 9.2.0 / Starlette 1.10.0 / Uvicorn 0.54.0；入口版本 ssh-mcp-server 0.1.0。
+
+### 六项验收标准核对
+
+| 验收项 | 结果 | 本次证据 |
+| --- | --- | --- |
+| 1. 默认地址、真实HTTP官方SDK、所有请求Bearer、无Token不启动 | 通过 | test_http_integration.py 的 official_sdk_real_http_auth_origin_and_lifecycle、default_http_address_configuration、all_methods_require_auth_even_for_unknown_paths；test_config_resolution.py token_required_before_configuration；test_lifecycle.py invalid_token_prevents_audit_and_listener |
+| 2. Origin缺省/精确白名单/非法、无通配CORS、session不替代认证 | 通过 | test_http_integration.py origin_is_exact_for_every_method、empty_origin_list_denies_present_origin、session_never_replaces_token_for_each_protocol_request，以及SDK缺省/允许Origin场景 |
+| 3. 公开字段白名单、精确AND/ALL筛选、空结果、严格schema、错误隔离 | 通过 | test_public_models.py 的 catalog_exact_and_all_matrix、public_node_and_envelope_only_serialize_allowlisted_fields、input_rejects_wrong_types_null_labels_and_connections；test_http_integration.py sdk_protocol_validation_and_business_errors_are_redacted；test_http_security.py 异常投影/转换测试 |
+| 4. JSONL字段、脱敏、轮转、started/finished、不保存输出内容、无效正则拒启动 | 通过 | test_audit.py 的 started_finished_jsonl_rotation_and_secret_redaction、redaction_overlap_protected_markers_and_regex_order、utf8_byte_rotation_boundary_oversized_record_and_backup_order、concurrent_jsonl_rows_never_interleave；test_operations.py 输出隔离；test_lifecycle.py bad_redaction_regex_prevents_audit_and_listener |
+| 5. 启动/开始写入失败拒绝、完成失败保真警告/熔断、不重放 | 通过 | test_lifecycle.py audit_startup_io_failure_rejects_before_listener；test_operations.py started_failure_skips_callback_and_finish_failure_preserves_result、finished_failure_retains_actual_partial_data_without_retry、concurrent_started_calls_finish_but_new_calls_are_refused；test_audit.py io_failure_trips_until_new_instance；真实HTTP http_tool_audit_failure_uses_shared_runner_and_fuses |
+| 6. 资源关闭、工具/HTTP校验及异常脱敏、无范围外接口 | 通过 | test_lifecycle.py 的取消/绑定失败/SDK启动失败/在途操作关闭顺序；test_audit.py 线程写入取消清理；test_operations.py 清理和完成恰好一次；test_http_security.py ASGI/HTTP/SDK错误边界；SDK清单仅list_nodes，HTTP仅/mcp，无stdio桥接或节点维护工具 |
+
+### 本次交付核验与证据边界
+
+- Git diff --check 通过；验收开始和结束工作区均干净，实际配置、.env、密钥和JSONL运行日志未被跟踪。测试服务遗留进程0个，默认8765端口无监听，动态端口有关闭后重绑及无遗留任务断言。
+- 测试fixture无条件阻断AsyncSSH connect/listen，HTTP socket限loopback；使用隔离目录、假凭据与test.example.invalid，未访问生产节点。
+- 默认127.0.0.1:8765通过配置断言；真实官方SDK初始化/list_nodes使用动态loopback端口与/mcp。副作用保真、不重放及输出处理使用合成callback/故障注入，未冒充真实SSH操作。
+- 已构建0.1.0 wheel/sdist；本任务未额外进行产物隔离安装，最终四工具/SSH目标兼容与综合产物验证属于TASK-006。
+- 一次独立审查无关键/次要问题，无遗留技术阻塞。TASKS.md维持待验收；依AGENTS.md:226及:338，用户在验收阶段确认后才合并，实际目标主分支为master，尚未合并、删分支、推送或部署。
+
+### 最终产物与原始证据
+
+- `dist/ssh_mcp_server-0.1.0.tar.gz` SHA256：81875AFEF5B7668172103A0083CDA67A63CBEF9337DE5F367D42A357D8682EA6。
+- `dist/ssh_mcp_server-0.1.0-py3-none-any.whl` SHA256：8CF37613EF6D77DE9C49D41D8E12CD06A630549C5C91BC3880F8694B25217FE4。
+- session scratch：task002-acceptance-{sync,lock,pytest,version,build,exitcodes,diff-check,environment,artifacts,safety}.log及task002-acceptance.xml。
+- 此后仅提交本验收记录，不改业务代码，验收提交与最终提交的业务内容一致。

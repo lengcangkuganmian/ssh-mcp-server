@@ -189,7 +189,8 @@ def ssh_service(isolated):
     @asynccontextmanager
     async def running(*, host_key=None, user_key=None, password=FAKE_PASSWORD,
                       accept_key=True, none_auth=False, auth_gate=None, blackhole=False,
-                      process_factory=None, sftp_factory=None, allow_scp=False):
+                      process_factory=None, sftp_factory=None, allow_scp=False,
+                      password_source=None):
         host_key = host_key or asyncssh.generate_private_key("ssh-ed25519")
         connections, methods, users, handlers = [], [], [], set()
         auth_entered = asyncio.Event()
@@ -212,7 +213,7 @@ def ssh_service(isolated):
                 auth_entered.set()
                 if auth_gate is not None:
                     await auth_gate.wait()
-                return supplied == password
+                return supplied == (password_source() if password_source else password)
 
             def public_key_auth_supported(self):
                 return True
@@ -335,10 +336,17 @@ def http_service(load, document, tmp_path, monkeypatch, isolated):
     run_number = 0
 
     @asynccontextmanager
-    async def running(*, origins=(), config=None):
+    async def running(*, origins=(), config=None, config_path=None, env_file=None,
+                      environ=None, preserve_runtime_paths=False):
         nonlocal run_number
         run_number += 1
-        snapshot = load(document if config is None else config)
+        if config_path is not None:
+            if config is not None or env_file is None:
+                raise ValueError("config_path requires env_file and excludes config")
+            snapshot = app.prepare(config_path, env_file, env_file_explicit=True,
+                                   environ=environment() if environ is None else environ)
+        else:
+            snapshot = load(document if config is None else config)
         policy = isolated if isinstance(isolated, _SSHNetworkPolicy) else None
         token = policy.listener.set(True) if policy else None
         try:
@@ -353,8 +361,8 @@ def http_service(load, document, tmp_path, monkeypatch, isolated):
         snapshot = replace(
             snapshot,
             http=replace(snapshot.http, host="127.0.0.1", port=port, allowed_origins=origins),
-            logging=replace(snapshot.logging, path=tmp_path / "http-operations.jsonl"),
-            state=replace(snapshot.state, known_hosts=tmp_path / f"http-state-{run_number}"),
+            logging=snapshot.logging if preserve_runtime_paths else replace(snapshot.logging, path=tmp_path / "http-operations.jsonl"),
+            state=snapshot.state if preserve_runtime_paths else replace(snapshot.state, known_hosts=tmp_path / f"http-state-{run_number}"),
             limits=replace(snapshot.limits, shutdown_grace_s=0.2),
         )
         ready = asyncio.Event()

@@ -27,6 +27,8 @@ from ssh_mcp_server.models import (
     SecurityRecord, ToolResult,
 )
 from ssh_mcp_server.operations import OperationOutcome, OperationRunner
+from ssh_mcp_server.transfer import TransferService, TransferState
+from ssh_mcp_server.models import TransferInput, TransferData
 
 
 def _fixed_http(status: int) -> bytes:
@@ -70,6 +72,8 @@ class McpAdapter:
         policy = CompiledCommandPolicy.from_config(snapshot.filter)
         self.commands = (CommandService(catalog, runner.sessions, snapshot.limits, policy, runner)
                          if runner.sessions is not None else None)
+        self.transfers = (TransferService(catalog, runner.sessions, runner)
+                          if runner.sessions is not None else None)
         self.tool = types.Tool(
             name="list_nodes", description="列出配置节点并按精确条件筛选。",
             inputSchema=_tool_schema(),
@@ -87,6 +91,11 @@ class McpAdapter:
                          }},
             outputSchema=ToolResult[CommandData].model_json_schema(),
         )
+        self.transfer_tools = [types.Tool(
+            name=direction, description="在服务主机与节点间传输文件。",
+            inputSchema=TransferInput.model_json_schema(),
+            outputSchema=ToolResult[TransferData].model_json_schema(),
+        ) for direction in ("upload", "download")]
         self.server.request_handlers[types.ListToolsRequest] = self._list_tools
         self.server.request_handlers[types.CallToolRequest] = self._call_tool
         for kind, handler in tuple(self.server.request_handlers.items()):
@@ -128,13 +137,13 @@ class McpAdapter:
         )
 
     async def _list_tools(self, request: types.ListToolsRequest) -> types.ServerResult:
-        return types.ServerResult(types.ListToolsResult(tools=[self.tool, self.command_tool]))
+        return types.ServerResult(types.ListToolsResult(tools=[self.tool, self.command_tool, *self.transfer_tools]))
 
     async def _call_tool(self, request: types.CallToolRequest) -> types.ServerResult:
         params = request.params
         name = params.name
         args = params.arguments
-        tool_name = name if name in {"list_nodes", "execute_command"} else "unknown"
+        tool_name = name if name in {"list_nodes", "execute_command", "upload", "download"} else "unknown"
         safe_inputs: dict[str, object] = {}
         if tool_name == "list_nodes" and isinstance(args, dict):
             for key in ("name", "group", "tags"):
@@ -154,11 +163,26 @@ class McpAdapter:
             command = args.get("command")
             if type(command) is str and command:
                 safe_inputs["command"] = command
+        if tool_name in {"upload", "download"} and isinstance(args, dict):
+            for key in ("name", "local_path", "remote_path", "protocol", "recursive", "overwrite"):
+                value = args.get(key)
+                if key in args and ((key in {"recursive", "overwrite"} and type(value) is bool)
+                                    or (key not in {"recursive", "overwrite"} and type(value) is str)):
+                    safe_inputs[key] = value
+        transfer_state = TransferState(tool_name, args.get("protocol", "sftp") if isinstance(args, dict) and args.get("protocol", "sftp") in ("sftp", "scp") else "sftp") if tool_name in {"upload", "download"} else None
         state = CommandState(self.snapshot.limits.max_output_bytes)
 
         async def invoke(context: Any) -> OperationOutcome:
             if params.model_extra or params.task is not None:
                 raise OperationError("INVALID_ARGUMENT")
+            if name in {"upload", "download"}:
+                try:
+                    transfer_input = TransferInput.model_validate(args)
+                except ValidationError:
+                    raise OperationError("INVALID_ARGUMENT") from None
+                if self.transfers is None:
+                    raise OperationError("INTERNAL_ERROR")
+                return await self.transfers.execute(transfer_input, context, transfer_state)
             if name == "execute_command":
                 try:
                     command_input = ExecuteCommandInput.model_validate(args)
@@ -179,15 +203,17 @@ class McpAdapter:
             return OperationOutcome(data=result)
 
         envelope = await self.runner.run(
-            tool_name, "execute" if tool_name == "execute_command" else "list", safe_inputs, invoke,
-            node_name=safe_inputs.get("name") if tool_name == "execute_command" else None,
-            timeout_s=self.snapshot.limits.command_timeout_s if tool_name == "execute_command" else None,
-            on_timeout=(lambda context: state.result(context, code=(
-                "OUTPUT_LIMIT_EXCEEDED" if state.limit_confirmed else "OPERATION_TIMEOUT")))
-            if tool_name == "execute_command" else None,
+            tool_name, "execute" if tool_name == "execute_command" else tool_name if transfer_state else "list", safe_inputs, invoke,
+            node_name=safe_inputs.get("name") if tool_name in {"execute_command", "upload", "download"} else None,
+            timeout_s=(self.snapshot.limits.command_timeout_s if tool_name == "execute_command" else
+                       self.snapshot.limits.transfer_timeout_s if transfer_state else None),
+            on_timeout=((lambda context: transfer_state.result(context, "OPERATION_TIMEOUT")) if transfer_state else
+                        (lambda context: state.result(context, code=("OUTPUT_LIMIT_EXCEEDED" if state.limit_confirmed else "OPERATION_TIMEOUT")))
+                        if tool_name == "execute_command" else None),
+            on_cancel=(lambda context, code: transfer_state.result(context, code)) if transfer_state else None,
         )
         try:
-            result_type = ToolResult[CommandData] if tool_name == "execute_command" else ToolResult[ListNodesData]
+            result_type = (ToolResult[TransferData] if transfer_state else ToolResult[CommandData] if tool_name == "execute_command" else ToolResult[ListNodesData])
             envelope = result_type.model_validate(envelope.model_dump())
             payload = envelope.model_dump(mode="json", exclude_none=False)
             text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))

@@ -46,7 +46,12 @@ def test_official_sdk_real_http_auth_origin_and_lifecycle(http_service, origin):
                         initialized = await session.initialize()
                         assert initialized.serverInfo.version == "0.1.0"
                         tools = await session.list_tools()
-                        assert [tool.name for tool in tools.tools] == ["list_nodes", "execute_command"]
+                        assert [tool.name for tool in tools.tools] == ["list_nodes", "execute_command", "upload", "download"]
+                        for tool in tools.tools[2:]:
+                            assert tool.inputSchema["additionalProperties"] is False
+                            assert set(tool.inputSchema["required"]) == {"name", "local_path", "remote_path"}
+                            invalid = await session.call_tool(tool.name, {"name": "node", "local_path": "relative", "remote_path": "/x"})
+                            assert invalid.isError and invalid.structuredContent["error"]["code"] == "INVALID_ARGUMENT"
                         schema = tools.tools[0].inputSchema
                         assert set(schema["properties"]) == {"name", "group", "tags"}
                         assert schema["additionalProperties"] is False

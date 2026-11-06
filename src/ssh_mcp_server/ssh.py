@@ -106,6 +106,13 @@ class _Entry:
     retiring: asyncio.Task | None = None
 
 
+def validate_scp_path(path: str) -> None:
+    """Restrict quoted shell arguments to unambiguous path characters."""
+    if (not path or path.startswith('-') or any(
+            not (c.isalnum() or c in '/._-: ') for c in path)):
+        raise OperationError("SCP_PATH_UNSUPPORTED")
+
+
 class AsyncSSHSessionLease:
     """A generation-specific connection reference and two operation tokens."""
 
@@ -134,6 +141,27 @@ class AsyncSSHSessionLease:
             if cancelled:
                 raise asyncio.CancelledError
             raise
+
+    async def open_sftp(self):
+        """Open metadata or SFTP data channel on this lease."""
+        try:
+            return await self.connection.start_sftp_client(sftp_version=3)
+        except BaseException as error:
+            _, cancelled = await _settle(asyncio.create_task(self.invalidate()))
+            if cancelled:
+                raise asyncio.CancelledError
+            if isinstance(error, asyncssh.ChannelOpenError):
+                raise OperationError("PROTOCOL_UNAVAILABLE") from None
+            raise
+
+    async def open_scp(self, direction: str, path: str):
+        """Open native SCP without shell metacharacters in its quoted argument."""
+        if direction not in {"f", "t"}:
+            raise OperationError("SCP_PATH_UNSUPPORTED")
+        validate_scp_path(path)
+        return await self.connection.create_process(
+            f'scp -{direction} "{path}"', encoding=None, request_pty=False,
+        )
 
     async def invalidate(self) -> None:
         async with self._manager._lock:

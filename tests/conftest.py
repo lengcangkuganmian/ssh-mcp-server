@@ -189,7 +189,7 @@ def ssh_service(isolated):
     @asynccontextmanager
     async def running(*, host_key=None, user_key=None, password=FAKE_PASSWORD,
                       accept_key=True, none_auth=False, auth_gate=None, blackhole=False,
-                      process_factory=None):
+                      process_factory=None, sftp_factory=None, allow_scp=False):
         host_key = host_key or asyncssh.generate_private_key("ssh-ed25519")
         connections, methods, users, handlers = [], [], [], set()
         auth_entered = asyncio.Event()
@@ -243,6 +243,7 @@ def ssh_service(isolated):
                 listener = await asyncssh.listen(
                     "127.0.0.1", 0, config=None, server_factory=TestServer,
                     server_host_keys=[host_key], process_factory=process_factory,
+                    sftp_factory=sftp_factory, allow_scp=allow_scp,
                 )
                 port = listener.get_port()
         finally:

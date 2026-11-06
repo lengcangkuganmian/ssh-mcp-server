@@ -100,3 +100,13 @@
 - `dist/ssh_mcp_server-0.1.0-py3-none-any.whl` SHA256：8CF37613EF6D77DE9C49D41D8E12CD06A630549C5C91BC3880F8694B25217FE4。
 - session scratch：task002-acceptance-{sync,lock,pytest,version,build,exitcodes,diff-check,environment,artifacts,safety}.log及task002-acceptance.xml。
 - 此后仅提交本验收记录，不改业务代码，验收提交与最终提交的业务内容一致。
+
+## 2026-11-06 08:48 +08:00 — 用户确认阶段完成 / 合并 master
+
+- 用户明确要求：“我等初版发布后再验收功能吧，有问题后面再提TASK修改调整。请你记录TASK002已完成并提交吧”。
+- 完成安排：TASK-002 基于已通过的阶段技术验证和用户授权记为已完成；完整功能的人工使用验收留到初版发布后，届时发现问题通过新建 TASK 修改调整。
+- 保留本任务六项技术验收标准及原始证据；此次记录不代表完整 SSH 网关功能已经交付或已完成用户实机功能验收。
+- 从干净的 task/TASK-002（50f21f9）切换到 master，以 git merge --no-ff 合并，合并提交 2a934f8，无冲突。
+- 已比较合并版本与最终验收记录提交 50f21f9：src、tests、README.md、pyproject.toml、uv.lock 内容一致；业务代码仍对应最终522项通过、无警告、锁校验和构建通过的证据。
+- TASKS.md 状态更新为已完成，更新时间2026-11-06。此次仅合并和更新流程记录，不重新运行测试/构建。
+- 收尾执行删除已合并本地任务分支，并核验完成记录提交、验收提交祖先关系及干净工作区；不推送远程，不部署。

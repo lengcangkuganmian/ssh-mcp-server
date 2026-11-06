@@ -1,6 +1,6 @@
 # ssh-mcp-server 0.1.0
 
-为同机 AI Agent 提供带 Bearer 认证的 HTTP MCP 网关。当前已实现静态配置、官方 Python MCP SDK Streamable HTTP、唯一工具 `list_nodes`、轮转 JSONL 操作日志，以及供后续工具使用的 SSH 共享会话和 TOFU 主机密钥存储。命令、SFTP/SCP 和节点维护属于后续任务；启动及目录查询不会主动连接 SSH 目标。
+为同机 AI Agent 提供带 Bearer 认证的 HTTP MCP 网关。当前提供 `list_nodes`、同步 `execute_command`、轮转 JSONL 操作日志、SSH 共享会话和 TOFU 主机密钥存储。SFTP/SCP 和节点维护属于后续任务；启动及目录查询不会主动连接 SSH 目标。
 
 ## Windows 环境与运行
 
@@ -65,6 +65,15 @@ asyncio.run(main())
 
 失败时 `ok=false`，`error` 为固定 `code`、`message`，`data` 可为 null；`audit_warning` 独立表达完成审计失败。MCP text content 和 structuredContent 是同一个信封。网关生成的错误不会返回底层异常、连接信息或原始输入。公开元数据由管理员主动填写，不应在 name/tags/description 中写入连接凭据；公开投影不会猜测并删除管理员主动公开的文本。
 
+## execute_command
+
+接受且只接受节点 `name` 和非空字符串 `command`。命令原串通过 SSH exec 交给目标默认 shell，不修改空白、多行、管道、重定向或分号；不分配 PTY，stdin 立即 EOF。空字符串被拒绝。规则是管理策略，不是 shell 安全沙箱。
+
+返回 `stdout`、`stderr`、`exit_code`、`duration_ms`、`timed_out`、`output_limited` 和始终为 true 的 `remote_process_may_continue`。两个输出流并行读取，按合计原始字节限制保留，恰好等于上限仍成功；截断的字符以替换字符显示。目标真实输出原样返回，可能包含敏感信息。非零退出、缺失状态、超时及超限均为失败；超时或超限可带部分输出。总时限包含排队、连接与执行，已发送命令不会自动重试。
+
+关闭通道或发送终止请求不证明远端进程已经终止；不提供后台任务、查询或停止工具。网关错误使用固定消息，审计不保存输出，脱敏仅作用于日志副本。真实 Linux/Windows SSH 目标的兼容验收留待 TASK-006。
+取消或超限时关闭命令通道；读取任务在清理预算耗尽后仍未退出时，连接代际会被 abort 并等待读取任务收敛，关停也等待已登记的操作。对完全不响应取消且不随连接关闭结束的任意协程或系统调用，不能保证硬实时结束。
+
 ## 配置结构与严格校验
 
 配置必须是无 BOM 的 UTF-8 JSON 对象，根字段仅允许 `http`、`state`、`limits`、`filter`、`logging`、`groups`。`groups` 必填，其余节可省略使用默认；任何节显式 null 均非法。空 groups 或组内空 nodes 合法，服务 Token 仍必需。
@@ -81,7 +90,7 @@ asyncio.run(main())
 
 allowed_origins 每项必须是无通配符的绝对 HTTP(S) Origin：有 scheme 和 host，可带有效 port，无用户名/密码、path（包括末尾 `/`）、query 或 fragment，不接受 `null`。原串保存。
 
-blacklist、whitelist 和 redact_patterns 均在启动时编译检查，即使当前 mode 未使用；合法空表达式和空列表可用，不附加 flags。当前不执行命令过滤；后续空黑名单放行、空白名单拒绝全部。
+blacklist、whitelist 和 redact_patterns 均在启动时编译检查，即使当前 mode 未使用；合法空表达式和空列表可用，不附加 flags。黑名单对整个原始命令使用 search，任一匹配即拒绝；白名单使用 fullmatch，至少一条匹配才允许。空黑名单放行，空白名单拒绝全部。
 
 每个 Group 仅有 name、可省略的 defaults 和必填数组 nodes，不允许嵌套组。defaults 不接受 name/nodes/defaults。每个 Node 必须有 name，所属组由容器提供，不接受节点 group 字段。
 

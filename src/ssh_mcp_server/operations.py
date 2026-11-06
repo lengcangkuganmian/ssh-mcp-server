@@ -26,6 +26,8 @@ class OperationOutcome(Generic[T]):
 
     data: T | None = None
     error_code: str | None = None
+    exit_code: int | None = None
+    partial: bool | None = None
 
     @property
     def ok(self) -> bool:
@@ -71,6 +73,7 @@ class OperationRunner:
         *,
         node_name: str | None = None,
         timeout_s: float | None = None,
+        on_timeout: Callable[[OperationContext], OperationOutcome[T]] | None = None,
     ) -> ToolResult[T]:
         """Persist started before invocation; never replay an actual outcome."""
         operation_id = str(uuid4())
@@ -108,9 +111,10 @@ class OperationRunner:
                     outcome = None
                     raise TypeError
             except OperationError as error:
-                outcome = OperationOutcome(error_code=error.code)
+                outcome = (on_timeout(context) if error.code == "OPERATION_TIMEOUT" and on_timeout
+                           else OperationOutcome(error_code=error.code))
             except TimeoutError:
-                outcome = OperationOutcome(error_code="OPERATION_TIMEOUT")
+                outcome = on_timeout(context) if on_timeout else OperationOutcome(error_code="OPERATION_TIMEOUT")
             except asyncio.CancelledError:
                 cancelled = True
                 outcome = OperationOutcome(error_code=(
@@ -143,6 +147,7 @@ class OperationRunner:
                     context, "finished", inputs=inputs,
                     duration_ms=max(0, int((time.monotonic() - now) * 1000)),
                     success=outcome.ok, error_code=outcome.error_code,
+                    exit_code=outcome.exit_code, partial=outcome.partial,
                 )
                 finish_task = asyncio.create_task(self.sink.append(record))
                 _, finish_cancelled = await _settle(finish_task)
@@ -179,7 +184,8 @@ class OperationRunner:
     def _record(
         context: OperationContext, event: str, *, inputs: dict[str, object],
         duration_ms: int | None = None, success: bool | None = None,
-        error_code: str | None = None,
+        error_code: str | None = None, exit_code: int | None = None,
+        partial: bool | None = None,
     ) -> OperationRecord:
         return OperationRecord(
             event=event, operation_id=context.operation_id,
@@ -187,6 +193,7 @@ class OperationRunner:
             recorded_at=datetime.now(UTC).isoformat(), node_name=context.node_name,
             tool=context.tool, operation=context.operation, inputs=inputs,
             duration_ms=duration_ms, success=success, error_code=error_code,
+            exit_code=exit_code, partial=partial,
         )
 
     @staticmethod

@@ -21,6 +21,7 @@ from .models import ConfigSnapshot
 from .operations import OperationRunner, _settle
 from .known_hosts import HostKeyStore
 from .ssh import SessionManager
+from .policy import CompiledCommandPolicy
 
 _TOKEN = re.compile(r"[A-Za-z0-9._~+/-]+=*")
 
@@ -123,6 +124,7 @@ async def serve(snapshot: ConfigSnapshot) -> None:
     if (not snapshot.bearer_token.isascii()
             or not _TOKEN.fullmatch(snapshot.bearer_token)):
         raise StartupError("TOKEN_INVALID")
+    CompiledCommandPolicy.from_config(snapshot.filter)
     try:
         redactor = Redactor(snapshot.known_secrets, snapshot.logging.redact_patterns)
     except Exception:

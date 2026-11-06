@@ -18,3 +18,25 @@
 - CommandData 含 remote_process_may_continue=true；日志只记录脱敏输入与摘要，不持久化 stdout/stderr。
 - 无UI、无需求歧义或整体架构实质偏离，无需设计确认；设计阶段未运行构建测试。
 - 首次设计代理长时间无进展后停止，续接被工具拒绝；已按机制记录至 MISTAKE.md 并提交552f37e，新的限定范围设计调用已正常完成。
+
+## 2026-11-06 — 实施完成 / 独立验证中
+
+- 执行者：fixer-gccode-61sol-high。实现新增 policy.py、commands.py，扩展 models/ports/ssh/operations/app/mcp_server；README补充命令、过滤、输出与远端进程边界。
+- 策略编译黑白两列表，原串search/fullmatch；输入严格且无连接/超时覆盖；SSH exec无PTY、原串且关闭stdin；双流并发消费、共享原始字节预算、增量解码、超时/超限部分结果与固定安全错误。
+- OperationRunner可用超时快照并只记录exit_code/partial摘要；原始命令独立执行，日志脱敏副本且不保存输出；开始审计失败不执行，结束失败保留结果并熔断后续调用。
+- 第一轮开发反馈720 passed、1 skipped、uv build通过，但报告明确验收缺口，主agent未推进验收，继续要求补齐HTTP→真实SSH、排队/建连/半开超时、连接恢复、代际及reader收敛证据。
+- 补齐后开发反馈736 passed、1 skipped、uv build和git diff --check通过；唯一skip为Windows下POSIX flock/权限用例。该结果尚不是独立验收结论。
+- 补充测试：test_command_real_http_to_ssh_and_audit、test_command_real_manager_queue_and_shared_connect_deadlines、test_command_half_open_exec_invalidates_and_reconnects、test_command_real_failure_reuse_or_rebuild、test_invalidate_old_generation_does_not_retire_new_generation、test_command_stubborn_reader_released_by_connection_abort。
+- 清理修复：先关闭本通道；reader超过1秒预算则失效/abort对应连接，等待reader收敛。runner持续跟踪该操作，关停等待其退出；不声称能硬终止完全无视取消和连接关闭的任意协程。
+- 已安排独立test-runner执行locked sync、lock check、全量pytest、版本入口和uv build，并保存本次原始日志/JUnit，不使用开发代理结果代替独立证据。
+
+## 2026-11-06 11:37 +08:00 — 独立验证通过 / 审查中
+
+- 执行者：test-runner-gccode-61sol-medium；主agent已核对原始pytest摘要和build metadata/产物元数据，未自行执行构建测试。
+- 五条授权命令均按顺序各一次且exitCode0：uv sync --locked --python 3.14；uv lock --check --python 3.14；uv run --locked python -m pytest -q -rs -o junit_family=xunit1 --junitxml=<scratch>/task004-independent.xml；uv run --locked ssh-mcp-server --version；uv build。
+- 全量737项：736 passed、0 failed、0 errors、1 skipped、0 pytest warnings，20.78秒。唯一skip为test_known_hosts.py:1014 POSIX flock/权限需POSIX主机；Windows本轮正常退出，未观察到资源挂起。
+- 环境Windows10.0.26300.0 / Python3.14.8 / uv0.13.0；CLI ssh-mcp-server0.1.0。wheel/sdist元数据均Name=ssh-mcp-server、Version=0.1.0、Requires-Python>=3.14。
+- wheel SHA256 E12448F2899480EBF96B9C9CD7852BD9E3F1C1FDB5E21FF607398E4CB3031278；sdist SHA256 3AE1CA38C5FFD338140144303A207661E6D969AAE150C47087D9051450791333。构建产物不提交。
+- 原始证据：session scratch的task004-independent-{sync,lock,pytest,version,build}.{stdout,stderr,metadata.json}、task004-independent.xml、environment.txt及artifact-metadata.txt。
+- runner逐条核对六项验收：原串策略与配置无效正则、真实exec默认shell/无PTY/EOF、双流各220万字节及合计边界/中文/状态、排队与共享建连/半开超时、故障复用或重建/代际/reader收敛、真实HTTP→SSH→审计与稳定错误/文档均有当前通过证据。
+- 实机Linux/Windows目标兼容仍属TASK-006；未以loopback代替实机。当前无已知技术阻塞；下一步仅一次只读代码审查。

@@ -450,3 +450,158 @@ def test_L2_cancel_during_real_commit_keeps_transaction_and_cleanup_owned(ssh_se
                 assert manager._entries["node"].flight is None
                 assert server.methods == ["password"]
     asyncio.run(scenario())
+
+
+def test_command_real_exec_raw_eof_dual_stream_and_reuse(ssh_service, load):
+    from ssh_mcp_server.commands import CommandService, CommandState
+    from ssh_mcp_server.operations import OperationRunner
+    from ssh_mcp_server.policy import CompiledCommandPolicy
+    from test_commands import Sink
+
+    async def scenario():
+        seen = []
+        async def process(proc):
+            seen.append((proc.command, proc.term_type, await proc.stdin.read()))
+            proc.stdout.write("A" * 2200000)
+            proc.stderr.write("B" * 2200000)
+            proc.exit(0)
+        async with ssh_service(process_factory=process) as server:
+            snapshot = configuration(load, server.port)
+            async with manager_for(snapshot) as (manager, store):
+                runner = OperationRunner(Sink(), sessions=manager)
+                service = CommandService(Catalog(snapshot.nodes), manager, snapshot.limits,
+                                         CompiledCommandPolicy.from_config(snapshot.filter), runner)
+                command = "  first | second > file;\nthird  "
+                async def call():
+                    state = CommandState(4500000)
+                    async def invoke(ctx):
+                        return await service.execute("node", command, ctx, state)
+                    return await runner.run("execute_command", "execute", {}, invoke,
+                        node_name="node", timeout_s=10,
+                        on_timeout=lambda ctx: state.result(ctx, code="OPERATION_TIMEOUT"))
+                first = await call()
+                second = await call()
+                assert first.ok and second.ok
+                assert len(first.data.stdout) == len(first.data.stderr) == 2200000
+                assert seen == [(command, None, ""), (command, None, "")]
+                assert len(server.connections) == 1
+    asyncio.run(scenario())
+
+
+@pytest.mark.http_integration
+def test_command_real_http_to_ssh_and_audit(ssh_service, http_service):
+    import httpx
+    import json
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+    from conftest import FAKE_TOKEN
+
+    async def scenario():
+        seen = []
+        async def process(proc):
+            seen.append((proc.command, proc.term_type, await proc.stdin.read()))
+            proc.stdout.write("RESULT_PRIVATE_STDOUT")
+            proc.stderr.write("RESULT_PRIVATE_STDERR")
+            proc.exit(7 if "fail" in proc.command else 0)
+        async with ssh_service(process_factory=process) as ssh_server:
+            config = {"groups": [{"name": "group", "defaults": {
+                "host": "127.0.0.1", "port": ssh_server.port, "username": "TEST_USER",
+                "password": {"value": FAKE_PASSWORD}}, "nodes": [{"name": "node"}]}]}
+            async with http_service(config=config) as runtime:
+                async with httpx.AsyncClient(headers={"Authorization": "Bearer " + FAKE_TOKEN},
+                                             trust_env=False, timeout=5) as client:
+                    async with streamable_http_client(runtime.url, http_client=client) as (read, write, _):
+                        async with ClientSession(read, write) as session:
+                            await session.initialize()
+                            for command, code in [("  echo " + FAKE_PASSWORD + " | x;\n next ", 0), ("fail", 7)]:
+                                result = await session.call_tool("execute_command", {"name": "node", "command": command})
+                                data = result.structuredContent
+                                assert result.isError == (code != 0)
+                                assert data["data"]["exit_code"] == code
+                                assert data["data"]["stdout"] == "RESULT_PRIVATE_STDOUT"
+                                assert data["data"]["stderr"] == "RESULT_PRIVATE_STDERR"
+                                assert json.loads(result.content[0].text) == data
+                log = runtime.snapshot.logging.path.read_text(encoding="utf-8")
+                assert "RESULT_PRIVATE_STDOUT" not in log and "RESULT_PRIVATE_STDERR" not in log
+                assert FAKE_PASSWORD not in log and "[REDACTED]" in log
+                assert seen == [("  echo " + FAKE_PASSWORD + " | x;\n next ", None, ""), ("fail", None, "")]
+                assert len(ssh_server.connections) == 1
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["limit", "timeout", "cancel", "read_error", "disconnect"])
+def test_command_real_failure_reuse_or_rebuild(ssh_service, load, monkeypatch, mode):
+    from ssh_mcp_server.commands import CommandService, CommandState
+    from ssh_mcp_server.operations import OperationRunner
+    from ssh_mcp_server.policy import CompiledCommandPolicy
+    from test_commands import Sink
+
+    async def scenario():
+        entered, release, reading = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        seen = []
+        async def process(proc):
+            seen.append(proc.command)
+            if proc.command == "failure":
+                proc.stdout.write("prefix" + "x" * 1000 if mode == "limit" else "prefix")
+                entered.set()
+                if mode in {"timeout", "cancel", "disconnect", "read_error"}:
+                    await release.wait()
+            else:
+                proc.stdout.write("next")
+            proc.exit(0)
+        async with ssh_service(process_factory=process) as server:
+            snapshot = configuration(load, server.port)
+            async with manager_for(snapshot) as (manager, store):
+                held_context = context()
+                held = await manager.acquire("node", held_context)
+                runner = OperationRunner(Sink(), sessions=manager)
+                service = CommandService(Catalog(snapshot.nodes), manager, snapshot.limits,
+                                         CompiledCommandPolicy.from_config(snapshot.filter), runner)
+                async def call(command, timeout=1, limit=100):
+                    state = CommandState(limit)
+                    async def invoke(ctx):
+                        return await service.execute("node", command, ctx, state)
+                    return await runner.run("execute_command", "execute", {}, invoke,
+                        node_name="node", timeout_s=timeout,
+                        on_timeout=lambda ctx: state.result(ctx, code="OPERATION_TIMEOUT"))
+                original = CommandState.read
+                if mode == "read_error":
+                    async def broken(self, stream, index):
+                        await entered.wait()
+                        raise OSError("private diagnostic")
+                    monkeypatch.setattr(CommandState, "read", broken)
+                elif mode == "cancel":
+                    async def observed(self, stream, index):
+                        reading.set()
+                        return await original(self, stream, index)
+                    monkeypatch.setattr(CommandState, "read", observed)
+                task = asyncio.create_task(call("failure", timeout=0.1 if mode == "timeout" else 2))
+                await asyncio.wait_for(entered.wait(), 3)
+                if mode == "cancel":
+                    await reading.wait()
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                elif mode == "disconnect":
+                    server.connections[0].abort()
+                    result = await task
+                    assert result.error.code == "EXECUTION_FAILED"
+                else:
+                    result = await task
+                    expected = {"limit": "OUTPUT_LIMIT_EXCEEDED", "timeout": "OPERATION_TIMEOUT",
+                                "read_error": "EXECUTION_FAILED"}[mode]
+                    assert result.error.code == expected
+                    if mode in {"limit", "timeout"}:
+                        assert result.data.stdout.startswith("prefix")
+                if mode != "disconnect":
+                    assert not held.connection.is_closed()
+                    assert manager._entries["node"].handle is held._handle
+                monkeypatch.setattr(CommandState, "read", original)
+                release.set()
+                result = await call("next")
+                assert result.ok and result.data.stdout == "next"
+                assert seen.count("failure") == 1 and seen.count("next") == 1
+                assert len(server.connections) == (2 if mode == "disconnect" else 1)
+                await held_context.cleanup.aclose()
+                assert manager._global._value == snapshot.limits.max_concurrent_operations
+    asyncio.run(scenario())

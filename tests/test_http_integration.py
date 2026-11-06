@@ -46,7 +46,7 @@ def test_official_sdk_real_http_auth_origin_and_lifecycle(http_service, origin):
                         initialized = await session.initialize()
                         assert initialized.serverInfo.version == "0.1.0"
                         tools = await session.list_tools()
-                        assert [tool.name for tool in tools.tools] == ["list_nodes"]
+                        assert [tool.name for tool in tools.tools] == ["list_nodes", "execute_command"]
                         schema = tools.tools[0].inputSchema
                         assert set(schema["properties"]) == {"name", "group", "tags"}
                         assert schema["additionalProperties"] is False
@@ -310,3 +310,26 @@ def test_http_tool_audit_failure_uses_shared_runner_and_fuses(http_service, monk
             no_leaks(runtime.sink.path.read_text(encoding="utf-8"))
     asyncio.run(scenario())
     no_leaks(capsys.readouterr().err)
+
+
+def test_command_http_schema_and_stable_invalid_arguments(http_service):
+    async def scenario():
+        async with http_service() as runtime:
+            async with httpx.AsyncClient(headers=auth(), trust_env=False, timeout=3) as client:
+                async with streamable_http_client(runtime.url, http_client=client) as (read, write, _):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        tools = (await session.list_tools()).tools
+                        schema = next(t.inputSchema for t in tools if t.name == "execute_command")
+                        assert set(schema["required"]) == {"name", "command"}
+                        assert schema["additionalProperties"] is False
+                        for args in ({"name": "x", "command": "", "host": "DIAGNOSTIC_SENTINEL"},
+                                     {"name": "x", "command": 42}, {"name": "x"}):
+                            result = await session.call_tool("execute_command", args)
+                            assert result.isError
+                            assert result.structuredContent["error"]["code"] == "INVALID_ARGUMENT"
+                            assert json.loads(result.content[0].text) == result.structuredContent
+                            no_leaks(result.content[0].text)
+                        result = await session.call_tool("execute_command", {"name": "missing", "command": "echo"})
+                        assert result.isError and result.structuredContent["error"]["code"] == "NODE_NOT_FOUND"
+    asyncio.run(scenario())

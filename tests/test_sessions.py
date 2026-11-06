@@ -574,3 +574,52 @@ def test_Q2_cached_claim_rechecks_deadline_inside_state_lock(load, monkeypatch):
             assert lease._handle.lease_count == 1
             await original_ctx.cleanup.aclose()
     asyncio.run(scenario())
+
+
+def test_S5_disconnect_before_old_waiter_leaves_flight_reconnects(load, monkeypatch):
+    async def scenario():
+        async with setup(load, monkeypatch, global_slots=2, node_slots=2) as s:
+            entered, gate = asyncio.Event(), asyncio.Event()
+            original = s.manager._leave_flight
+            old_flight = None
+
+            async def leave(entry, flight):
+                nonlocal old_flight
+                if old_flight is None:
+                    old_flight = flight
+                    entered.set()
+                    await gate.wait()
+                await original(entry, flight)
+
+            monkeypatch.setattr(s.manager, "_leave_flight", leave)
+            old_ctx, new_ctx = context(), context()
+            first = asyncio.create_task(s.manager.acquire("node", old_ctx))
+            try:
+                await entered.wait()
+                entry = s.manager._entries["node"]
+                old_handle = old_flight.handle
+                assert entry.flight is old_flight and old_flight.task.done()
+                assert old_flight.waiters == old_handle.pending_claims == 1
+                assert old_handle.lease_count == 1 and not first.done()
+                old_handle.observer.connection_lost(None)
+                assert not old_handle.connection.is_closed()
+
+                new = await s.manager.acquire("node", new_ctx)
+                assert len(s.connector.calls) == 2
+                assert new._handle is not old_handle
+                assert entry.handle is new._handle and not new.connection.is_closed()
+                assert s.manager._global._value == entry.quota._value == 0
+            finally:
+                gate.set()
+                old = await first
+                await old_ctx.cleanup.aclose()
+
+            assert old._handle is old_handle
+            assert old_flight.waiters == old_handle.pending_claims == 0
+            assert old_handle.lease_count == 0
+            assert entry.handle is new._handle and entry.flight is None
+            assert new._handle.lease_count == 1 and not new.connection.is_closed()
+            assert s.manager._global._value == entry.quota._value == 1
+            await new_ctx.cleanup.aclose()
+            assert s.manager._global._value == entry.quota._value == 2
+    asyncio.run(scenario())

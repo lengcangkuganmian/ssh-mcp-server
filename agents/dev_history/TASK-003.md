@@ -37,3 +37,20 @@
 - 原始证据：session scratch/task003-independent-{01-sync,02-lock-check,03-pytest,04-version,05-build}.log及各result.json、task003-independent.xml、metadata/artifact-metadata日志。
 - 六项标准均有当前测试证据映射；Windows OS排他已实测；真实Windows/Linux目标兼容仍属TASK-006，不把loopback当作实机证据。未发现本任务技术阻塞。
 - 提交实施后进行一次只读审查，关注认证来源、TOFU发布、取消提交一致性、代次/租约回收与shutdown及隔离fixture。最终验收再独立运行构建和全量测试，不推送、不部署。
+
+## 2026-11-06 — 一次审查完成 / 定向修复
+
+- 执行者：code-reviewer-gccode-61sol-xhigh；审查028315a相对master完整改动，只读未运行命令。
+- 发现1项P2关键行为缺陷、无P1/次要问题/优化建议：ssh.py:236在已成功flight的原等待者尚未执行完_leave_flight时，连接handle失效，新调用移除旧handle却仍加入已完成旧flight，继承旧handle并返回SSH_CONNECT_FAILED，未尝试新建连接。
+- 主 agent 判定属于TASK-003失联后重连契约，打回fixer定向修复；测试须在原_leave_flight实际逻辑之前设屏障，断开已发布handle后开始新acquire，证明第二工厂调用成功且旧代收尾不影响新代。
+- 其余认证/握手/持久化发布、别名信任、提交取消一致性、额度/回收/退出、安全错误及隔离边界无具体问题。
+- 遵循一次审查限制，不启动新的广泛审查；fixer修复后由独立runner执行回归、全量测试与构建并核对具体缺陷证据。
+
+## 2026-11-06 — 审查缺陷定向修复完成 / 待验收
+
+- 执行者：原fixer-gccode-61sol-high；仅修改ssh.py与test_sessions.py。
+- 修复：选择flight时排除已成功完成、但结果handle已失效或不再是当前缓存的旧代，新增5行；旧等待者保留自身flight引用按identity收尾。不新增同一acquire内的失败重试，保留abandoned清理规则。
+- 新回归test_S5_disconnect_before_old_waiter_leaves_flight_reconnects在实际_leave_flight逻辑之前阻塞原等待者，确认已登记租约和旧flight引用；断开handle后第二acquire建立第二连接；放行旧代并释放旧租约后新缓存/租约不受影响，Node与global额度最终完整。
+- 红绿证据：旧实现新增用例1 failed（SSH_CONNECT_FAILED）；修复后1 passed；完整test_sessions.py 31 passed；两文件git diff --check通过。
+- 原始日志：scratch/task003-p2-{red,green,sessions}.log。未做第二轮审查，按一次审查限制以定向复现/回归证据收敛具体问题。
+- 本次修复后尚未运行全量/构建，不能沿用先前705项作为最终结论；提交审查修复后由独立runner对新HEAD重新运行五命令、全量及新增竞态回归，逐项核对验收标准。

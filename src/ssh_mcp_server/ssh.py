@@ -232,6 +232,11 @@ class SessionManager:
                                 entry.flight = old = None
                             else:
                                 retiring = old.task
+                        elif (old is not None and old.task.done()
+                              and old.handle is not None
+                              and (old.handle is not entry.handle or not old.handle.usable())):
+                            # Existing waiters retain their own generation reference.
+                            entry.flight = old = None
                         if retiring is None:
                             flight = old
                             if flight is None:

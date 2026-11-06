@@ -1,4 +1,4 @@
-"""CLI contracts: no service, safe failures, metadata and cwd paths."""
+"""CLI contracts: service delegation, safe failures, metadata and cwd paths."""
 
 import os
 from pathlib import Path
@@ -12,6 +12,17 @@ from conftest import (
 )
 from ssh_mcp_server import app, cli
 from ssh_mcp_server.errors import StartupError
+
+pytestmark = pytest.mark.async_runtime
+
+@pytest.fixture(autouse=True)
+def fake_server(monkeypatch):
+    snapshots = []
+    async def serve(snapshot):
+        snapshots.append(snapshot)
+    monkeypatch.setattr(app, "serve", serve)
+    return snapshots
+
 
 
 @pytest.mark.parametrize("argument", ["--help", "--version"])
@@ -45,8 +56,8 @@ def test_argparse_never_echoes_inputs(args, capsys):
     assert "TEST_ONLY" not in output.err
 
 
-def test_success_only_fixed_message_no_files(
-    document, write_config, tmp_path, capsys,
+def test_success_delegates_snapshot_without_preparation_side_effects(
+    document, write_config, tmp_path, capsys, fake_server,
 ):
     write_config(document)
     (tmp_path / ".env").write_text(
@@ -55,10 +66,12 @@ def test_success_only_fixed_message_no_files(
     before = set(tmp_path.rglob("*"))
     assert cli.run([]) == 0
     output = capsys.readouterr()
-    assert output.out == cli.SUCCESS + "\n"
+    assert output.out == ""
     assert output.err == ""
     assert set(tmp_path.rglob("*")) == before
     assert not (tmp_path / "runtime").exists()
+    assert len(fake_server) == 1
+    assert fake_server[0].nodes[0].name == document["groups"][0]["nodes"][0]["name"]
 
 
 def test_config_and_env_paths_both_relative_to_cwd(
@@ -328,7 +341,7 @@ def test_cli_missing_env_path_semantics(
         assert output.out == ""
         assert "ENV_FILE_INVALID" in output.err
     else:
-        assert output.out == cli.SUCCESS + "\n"
+        assert output.out == ""
         assert output.err == ""
     assert "TEST_ONLY" not in output.out + output.err
     assert set(tmp_path.rglob("*")) == before
@@ -363,7 +376,7 @@ def test_cli_valid_env_link_and_environment_priority(
     assert cli.run(args) == 0
 
     output = capsys.readouterr()
-    assert output.out == cli.SUCCESS + "\n"
+    assert output.out == ""
     assert output.err == ""
     expected = process_token or "TEST_ONLY_FILE_TOKEN"
     assert snapshots[0].bearer_token == expected

@@ -8,17 +8,24 @@ authors = [
 ]
 requires-python = ">=3.14"
 dependencies = [
+    "anyio>=4.16,<5",
     "mcp>=1.30,<2",
+    "starlette>=1.10,<2",
+    "uvicorn>=0.54,<1",
     "asyncssh[bcrypt]>=2.24.1,<3",
     "pydantic>=2.14.2,<3",
     "python-dotenv>=1.2.4,<2",
 ]
 
 [dependency-groups]
-dev = ["pytest>=9.2,<10"]
+dev = ["httpx>=0.28,<1", "pytest>=9.2,<10"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "async_runtime: allows asyncio runtime sockets but not application network",
+    "http_integration: allows real loopback HTTP and official SDK server runtime",
+]
 
 [project.scripts]
 ssh-mcp-server = "ssh_mcp_server:main"

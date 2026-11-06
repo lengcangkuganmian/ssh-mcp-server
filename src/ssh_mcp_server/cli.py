@@ -1,6 +1,7 @@
-"""Command line configuration validation, with bounded diagnostics."""
+"""Command line service launcher with bounded diagnostics."""
 
 import argparse
+import asyncio
 from collections.abc import Sequence
 from importlib.metadata import version
 import os
@@ -9,39 +10,36 @@ import sys
 
 from .errors import StartupError
 
-SUCCESS = "配置验证通过；HTTP MCP 尚未实现（TASK-002），未启动服务。"
-
 
 class SafeParser(argparse.ArgumentParser):
-    """Prevent argparse from echoing unknown arguments or their values."""
+    """Prevent argparse from echoing unknown arguments or values."""
 
     def error(self, message: str) -> None:
-        """Discard argparse's raw message, which may contain secrets."""
+        """Discard raw parser text, which may contain supplied secrets."""
+        del message
         raise StartupError("CLI_INVALID")
 
 
 class VersionAction(argparse.Action):
-    """Read installed metadata only when --version is actually selected."""
+    """Read package metadata only when --version is selected."""
 
     def __call__(
         self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
         values: object, option_string: str | None = None,
     ) -> None:
-        """Print the distribution version without preparing configuration."""
+        del namespace, values, option_string
         print(f"ssh-mcp-server {version('ssh-mcp-server')}")
         parser.exit(0)
 
 
 def run(argv: Sequence[str] | None = None) -> int:
-    """Validate configuration and exit; return a safe process status."""
+    """Prepare configuration and run the HTTP service."""
     try:
         parser = SafeParser(
             prog="ssh-mcp-server", allow_abbrev=False,
-            description="验证静态配置；HTTP MCP 将由 TASK-002 实现。",
+            description="启动带 Bearer 认证的 HTTP MCP 服务。",
         )
-        parser.add_argument(
-            "--config", default="./config.json", metavar="PATH",
-        )
+        parser.add_argument("--config", default="./config.json", metavar="PATH")
         parser.add_argument("--env-file", default=None, metavar="PATH")
         parser.add_argument("--version", action=VersionAction, nargs=0)
         try:
@@ -50,21 +48,19 @@ def run(argv: Sequence[str] | None = None) -> int:
             return int(result.code)
         cwd = Path.cwd()
         environment = dict(os.environ)
-        # Import heavy adapters only after help/version have exited.
-        from .app import prepare
+        from . import app
         from .config import resolve_path
 
         config = resolve_path(args.config, cwd, ("config",), "CLI_INVALID")
         env_file = resolve_path(
             args.env_file if args.env_file is not None else ".env",
-            cwd, ("env_file",), "CLI_INVALID",
-            follow_symlinks=False,
+            cwd, ("env_file",), "CLI_INVALID", follow_symlinks=False,
         )
-        prepare(
+        snapshot = app.prepare(
             config, env_file, env_file_explicit=args.env_file is not None,
             environ=environment,
         )
-        print(SUCCESS)
+        asyncio.run(app.serve(snapshot))
         return 0
     except StartupError as error:
         print(error.format(), file=sys.stderr)

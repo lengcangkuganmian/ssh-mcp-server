@@ -41,6 +41,7 @@ def test_real_dependencies_and_apis(tmp_path):
     ) == {"NAME": "${OTHER}"}
 
 
+@pytest.mark.async_runtime
 def test_real_asyncio_resource_exit_without_pending_tasks():
     events = []
 

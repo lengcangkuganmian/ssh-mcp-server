@@ -61,3 +61,13 @@ def test_real_asyncio_resource_exit_without_pending_tasks():
 
     asyncio.run(smoke())
     assert events == ["enter", "exit"]
+
+
+def test_F1_unmarked_tests_forbid_ssh_and_network_sockets():
+    import socket
+    with pytest.raises(AssertionError):
+        asyncssh.connect("127.0.0.1", 22, config=None)
+    with pytest.raises(AssertionError):
+        asyncssh.listen("127.0.0.1", 0, config=None)
+    with pytest.raises(AssertionError):
+        socket.socket()

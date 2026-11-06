@@ -25,6 +25,7 @@ testpaths = ["tests"]
 markers = [
     "async_runtime: allows asyncio runtime sockets but not application network",
     "http_integration: allows real loopback HTTP and official SDK server runtime",
+    "ssh_integration: permits fixture-owned numeric loopback SSH endpoints only",
 ]
 
 [project.scripts]

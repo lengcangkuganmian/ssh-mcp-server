@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import contextmanager
 import logging
+import os
 import re
 import sys
 import time
@@ -18,6 +19,8 @@ from .errors import StartupError
 from .mcp_server import McpAdapter
 from .models import ConfigSnapshot
 from .operations import OperationRunner, _settle
+from .known_hosts import HostKeyStore
+from .ssh import SessionManager
 
 _TOKEN = re.compile(r"[A-Za-z0-9._~+/-]+=*")
 
@@ -93,8 +96,30 @@ class _Server(uvicorn.Server):
         self.shutdown_complete = True
 
 
+def _check_state_paths(snapshot: ConfigSnapshot) -> None:
+    """Reject trust/lock collisions with the active log or rotated backups."""
+    try:
+        state = snapshot.state.known_hosts.resolve()
+        lock = state.with_name(state.name + ".lock")
+        log = snapshot.logging.path.resolve()
+        log_name = os.path.normcase(str(log))
+        for path in (state, lock):
+            candidate = os.path.normcase(str(path))
+            if candidate == log_name:
+                raise ValueError
+            prefix = log_name + "."
+            if candidate.startswith(prefix):
+                suffix = candidate[len(prefix):]
+                if suffix.isascii() and suffix.isdecimal():
+                    index = int(suffix)
+                    if str(index) == suffix and 1 <= index <= snapshot.logging.backup_count:
+                        raise ValueError
+    except Exception:
+        raise StartupError("HOST_KEY_STATE_STARTUP_FAILED", ("state", "known_hosts")) from None
+
+
 async def serve(snapshot: ConfigSnapshot) -> None:
-    """Initialize audit before listen; close HTTP, calls, then audit on exit."""
+    """Lock trust state before audit; close HTTP, calls, SSH, audit, then state."""
     if (not snapshot.bearer_token.isascii()
             or not _TOKEN.fullmatch(snapshot.bearer_token)):
         raise StartupError("TOKEN_INVALID")
@@ -102,19 +127,29 @@ async def serve(snapshot: ConfigSnapshot) -> None:
         redactor = Redactor(snapshot.known_secrets, snapshot.logging.redact_patterns)
     except Exception:
         raise StartupError("REGEX_INVALID") from None
-    sink = JsonlAuditSink(
-        snapshot.logging.path, snapshot.logging.max_bytes,
-        snapshot.logging.backup_count, redactor,
-    )
-    runner = OperationRunner(sink)
+    store: HostKeyStore | None = None
+    sink: JsonlAuditSink | None = None
+    sessions: SessionManager | None = None
+    runner: OperationRunner | None = None
     server: _Server | None = None
     with _safe_logging():
         try:
+            _check_state_paths(snapshot)
+            store = HostKeyStore(snapshot.state.known_hosts)
+            await store.start()
+            sink = JsonlAuditSink(
+                snapshot.logging.path, snapshot.logging.max_bytes,
+                snapshot.logging.backup_count, redactor,
+            )
             try:
                 await sink.start()
             except AuditUnavailable:
                 raise StartupError("AUDIT_STARTUP_FAILED") from None
-            adapter = McpAdapter(snapshot, Catalog(snapshot.nodes), runner)
+            catalog = Catalog(snapshot.nodes)
+            sessions = SessionManager(catalog, store, snapshot.limits)
+            runner = OperationRunner(sink, sessions=sessions)
+            await sessions.start()
+            adapter = McpAdapter(snapshot, catalog, runner)
             config = uvicorn.Config(
                 adapter.asgi(snapshot, sink),
                 host=snapshot.http.host, port=snapshot.http.port,
@@ -130,7 +165,10 @@ async def serve(snapshot: ConfigSnapshot) -> None:
             if not server.started:
                 raise StartupError("HTTP_STARTUP_FAILED")
         finally:
-            runner.begin_stopping(time.monotonic() + snapshot.limits.shutdown_grace_s)
+            deadline = time.monotonic() + snapshot.limits.shutdown_grace_s
+            if runner is not None:
+                runner.begin_stopping(deadline)
+                deadline = runner.shutdown_deadline
 
             async def close() -> None:
                 try:
@@ -139,8 +177,18 @@ async def serve(snapshot: ConfigSnapshot) -> None:
                         await server.shutdown()
                 finally:
                     try:
-                        await runner.aclose(runner.shutdown_deadline)
+                        if runner is not None:
+                            await runner.aclose(deadline)
                     finally:
-                        await sink.aclose()
+                        try:
+                            if sessions is not None:
+                                await sessions.aclose(deadline)
+                        finally:
+                            try:
+                                if sink is not None:
+                                    await sink.aclose()
+                            finally:
+                                if store is not None:
+                                    await store.aclose()
 
             await _settle(asyncio.create_task(close()))

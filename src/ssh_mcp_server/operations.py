@@ -15,7 +15,7 @@ from ssh_mcp_server.errors import OperationError, public_message
 from ssh_mcp_server.models import (
     OperationContext, OperationRecord, PublicError, ToolResult,
 )
-from ssh_mcp_server.ports import AuditSink
+from ssh_mcp_server.ports import AuditSink, SessionProvider
 
 T = TypeVar("T")
 
@@ -47,8 +47,9 @@ async def _settle(task: asyncio.Task[T]) -> tuple[T, bool]:
 class OperationRunner:
     """Own operation admission, cleanup, completion and shutdown registration."""
 
-    def __init__(self, sink: AuditSink) -> None:
+    def __init__(self, sink: AuditSink, *, sessions: SessionProvider | None = None) -> None:
         self.sink = sink
+        self.sessions = sessions
         self.shutdown_deadline: float | None = None
         self._stopping = False
         self._active: set[asyncio.Task[object]] = set()
@@ -58,6 +59,8 @@ class OperationRunner:
         self._stopping = True
         if self.shutdown_deadline is None and deadline is not None:
             self.shutdown_deadline = deadline
+        if self.sessions is not None:
+            self.sessions.begin_stopping(self.shutdown_deadline)
 
     async def run(
         self,

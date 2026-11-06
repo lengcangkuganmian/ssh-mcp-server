@@ -51,9 +51,9 @@
 | `known_hosts.py:327–396` | 三元组是支持的内存 trusted/CA/revoked 集合，自动补齐 X509 集合；不用库的文件匹配，避免 IP 匹配和非默认端口回落无端口记录 |
 | `kex_dh.py:234–244,262–276` | validate_server_host_key 后仍验证交换签名；不能把回调被调用或 get_server_host_key 有值当作握手成功 |
 | `connection.py:3650–3684` | get_server_host_key() 返回本连接实际协商公钥或 None；建立完成后再次与回调捕获值比对；None 不可 TOFU |
-| `connection.py:8162–8220,8243–8262,8382–8439` | config=None 不读取用户 config；agent_path=None 禁用 agent；client_keys=None 禁用默认私钥，**[]/() 仍能走 load_default_keypairs**；显式关闭 GSS、hostbased、kbdint、PKCS11 与转发 |
+| `connection.py:8162–8220,8243–8262,8382–8439,3499,3797` | config=None 不读取用户 config；agent_path=None 在 :8388 被规范化为空字符串，显式 client_keys=[key] 时 :8435 保留该路径，仍会在 :3499 构造 agent 并在 :3797 查询。因此所有节点统一 client_keys=None，关闭默认密钥加载与 agent 路径，再通过 observer 的 public_key_auth_requested 一次性提供已配置 key；**[]/() 仍能走 load_default_keypairs**；其余禁用认证/转发约束不变 |
 | `connection.py:7804–7818,2642–2643` | disable_trivial_auth=True 拒绝未实际挑战凭据的 none/trivial 认证；确保显式凭据真正参与认证 |
-| `public_key.py:3165–3204,3442–3569` | import_private_key(bytes, passphrase) 返回 SSHKey；将导入对象作为 client_keys=[key]，不用路径/原始 bytes 直接交给 load_keypairs，避免相邻 -cert.pub 探测 |
+| `public_key.py:3165–3204,3442–3569`, `client.py:247–272` | import_private_key(bytes, passphrase) 返回 SSHKey；通过 observer.public_key_auth_requested() 首次返回 [key]、随后返回 None，不通过 connect 的 client_keys 参数提供 key，也不提供路径/原始 bytes，避免默认身份、文件及相邻 -cert.pub 探测 |
 | `public_key.py:1223–1270` | export_public_key('openssh') 返回 bytes，可能带 comment 和换行；状态只保存前两个字段（算法、base64），比较也使用这个规范值 |
 | `connection.py:624–719,3574–3597` | server_host_key_algs 支持减法通配模式；用 `'-*-cert-v01@openssh.com'` 从库默认集合排除 OpenSSH 证书；同时关闭 X509 信任，保持原生公钥模式 |
 | `connection.py:471–553,2876–2920` | 库在多数连接异常/取消后 abort + wait_closed；应用仍保存 connection_made 捕获的半连接并在失败路径兜底，不能仅依赖 connect 返回值。close/abort 是同步方法，wait_closed 是协程 |
@@ -170,7 +170,7 @@ class SessionProvider(Protocol):
 
 ### 6.1 显式认证参数
 
-SessionManager.start 从每个 ResolvedNode.private_key_bytes 和 passphrase 导入 SSHKey（密钥解密通过受管理 to_thread，避免阻塞 loop）；对象私有保存，连接时传 `[key]`。没有 private_key_bytes 的密码节点传 `client_keys=None`。导入异常在 HTTP 监听前映射 KEY_LOAD_FAILED；启动中途取消须等该本地任务落定后清理。绝不再次读取 private_key 路径，也不把它发给 AsyncSSH；配置加载后替换/删除文件不得改变凭据。
+SessionManager.start 从每个 ResolvedNode.private_key_bytes 和 passphrase 导入 SSHKey（密钥解密通过受管理 to_thread，避免阻塞 loop）；对象私有保存。所有节点的 connect 参数统一 `client_keys=None`；每个 Flight 的 observer 持有该预导入的冻结 key，public_key_auth_requested() 首次取出并清空引用、返回 `[key]`，之后返回 None；密码节点始终返回 None。这样避免 AsyncSSH 2.24.1 在显式 client_keys 非 None 时将 agent_path=None 规范化为空路径后仍构造/查询 agent。导入异常在 HTTP 监听前映射 KEY_LOAD_FAILED；启动中途取消须等该本地任务落定后清理。绝不再次读取 private_key 路径，也不把它发给 AsyncSSH；配置加载后替换/删除文件不得改变凭据。public_key_auth 和 preferred_auth 仍按显式配置启用，保持先 key 后 password 的顺序与回退。
 
 每次 connect 的显式参数至少包含：
 
@@ -180,13 +180,13 @@ SessionManager.start 从每个 ResolvedNode.private_key_bytes 和 passphrase 导
 | config | None，且不传带外 options 对象 |
 | client_factory | 返回该 Flight 唯一的 observer |
 | known_hosts | `((), (), ())`，不使用用户文件或异步 known_hosts callable |
-| client_keys | `[已导入 SSHKey]` 或 **None**，绝不能用空列表代替 None |
-| client_certs | `[]`；导入对象不会探测相邻证书文件 |
+| client_keys | 所有节点统一 **None**；配置 key 仅由 observer.public_key_auth_requested() 一次性返回 `[已导入 SSHKey]`，后续返回 None；不能改为 connect 参数中的 key 列表或空列表 |
+| client_certs | `[]`；observer 提供已导入 key 对象，不探测相邻证书文件 |
 | password | 配置值或 None |
 | public_key_auth / password_auth | 按是否显式配置分别 true/false |
 | preferred_auth | 仅已配置项，固定 publickey 在 password 前 |
 | kbdint_auth / host_based_auth / gss_auth / gss_kex | 全部 False |
-| agent_path / pkcs11_provider | None |
+| agent_path / pkcs11_provider | None；禁用 agent 同时依赖 client_keys=None，不能仅凭 agent_path=None 判断 |
 | agent_forwarding / client_host_keysign | False |
 | client_host_keys | None |
 | x509_trusted_certs / x509_trusted_cert_paths | None / `[]`，避免本机 CA bundle/path 探测 |
@@ -374,7 +374,7 @@ app._safe_logging 必须在连接/reaper/清理/状态线程全部结束后才�
 | --- | --- | --- |
 | A1 / test_ssh_integration | password-only、plain key、encrypted key 三种真实认证；服务器记录使用的方法和已验证 username（只留测试内存），取得租约且有 pin；配置后删除/替换 key 文件仍成功 | 真实 SSH |
 | A2 / test_ssh_integration | key+password：key 成功不尝试 password；key 被拒后允许已配置 password；仅 key 不偷偷尝试 password/kbdint，错误凭据为 SSH_AUTH_FAILED，无 pin、无缓存 | 真实 SSH |
-| A3 / test_sessions + integration | 在假 HOME 放默认 key/config/known_hosts、设置 SSH_AUTH_SOCK；spy/forbid connection.load_default_keypairs、agent 工厂及配置文件读取；实际 connect 仍成功；参数断言 client_keys=None/显式对象、config=None、禁用 flags | 参数替身 + 真实 SSH |
+| A3 / test_sessions + integration | 在假 HOME 放默认 key/config/known_hosts、设置 SSH_AUTH_SOCK；spy/forbid connection.load_default_keypairs、SSHAgentClient 工厂及配置文件读取；三类真实认证仍成功；参数统一断言 client_keys=None、config=None、禁用 flags，并核对 observer 仅提供一次冻结 key | 参数替身 + 真实 SSH |
 | A4 / test_ssh_integration | 服务器 begin_auth=False 提供 none；disable_trivial_auth 拒绝，无 pin；交换签名被破坏（仅测试 host key.sign 用另一把 key 签名）即使 callback 曾看到公钥也不得持久化 | 真实 SSH |
 | A5 / test_ssh_integration | 黑洞握手/延迟认证超时 OPERATION_TIMEOUT，连接两端最终关闭；服务器主动断开后下一 acquire 建新代，旧租约晚释放不影响新代 | 真实 SSH |
 | S1 / test_sessions | N 个同 Node 首次 acquire，gate 阻塞 connect；只一次工厂调用，成功租约的 connection identity 相同、lease_count=N、quota 计数正确 | 替身 |
@@ -458,10 +458,10 @@ H4 的提交失败同时在真实 SSH 已认证后注入一次，证明“不发
 
 - TOFU 首次中间人风险保持已确认产品语义；不改成预配 pin，不新增用户审批步骤。
 - 真实 loopback AsyncSSH 证明库协议与凭据/生命周期，不证明真实 Windows/Linux SSH 服务的命令/SCP 路径能力；后者仍属于 TASK-006 的目标兼容证据。
-- AsyncSSH 默认值有多处用户文件/agent 回退；认证参数和假 HOME 禁止读取测试为强制回归项，尤其 client_keys=[]、known_hosts=b'' 不能出现。
+- AsyncSSH 默认值有多处用户文件/agent 回退；认证参数和假 HOME 禁止读取测试为强制回归项，所有节点须保持 client_keys=None，通过 observer 一次性提供配置 key；agent_path=None 单独不能保证不构造 agent，client_keys=[]、known_hosts=b'' 也不能出现。
 - 总期限/关闭预算可能先于线程 IO 完成；停远端动作与完成本地状态清理是两个边界，测试必须分别断言，不能为准时返回而释放仍写入的锁。
 - JSON 状态与日志路径相撞会破坏信任，故预监听拒绝明确冲突；无需更改管理员配置 schema。
-- 对整体架构无实质偏离；JSON 状态编码、配额获取顺序和端点规范化是原架构未固定的实施细节。Linux lock 分支是委派明确要求的局部兼容，不扩大交付范围。
+- 对整体架构无实质偏离；JSON 状态编码、配额获取顺序和端点规范化是原架构未固定的实施细节。Linux lock 分支是委派明确要求的局部兼容，不扩大交付范围。本次认证参数修正是落实同一“无隐式 agent/default key/user config”安全约束的 AsyncSSH 2.24.1 API 纠正，不是新方案：实际 `src/ssh_mcp_server/ssh.py:50–58,324–339` 与 `tests/test_ssh_integration.py:56–99,102–123` 已分别实现一次性 key 回调、统一 client_keys=None，以及三类认证下禁止用户 SSH 文件/default loader/agent 工厂和先 key 后 password 回退的验证。
 - 需用户决定事项：**无**。无新的需求歧义，不需要 UI designer，也不需要修改 ARCHITECTURE.md。
 
 ## 10. 实施顺序

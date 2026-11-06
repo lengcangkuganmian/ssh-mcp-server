@@ -21,3 +21,19 @@
 - 无需求歧义或整体架构实质偏离，无UI，无需用户确认；未运行测试构建或连接SSH网络。
 - 实施分为两个独立写入范围：known_hosts.py及对应测试；ssh/会话、生命周期、网络fixture及其他测试。两者按设计接口对接，不并发修改同一路径。
 - 基线522项测试结果仅来自前置任务；本任务尚未执行验证，后续由独立runner出具当前代码证据。
+
+## 2026-11-06 — 实施与独立验证通过 / 审查中
+
+- 执行者：两名 fixer-gccode-61sol-high 分别完成状态模块与会话集成；test-runner-gccode-61sol-medium 独立验证。主 agent 整理报告并核对原始pytest/元数据/命令结果文件，未自行运行构建测试。
+- 状态实现：Endpoint/HostKeyPin、严格JSON v1、Windows msvcrt/POSIX flock永久锁文件、端点锁与提交写锁、原子替换及取消线程落定；tests/test_known_hosts.py 121通过、1平台条件跳过，含真实子进程排他与退出释放。
+- 会话实现：observer真实握手/认证/失联、每Node singleflight与代次、租约及Node→global额度、绝对deadline、半连接清理、同锁空闲回收、共享关闭期限；ports/runner注入及app反序生命周期、安全错误和日志边界。
+- 测试隔离：仅fixture-owned数字127.0.0.1临时SSH端点，socket/公开loop入口和Windows Proactor相关路径防护；退出关闭所有已接受连接，普通/HTTP-only/async_runtime仍禁止SSH。真实SSH21项、会话替身30项，并补生命周期/operations/隔离回归。
+- 实施中修复回收与shutdown交错、取消及截止点边界；实施代理最终全量705 passed、1 skipped。仅将独立runner最新结果作为阶段证据。
+- API纠正：AsyncSSH2.24.1显式client_keys列表仍可能构造agent；统一connect(client_keys=None)，通过observer.public_key_auth_requested()一次性返回冻结私钥。真实认证中禁止agent工厂、默认key loader与用户SSH文件读取的测试通过。architect已同步设计§2.2/§6.1/测试矩阵；同一安全要求的API纠正，无整体架构偏离。
+- 独立runner五命令均exitCode0：uv sync --locked --python 3.14；uv lock --check --python 3.14；uv run --locked python -m pytest -q -rs -o junit_family=xunit1 --junitxml=<scratch>/task003-independent.xml；uv run --locked ssh-mcp-server --version；uv build。
+- 最新全量706项：705 passed / 0 failed / 0 errors / 1 skipped，16.91s，pytest无warnings。唯一skip为tests/test_known_hosts.py:1014 POSIX flock/权限需POSIX主机，本轮Windows未实测。
+- 环境Windows11 x64 / Python3.14.8 / AsyncSSH2.24.1 / uv0.13.0；CLI ssh-mcp-server0.1.0。sync仅hardlink退回复制性能提示，不影响成功；git diff --check exit0，设计文档仅Git换行转换提示。
+- 构建产物：dist/ssh_mcp_server-0.1.0-py3-none-any.whl（44943bytes，SHA256 EC5F3D5BE7FDDC4539C057C486DDC238D9CB62F67801DE402FABF4082EDFEA03）；sdist ssh_mcp_server-0.1.0.tar.gz（39655bytes，SHA256 124F16BF383AC921B568F9FE92AF3CE9500476446F8E37032BD6D710F2D5DE28）。产物不入Git。
+- 原始证据：session scratch/task003-independent-{01-sync,02-lock-check,03-pytest,04-version,05-build}.log及各result.json、task003-independent.xml、metadata/artifact-metadata日志。
+- 六项标准均有当前测试证据映射；Windows OS排他已实测；真实Windows/Linux目标兼容仍属TASK-006，不把loopback当作实机证据。未发现本任务技术阻塞。
+- 提交实施后进行一次只读审查，关注认证来源、TOFU发布、取消提交一致性、代次/租约回收与shutdown及隔离fixture。最终验收再独立运行构建和全量测试，不推送、不部署。

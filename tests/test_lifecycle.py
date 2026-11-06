@@ -42,8 +42,9 @@ def test_bad_redaction_regex_prevents_audit_and_listener(load, monkeypatch):
 
 @pytest.mark.parametrize("phase", ["mkdir", "open", "write", "flush"])
 def test_audit_startup_io_failure_rejects_before_listener(load, monkeypatch, capsys, phase):
-    snapshot = load({"groups": []})
+    snapshot = load({"groups": [], "logging": {"path": "audit/operations.jsonl"}})
     original_open = Path.open
+    original_mkdir = Path.mkdir
     sinks = []
     original_sink = app.JsonlAuditSink
     class ObservedSink(original_sink):
@@ -68,7 +69,11 @@ def test_audit_startup_io_failure_rejects_before_listener(load, monkeypatch, cap
         def flush(self):
             failure()
     if phase == "mkdir":
-        monkeypatch.setattr(Path, "mkdir", failure)
+        def mkdir(self, *args, **kwargs):
+            if self == snapshot.logging.path.parent:
+                failure()
+            return original_mkdir(self, *args, **kwargs)
+        monkeypatch.setattr(Path, "mkdir", mkdir)
     else:
         def opened(self, mode="r", *args, **kwargs):
             if self == snapshot.logging.path and mode == "ab":
@@ -228,4 +233,149 @@ def test_shutdown_finishes_admitted_calls_before_audit_close(http_service):
             assert rows[-1]["event"] == "finished"
             assert rows[-1]["error_code"] == "SERVICE_STOPPING"
             assert not runtime.sink.available and not runtime.runner._active
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("target", ["state", "lock", "backup"])
+def test_L1_state_and_log_path_conflicts_prevent_all_resources(load, monkeypatch, target):
+    snapshot = load({"groups": []})
+    state = snapshot.state.known_hosts
+    path = state if target == "state" else state.with_name(state.name + ".lock")
+    if target == "backup":
+        snapshot = replace(snapshot, state=replace(snapshot.state,
+            known_hosts=snapshot.logging.path.with_name(snapshot.logging.path.name + ".1")))
+    else:
+        snapshot = replace(snapshot, logging=replace(snapshot.logging, path=path))
+    monkeypatch.setattr(app, "JsonlAuditSink", lambda *args: pytest.fail("audit constructed"))
+    async def scenario():
+        with pytest.raises(StartupError) as error:
+            await app.serve(snapshot)
+        assert error.value.code == "HOST_KEY_STATE_STARTUP_FAILED"
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fault", ["locked", "malformed"])
+def test_L1_state_failure_precedes_audit_and_releases_lock(load, monkeypatch, fault):
+    from ssh_mcp_server.known_hosts import HostKeyStore
+    snapshot = load({"groups": []})
+    monkeypatch.setattr(app, "JsonlAuditSink", lambda *args: pytest.fail("audit constructed"))
+    async def scenario():
+        first = HostKeyStore(snapshot.state.known_hosts)
+        if fault == "locked":
+            await first.start()
+        else:
+            snapshot.state.known_hosts.parent.mkdir(parents=True, exist_ok=True)
+            snapshot.state.known_hosts.write_bytes(b"{DIAGNOSTIC_SENTINEL")
+        try:
+            with pytest.raises(StartupError) as error:
+                await app.serve(snapshot)
+            assert error.value.code == ("HOST_KEY_STATE_LOCKED" if fault == "locked" else "HOST_KEY_STATE_STARTUP_FAILED")
+            assert "DIAGNOSTIC_SENTINEL" not in str(error.value)
+        finally:
+            await first.aclose()
+        if fault == "malformed":
+            snapshot.state.known_hosts.unlink()
+        reopened = HostKeyStore(snapshot.state.known_hosts)
+        await reopened.start()
+        await reopened.aclose()
+    asyncio.run(scenario())
+
+
+def test_L1_key_import_failure_closes_audit_then_unlocks_state(load, keys, monkeypatch):
+    from ssh_mcp_server import ssh
+    from ssh_mcp_server.known_hosts import HostKeyStore
+    snapshot = load({"groups": [{"name": "group", "nodes": [{
+        "name": "node", "host": "test.example.invalid", "username": "TEST_ONLY_USER",
+        "private_key": str(keys[0]),
+    }]}]})
+    sinks = []
+    original = app.JsonlAuditSink
+    class ObservedSink(original):
+        def __init__(self, *args):
+            super().__init__(*args)
+            sinks.append(self)
+    def fail(*args, **kwargs):
+        raise OSError("DIAGNOSTIC_SENTINEL")
+    monkeypatch.setattr(app, "JsonlAuditSink", ObservedSink)
+    monkeypatch.setattr(ssh.asyncssh, "import_private_key", fail)
+    monkeypatch.setattr(app, "_Server", lambda *args: pytest.fail("listener constructed"))
+    async def scenario():
+        with pytest.raises(StartupError) as error:
+            await app.serve(snapshot)
+        assert error.value.code == "KEY_LOAD_FAILED"
+        assert sinks[0]._closed
+        store = HostKeyStore(snapshot.state.known_hosts)
+        await store.start()
+        await store.aclose()
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+    asyncio.run(scenario())
+
+
+def test_L2_E2_reverse_cleanup_keeps_safe_logging_until_state_unlock(load, monkeypatch, capsys):
+    events = []
+    root_handlers = logging.getLogger().handlers[:]
+    class Store:
+        def __init__(self, path):
+            pass
+        async def start(self):
+            events.append("state.start")
+        async def aclose(self):
+            logging.getLogger("asyncssh.child").warning("DIAGNOSTIC_SENTINEL")
+            events.append("state.close")
+            assert logging.getLogger().handlers != root_handlers
+    class Sink:
+        available = True
+        def __init__(self, *args):
+            pass
+        async def start(self):
+            events.append("audit.start")
+        async def aclose(self):
+            events.append("audit.close")
+    class Sessions:
+        def __init__(self, *args):
+            pass
+        async def start(self):
+            events.append("sessions.start")
+        def begin_stopping(self, deadline=None):
+            self.deadline = deadline
+        async def aclose(self, deadline):
+            assert deadline == self.deadline
+            events.append("sessions.close")
+            logging.getLogger("asyncssh.child").error("DIAGNOSTIC_SENTINEL")
+    class Server:
+        started = True
+        def __init__(self, config, runner):
+            assert isinstance(runner.sessions, Sessions)
+        async def serve(self):
+            events.append("http")
+    monkeypatch.setattr(app, "HostKeyStore", Store)
+    monkeypatch.setattr(app, "JsonlAuditSink", Sink)
+    monkeypatch.setattr(app, "SessionManager", Sessions)
+    monkeypatch.setattr(app, "_Server", Server)
+    asyncio.run(app.serve(load({"groups": []})))
+    assert events == ["state.start", "audit.start", "sessions.start", "http",
+                      "sessions.close", "audit.close", "state.close"]
+    assert logging.getLogger().handlers == root_handlers
+    assert "DIAGNOSTIC_SENTINEL" not in capsys.readouterr().err
+
+
+@pytest.mark.http_integration
+def test_F1_http_only_still_forbids_ssh():
+    import asyncssh
+    with pytest.raises(AssertionError):
+        asyncssh.connect("127.0.0.1", 22, config=None)
+    with pytest.raises(AssertionError):
+        asyncssh.listen("127.0.0.1", 0, config=None)
+
+
+def test_F1_async_runtime_forbids_ssh_and_loop_bypasses():
+    import asyncssh
+    with pytest.raises(AssertionError):
+        asyncssh.connect("127.0.0.1", 22, config=None)
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        with pytest.raises(AssertionError):
+            await loop.create_connection(asyncio.Protocol, "127.0.0.1", 22)
+        with pytest.raises(AssertionError):
+            await loop.create_server(asyncio.Protocol, "127.0.0.1", 0)
     asyncio.run(scenario())

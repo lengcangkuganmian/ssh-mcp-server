@@ -202,6 +202,25 @@ def test_restart_loads_json_env_and_rules(ssh_service, http_service, tmp_path):
     asyncio.run(scenario())
 
 
+def test_config_path_defaults_to_fixture_environment(http_service, tmp_path):
+    async def scenario():
+        config = tmp_path / "config.json"
+        env = tmp_path / ".env"
+        config.write_text(json.dumps({"groups": []}), encoding="utf-8")
+        env.write_text("SSH_MCP_BEARER_TOKEN=TEST_ENV_FILE_TOKEN\n", encoding="utf-8")
+        async with http_service(config_path=config, env_file=env) as runtime:
+            async with httpx.AsyncClient(trust_env=False) as client:
+                response = await client.post(runtime.url, headers={"Authorization": "Bearer TEST_ENV_FILE_TOKEN"})
+                assert response.status_code == 401
+            async with httpx.AsyncClient(headers={"Authorization": "Bearer " + FAKE_TOKEN}, trust_env=False) as client:
+                async with streamable_http_client(runtime.url, http_client=client) as (read, write, _):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        result = await session.call_tool("list_nodes", {})
+                        assert not result.isError and result.structuredContent["data"]["nodes"] == []
+    asyncio.run(scenario())
+
+
 def test_dual_marker_network_guard(ssh_service, http_service):
     async def scenario():
         async with ssh_service() as ssh, http_service(config={"groups": []}) as http:

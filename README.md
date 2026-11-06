@@ -208,9 +208,9 @@ uv sync --locked --python 3.14
 uv run --locked python -m pytest
 uv run --locked ssh-mcp-server --version
 uv build
-uv run --locked python scripts/verify_artifacts.py --wheel .\dist\ssh_mcp_server-0.1.0-py3-none-any.whl --sdist .\dist\ssh_mcp_server-0.1.0.tar.gz --output-dir "$env:PI_SCRATCH_DIR\task006-artifacts"
+uv run --locked python scripts/verify_artifacts.py --wheel .\dist\ssh_mcp_server-0.1.0-py3-none-any.whl --sdist .\dist\ssh_mcp_server-0.1.0.tar.gz --output-dir (Join-Path $env:TEMP 'ssh-mcp-artifacts')
 ```
 
-产物验证要求 Windows/Python 3.14，输出目录必须位于源码树外；每次创建独立子目录并保存 `result.json`、日志、锁定运行依赖及两个隔离环境。脚本安全解压并重建 sdist，再分别验证入口、版本、安装来源与 loopback HTTP；构建及安装可能访问包索引，不承诺离线或逐字节可重现。平台不适用的 pytest skip 须单独报告。
+产物验证要求 Windows/Python 3.14，输出目录必须位于源码树外，可自行选择；每次创建独立子目录并保存 `result.json`、日志、锁定运行依赖及两个隔离环境。脚本安全解压并重建 sdist，再分别验证入口、版本、安装来源与 loopback HTTP；构建及安装可能访问包索引，不承诺离线或逐字节可重现。平台不适用的 pytest skip 须单独报告。
 
 测试使用临时配置、假凭据、动态生成密钥及 loopback 官方 SDK/SSH 服务，不连接生产节点。SSH 集成测试仅放行 fixture 所有的数值 `127.0.0.1` 临时端口。隔离服务不代表实机兼容，Linux/Windows 目标逐项状态及实机操作见 [兼容性记录](docs/compatibility.md)。

@@ -2,7 +2,11 @@
 
 ## Windows 本地基线
 
-运行环境为 Windows、Python 3.14、uv 和仓库锁定依赖。TASK-006 最终代码的独立全量测试、构建和产物验证结果：待后续 test-runner 填写日期、提交、Windows/Python/uv/依赖版本、命令、退出码、通过/失败/skip 数及原因和 scratch 证据路径。前置任务的 819 passed 是历史基线，不是本任务结果。
+2026-11-06 17:21:27 +08:00 的独立初验环境：Windows 11 企业版 10.0.26300 x64，uv 0.13.0，Python 3.14.8，mcp 1.30.0、asyncssh 2.24.1、pydantic 2.14.2。执行时 HEAD 为 `19cf8ce`，实施改动尚未提交；此记录不是对后续提交 `389cbf2` 的重跑。最终复验结果见 [TASK-006 开发历史](../agents/dev_history/TASK-006.md)。
+
+`uv sync --locked --python 3.14`、`uv lock --check --python 3.14` 成功；全量测试 832 项，831 passed、0 failed、1 skipped，耗时 28.04 秒。唯一 skip 为 `tests/test_known_hosts.py:1014` 的 POSIX flock 权限测试，在 Windows 不适用。`ssh-mcp-server --version` 为 0.1.0；`uv build`、`git diff --check` 及双产物隔离验证均通过。
+
+初验产物：wheel 57383 字节，SHA-256 `65332e4d85dc9d20ea67778ffac411142c304ffc71c3119b6b8faa9631b616a4`；sdist 50657 字节，SHA-256 `e1b13b289cba55cc62abdb44e065568512adceebbbaf49654d5e8553a5e64245`。非秘密本地证据相对于当次会话 `$env:PI_SCRATCH_DIR`：测试日志 `task006-initial-tests.log`、JUnit `task006-initial-tests.xml`，双产物结果 `task006-independent-artifacts/run-b2870871b0784719912b263706495ff3/result.json`。
 
 ## 隔离自动化证据
 

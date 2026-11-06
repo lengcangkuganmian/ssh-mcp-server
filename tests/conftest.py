@@ -326,7 +326,7 @@ def keys(tmp_path):
 
 
 @pytest.fixture
-def http_service(load, document, tmp_path, monkeypatch, isolated):
+def http_service(load, document, tmp_path, monkeypatch, isolated, environment):
     """Run the production lifecycle on loopback; no health or shutdown route."""
     import asyncio
     from contextlib import asynccontextmanager
@@ -344,7 +344,7 @@ def http_service(load, document, tmp_path, monkeypatch, isolated):
             if config is not None or env_file is None:
                 raise ValueError("config_path requires env_file and excludes config")
             snapshot = app.prepare(config_path, env_file, env_file_explicit=True,
-                                   environ=environment() if environ is None else environ)
+                                   environ=environment if environ is None else environ)
         else:
             snapshot = load(document if config is None else config)
         policy = isolated if isinstance(isolated, _SSHNetworkPolicy) else None

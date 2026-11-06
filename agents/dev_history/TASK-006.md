@@ -31,3 +31,19 @@
 - 独立产物验证通过：源码外两个 venv 分别安装 wheel 与 sdist 重建 wheel，console 入口/版本、site-packages 来源、四工具 schema、真实 HTTP、无 Token 401 及正常清理均通过。
 - 原始输出/JUnit：session scratch/task006-initial-tests.log、task006-initial-tests.xml；产物证据：session scratch/task006-independent-artifacts/run-b2870871b0784719912b263706495ff3/result.json。
 - Linux/Windows 实机矩阵各项待核验；没有真实目标按验收允许方式交付，不以替身宣称兼容。文档中的独立结果占位将在最终核验后替换。
+
+## 2026-11-06 — 集中审查完成与收尾修正
+
+- 审查者：code-reviewer-gccode-61sol-xhigh；本任务仅一次集中审查。结论：无关键问题，一项次要问题。
+- 次要问题：tests/conftest.py:347 在 config_path 模式且省略 environ 时直接调用 pytest fixture environment()，会触发 Fixture called directly；当前重启用例显式 environ={} 所以初验未触发。
+- 决策：由 fixer 注入已解析的 environment fixture 并补省略 environ 的回归；同时填实兼容文档中的独立初验记录，移除结果占位。无须再次广泛审查，完成后独立最终全量及双产物复验。
+- 审查已核实四工具真实网络/双协议 payload、认证拒绝与公开脱敏、JSON/.env 重启、正常关停资源、示例、逐项实机待核验矩阵和双环境安装证据。
+- 初验发生在实施提交前，result.json 中源码 HEAD 为 19cf8ce；实际受验内容通过产物 SHA-256 和执行时点关联，不能冒称该结果为 389cbf2 提交后的重跑。最终复验将记录当时确切代码提交。
+
+## 2026-11-06 — 审查收尾修正完成
+
+- 执行者：fixer-gccode-61sol-high。
+- 新增真实 HTTP 回归先复现 1 failed：Fixture "environment" called directly；修复后网关及示例组 13 passed，指定文件 git diff --check 通过。
+- http_service 注入 environment fixture 并使用已解析映射；回归验证省略 environ 时正常启动、环境 Token 优先于 .env、官方 SDK 调用成功。
+- docs/compatibility.md 已用独立初验环境/统计/产物哈希/时点替换占位，链接本历史取得最终结果；README 使用通用 TEMP 产物证据目录，不依赖宿主 PI_SCRATCH_DIR。
+- 所有审查问题已有具体修正和回归证据；不再次广泛审查。提交修正后进入待验收，由独立运行代理重新执行全量、构建及双产物验证。

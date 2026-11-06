@@ -146,8 +146,13 @@ class AsyncSSHSessionLease:
         """Open metadata or SFTP data channel on this lease."""
         try:
             return await self.connection.start_sftp_client(sftp_version=3)
-        except asyncssh.ChannelOpenError:
-            raise OperationError("PROTOCOL_UNAVAILABLE") from None
+        except BaseException as error:
+            _, cancelled = await _settle(asyncio.create_task(self.invalidate()))
+            if cancelled:
+                raise asyncio.CancelledError
+            if isinstance(error, asyncssh.ChannelOpenError):
+                raise OperationError("PROTOCOL_UNAVAILABLE") from None
+            raise
 
     async def open_scp(self, direction: str, path: str):
         """Open native SCP without shell metacharacters in its quoted argument."""

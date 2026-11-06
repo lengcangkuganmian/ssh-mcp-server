@@ -1,12 +1,14 @@
 """Sequential SFTP and native SCP transfers with per-file staged publication."""
 
 import asyncio
+from contextlib import asynccontextmanager
 import ntpath
 import os
 from pathlib import Path
 import posixpath
 import re
 import stat
+import sys
 import time
 from uuid import uuid4
 
@@ -22,9 +24,10 @@ class TransferState:
     def __init__(self, direction, protocol):
         self.direction, self.protocol = direction, protocol
         self.files = self.dirs = self.bytes = self.links = 0
+        self.uncertain = False
 
     def result(self, context, code=None):
-        partial = bool(code and (self.files or self.dirs or self.links))
+        partial = bool(code and (self.files or self.dirs or self.links or self.uncertain))
         data = TransferData(direction=self.direction, protocol=self.protocol,
                             files_transferred=self.files, directories_created=self.dirs,
                             bytes_transferred=self.bytes, skipped_links=self.links,
@@ -54,6 +57,12 @@ def _component(name):
             or re.fullmatch(r'(?i:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?', name)):
         raise OperationError('PATH_TYPE_CONFLICT')
     return name
+
+
+def _remote_path(path):
+    if '\\' in path:
+        raise OperationError('INVALID_ARGUMENT')
+    return path.rstrip('/') or '/'
 
 
 async def _remote_kind(sftp, path):
@@ -124,8 +133,19 @@ async def _probe(lease):
             first = b''
         if first in (b'\1', b'\2'):
             return
-        await process.wait_closed()
-        if process.exit_status == 127:
+        stderr_task = asyncio.create_task(process.stderr.read(4096))
+        try:
+            await process.wait_closed()
+            diagnostic = (await stderr_task).lower()
+        finally:
+            if not stderr_task.done():
+                stderr_task.cancel()
+                await asyncio.gather(stderr_task, return_exceptions=True)
+        missing = (b'scp' in diagnostic and (
+            b'command not found' in diagnostic or b'not recognized as an internal' in diagnostic
+            or b'is not recognized as the name of a cmdlet' in diagnostic
+            or b'not found' in diagnostic and b'scp:' in diagnostic))
+        if process.exit_status in (127, 9009) or (process.exit_status == 1 and missing):
             raise OperationError('PROTOCOL_UNAVAILABLE')
         raise OperationError('REMOTE_IO_FAILED')
     finally:
@@ -195,11 +215,59 @@ class TransferService:
         self.catalog, self.sessions, self.runner = catalog, sessions, runner
         self.lock = asyncio.Lock()
 
+    def _budget(self):
+        deadline = self.runner.shutdown_deadline if self.runner else None
+        return min(1.0, max(0.0, deadline - time.monotonic())) if deadline is not None else 1.0
+
+    @asynccontextmanager
+    async def _file(self, sftp, lease, *args, **kwargs):
+        remote = await sftp.open(*args, **kwargs)
+        try:
+            yield remote
+        finally:
+            active_error = sys.exc_info()[0] is not None
+            async def close():
+                try:
+                    async with asyncio.timeout(self._budget()):
+                        await remote.close()
+                except Exception:
+                    await lease.invalidate()
+                    if not active_error:
+                        raise OperationError('REMOTE_IO_FAILED') from None
+            _, cancelled = await _settle(asyncio.create_task(close()))
+            if cancelled:
+                raise asyncio.CancelledError
+
+    async def _publish(self, sftp, lease, temp, target, overwrite, state, size):
+        async def commit():
+            try:
+                async with asyncio.timeout(self._budget()):
+                    if overwrite:
+                        await sftp.posix_rename(temp, target)
+                    else:
+                        await sftp.rename(temp, target)
+                state.files += 1
+                state.bytes += size
+            except TimeoutError:
+                state.uncertain = True
+                await lease.invalidate()
+                raise OperationError('REMOTE_IO_FAILED') from None
+            except asyncssh.SFTPFileAlreadyExists:
+                raise OperationError('TARGET_EXISTS') from None
+            except (asyncssh.SFTPConnectionLost, asyncssh.ConnectionLost, OSError):
+                state.uncertain = True
+                await lease.invalidate()
+                raise OperationError('REMOTE_IO_FAILED') from None
+        _, cancelled = await _settle(asyncio.create_task(commit()))
+        if cancelled:
+            raise asyncio.CancelledError
+
     async def execute(self, request, context, state):
         self.catalog.require_node(request.name)
         try:
             if request.protocol == 'scp':
                 validate_scp_path(request.remote_path)
+            remote_path = _remote_path(request.remote_path)
             async with self.lock:
                 lease = await self.sessions.acquire(request.name, context)
                 sftp = await lease.open_sftp()
@@ -207,14 +275,14 @@ class TransferService:
                     if request.protocol == 'scp':
                         await _probe(lease)
                     if state.direction == 'upload':
-                        await self._upload(sftp, lease, Path(request.local_path), request.remote_path, request, state)
+                        await self._upload(sftp, lease, Path(request.local_path), remote_path, request, state)
                     else:
-                        await self._download(sftp, lease, request.remote_path, Path(request.local_path), request, state)
+                        await self._download(sftp, lease, remote_path, Path(request.local_path), request, state)
                 finally:
                     sftp.exit()
                     async def close():
                         try:
-                            async with asyncio.timeout(1):
+                            async with asyncio.timeout(self._budget()):
                                 await sftp.wait_closed()
                         except Exception:
                             await lease.invalidate()
@@ -256,7 +324,7 @@ class TransferService:
         temp = posixpath.join(posixpath.dirname(target), '.ssh-mcp-' + uuid4().hex)
         owned = False
         try:
-            async with sftp.open(temp, 'xb', attrs=asyncssh.SFTPAttrs(permissions=0o600), encoding=None) as remote:
+            async with self._file(sftp, lease, temp, 'xb', attrs=asyncssh.SFTPAttrs(permissions=0o600), encoding=None) as remote:
                 owned = True
                 flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
                 fd = os.open(source, flags)
@@ -271,27 +339,20 @@ class TransferService:
                             await remote.write(chunk)
                             size += len(chunk)
                     else:
-                        await remote.close()
+                        async with asyncio.timeout(self._budget()):
+                            await remote.close()
                         await _scp_send(lease, temp, local, size, _component(source.name))
             await _remote_parents(sftp, target)
             existing = await _remote_kind(sftp, target)
             if existing not in (None, 'file'): raise OperationError('PATH_TYPE_CONFLICT')
             if existing and not req.overwrite: raise OperationError('TARGET_EXISTS')
-            try:
-                if req.overwrite:
-                    await sftp.posix_rename(temp, target)
-                else:
-                    await sftp.rename(temp, target)
-            except asyncssh.SFTPFileAlreadyExists:
-                raise OperationError('TARGET_EXISTS') from None
+            await self._publish(sftp, lease, temp, target, req.overwrite, state, size)
             owned = False
-            state.files += 1
-            state.bytes += size
         finally:
-            if owned:
+            if owned and not state.uncertain:
                 async def cleanup():
                     try:
-                        async with asyncio.timeout(1): await sftp.remove(temp)
+                        async with asyncio.timeout(self._budget()): await sftp.remove(temp)
                     except Exception: pass
                 _, cancelled = await _settle(asyncio.create_task(cleanup()))
                 if cancelled: raise asyncio.CancelledError
@@ -329,7 +390,7 @@ class TransferService:
                 if await _remote_kind(sftp, source) != 'file': raise OperationError('UNSUPPORTED_FILE_TYPE')
                 if req.protocol == 'sftp':
                     size = 0
-                    async with sftp.open(source, 'rb', encoding=None) as remote:
+                    async with self._file(sftp, lease, source, 'rb', encoding=None) as remote:
                         while chunk := await remote.read(131072):
                             local.write(chunk)
                             size += len(chunk)

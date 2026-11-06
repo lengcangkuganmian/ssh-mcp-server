@@ -79,7 +79,8 @@ asyncio.run(main())
 
 两工具均接受 `name`、`local_path`、`remote_path`，可选 `protocol`（默认 `sftp`，也可选 `scp`）、`recursive` 和 `overwrite`（均默认 false）。`local_path` 是服务进程所在机器的 Windows 驱动器或 UNC 绝对路径，不是 MCP 客户端机器的路径；远端路径由服务器解释。单文件目标为精确文件名，目录目标为精确目录根，目录须显式设置 `recursive=true`，保留空目录。
 
-默认拒绝覆盖文件；`overwrite=true` 只替换普通文件，目录合并但不转换冲突类型。源链接及 Windows reparse 项跳过并计数，目标链接拒绝；完成文件与新建目录不会在后续失败时回滚。结果和审计包含文件、字节、创建目录、跳过链接及 partial 计数，不包含文件内容。单次总超时包括排队和连接，不自动重试。
+默认拒绝覆盖文件；`overwrite=true` 只替换普通文件，目录合并但不转换冲突类型。本地源链接及 Windows reparse 项跳过并计数，本地目标链接或 reparse 拒绝；远端 SFTP v3 无法识别所有 Windows reparse 类型，不保证跳过或拒绝所有远端 reparse。完成文件与新建目录不会在后续失败时回滚。结果和审计包含文件、字节、创建目录、跳过链接及 partial 计数，不包含文件内容。单次总超时包括排队和连接，不自动重试；提交确认超时可能已有副作用，partial=true 表示结果不确定。
+远端路径使用正斜杠；SFTP 路径包含反斜杠时在传输前返回 `INVALID_ARGUMENT`，SCP 返回 `SCP_PATH_UNSUPPORTED`，以避免绕过父目录检查。
 
 SCP 内容使用原生 SCP，目录和提交元数据需要同一 SSH 连接提供 SFTP；缺少协议不会回退。为避免默认 shell 歧义，SCP 路径仅接受字母、数字、中文等字母数字、空格及 `/._-:`，不支持反斜杠和 shell 元字符；不支持的路径返回 `SCP_PATH_UNSUPPORTED`。Windows 目标默认 shell、SCP 中文与空格路径及 SFTP 路径映射尚需真实目标核验；隔离 SSH 测试不代表实机兼容。默认无覆盖发布依赖目标 SFTP 无覆盖 rename 或本地硬链接能力，能力不足会失败。
 

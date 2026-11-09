@@ -78,3 +78,10 @@
 - 最终 scratch 证据：task007-acceptance-tests.log/xml、task007-acceptance-build.log、task007-acceptance-members.log、task007-acceptance-diff-check.log。
 - 已完成实现、独立全量回归、构建、一次审查及唯一问题修复，六项验收均有对应证据。任务保持「待验收」；用户确认后才合并 master、删除任务分支并标记已完成。不推送远程。
 - 尚未覆盖的外部实机和远端/内核边界沿用上文记录及 README/docs/compatibility，不作为本次受控验收的已验证承诺。
+
+## 2026-11-09 13:32 +08:00 — 用户验收确认与合并授权
+
+- 用户明确确认：「完成，合并」。
+- TASK-007 状态更新为「已完成」，更新时间为 2026-11-09；此前最终独立验证为 981 passed / 1 skipped，构建通过。
+- 将本次验收记录随任务分支提交，以 --no-ff 合并至项目主分支 master，保留任务历史，并删除已合并的 task/TASK-007 分支；不推送远程。
+- 本次仅更新流程记录和执行 Git 收尾，不修改业务代码；沿用已完成的独立验收结果，不重复运行测试。

@@ -20,6 +20,17 @@ uv run --locked ssh-mcp-server --config .\config.json
 
 默认监听 `http://127.0.0.1:8765/mcp`，配置成功后持续运行，Ctrl+C 停止。入口保持 `ssh-mcp-server = "ssh_mcp_server:main"`，版本为 `0.1.0`；`--help` 和 `--version` 不读取配置或秘密。服务以单进程、单 worker 运行，不启用 reload。配置、凭据和 Token 变化需要重启。
 
+独立安装 wheel（无需仓库或源码 .venv；将路径替换为实际 wheel）：
+
+```powershell
+uv venv --python 3.14 .\ssh-mcp-env
+uv pip install --python .\ssh-mcp-env\Scripts\python.exe C:\path\ssh_mcp_server-0.1.0-py3-none-any.whl
+.\ssh-mcp-env\Scripts\ssh-mcp-server.exe --version
+.\ssh-mcp-env\Scripts\ssh-mcp-server.exe --config .\config.json --env-file .\.env
+```
+
+安装 sdist 时需要可用的构建后端依赖和构建环境。配置示例中的 `gbk` 仅为示例，`encoding` 必须按实际目标输出选择；`os_type` 仅是元数据，不选择 shell。
+
 ## MCP 接入与认证
 
 客户端选择 Streamable HTTP，URL 为 `http://127.0.0.1:8765/mcp`，每个请求发送 `Authorization: Bearer <服务Token>`。一个 Token 可访问全部配置节点。初始化、通知、工具列表、工具调用、ping、GET/SSE、DELETE 和重连请求均重新鉴权，session ID 不替代 Token；缺失、格式错误、不匹配或重复 Authorization 统一返回 401。Token 只能使用 ASCII 字母、数字、`.`、`_`、`~`、`+`、`/`、`-`，并可带尾部 `=`；空白和 Unicode 非法，监听前拒绝，不会自动 trim。
@@ -53,6 +64,34 @@ async def main():
 asyncio.run(main())
 ```
 
+仓库内也可执行 `uv run --locked python examples/http_client.py`；事先在当前进程设置 `SSH_MCP_BEARER_TOKEN`，可选设置 `SSH_MCP_URL`。示例默认只调用 `list_nodes`，不会执行命令或传输文件。
+
+四工具的 `arguments` JSON 示例，须替换节点与路径；目标命令必须适配管理员确认的默认 shell：
+
+| 工具 | 必填 | 可选 |
+| --- | --- | --- |
+| list_nodes | 无 | name、group、tags |
+| execute_command | name、command | 无 |
+| upload、download | name、local_path、remote_path | protocol、recursive、overwrite |
+
+```json
+{"name":"example-key-node","group":"example-linux","tags":["example","linux"]}
+```
+
+```json
+{"name":"example-key-node","command":"printf 'one\\n'\nprintf 'two\\n'"}
+```
+
+```json
+{"name":"example-key-node","local_path":"C:\\transfer\\source","remote_path":"/test/source","protocol":"sftp","recursive":true,"overwrite":false}
+```
+
+```json
+{"name":"example-key-node","local_path":"C:\\transfer\\download","remote_path":"/test/source","protocol":"scp","recursive":true,"overwrite":false}
+```
+
+以上依次为 list_nodes、execute_command、upload、download 的参数，最后两项的本地路径均属于服务主机。示例命令是 POSIX shell 语法，不保证适用于其他默认 shell。
+
 ## list_nodes
 
 仅接受可省略的 `name`、`group`、`tags`。name/group 区分大小写且精确匹配，多个 tags 按 ALL 匹配，各条件按 AND 组合；`tags: []` 表示无标签约束，重复查询标签幂等。不排序，保留配置顺序；无匹配和空目录均成功返回空列表。显式 null、空名称、首尾空白、错误类型和额外字段均拒绝，不能通过参数覆盖 host/port/username/凭据，也没有 os_type 筛选或分页。
@@ -72,7 +111,7 @@ asyncio.run(main())
 返回 `stdout`、`stderr`、`exit_code`、`duration_ms`、`timed_out`、`output_limited` 和始终为 true 的 `remote_process_may_continue`。两个输出流并行读取，按合计原始字节限制保留，恰好等于上限仍成功；截断的字符以替换字符显示。目标真实输出原样返回，可能包含敏感信息。非零退出、缺失状态、超时及超限均为失败；超时或超限可带部分输出。总时限包含排队、连接与执行，已发送命令不会自动重试。
 配置 `utf-16` 或 `utf-32` 时，输出流缺少完整 BOM 则不猜测字节序，该流每个保留字节显示为一个替换字符；有 BOM 的流正常增量解码，截断或非法字符以替换字符表示。
 
-关闭通道或发送终止请求不证明远端进程已经终止；不提供后台任务、查询或停止工具。网关错误使用固定消息，审计不保存输出，脱敏仅作用于日志副本。真实 Linux/Windows SSH 目标的兼容验收留待 TASK-006。
+关闭通道或发送终止请求不证明远端进程已经终止；不提供后台任务、查询或停止工具。网关错误使用固定消息，审计不保存输出，脱敏仅作用于日志副本。真实目标验证状态见 [兼容性记录](docs/compatibility.md)。
 取消或超限时关闭命令通道；读取任务在清理预算耗尽后仍未退出时，连接代际会被 abort 并等待读取任务收敛，关停也等待已登记的操作。对完全不响应取消且不随连接关闭结束的任意协程或系统调用，不能保证硬实时结束。
 
 ## upload 与 download
@@ -157,6 +196,8 @@ started 持久化失败时不执行回调。finished 失败保留实际 ok/data/
 
 退出码：帮助/版本/正常停止为 0，CLI、配置、非法 Token、审计和已分类 HTTP 启动错误为 2，未分类内部错误或异常中断为 1。诊断只包含固定类别及受控配置字段位置，不输出输入值、连接信息、路径或异常链。
 
+常见故障：Token 缺失或错误检查环境及 401；403 检查精确 Origin；配置或私钥错误检查路径与 passphrase；`SSH_AUTH_FAILED` 核验目标凭据；`HOST_KEY_CHANGED` 按上述停服、独立核验和备份后轮换；`PROTOCOL_UNAVAILABLE` 检查子系统和 scp；`TARGET_EXISTS`、`PATH_TYPE_CONFLICT` 检查目标与覆盖设置；`AUDIT_UNAVAILABLE` 检查日志路径和权限并停服修复后重启，不重放操作。
+
 ## 本地文件保护与验证
 
 .gitignore 覆盖实际配置、.env、secrets、runtime、私钥、日志、缓存和 dist，反向保留示例及 uv.lock。自定义路径请放在忽略目录或自行添加本地忽略；忽略规则不会删除已跟踪秘密。
@@ -167,6 +208,9 @@ uv sync --locked --python 3.14
 uv run --locked python -m pytest
 uv run --locked ssh-mcp-server --version
 uv build
+uv run --locked python scripts/verify_artifacts.py --wheel .\dist\ssh_mcp_server-0.1.0-py3-none-any.whl --sdist .\dist\ssh_mcp_server-0.1.0.tar.gz --output-dir (Join-Path $env:TEMP 'ssh-mcp-artifacts')
 ```
 
-测试使用临时配置、假凭据、动态生成密钥及 loopback 官方 SDK/SSH 服务，不连接生产节点。SSH 集成测试仅放行 fixture 所有的数值 `127.0.0.1` 临时端口，普通、HTTP-only 和异步替身测试仍禁止 SSH；事件循环公开建连入口与 Windows ConnectEx 路径也受目的端点防护。真实 SSH 覆盖认证、签名、TOFU 保存/重启/换钥及断开；事件屏障替身覆盖共享建连、取消、配额、空闲回收和退出竞态。构建产物为 dist/ 下的 0.1.0 wheel/sdist。Linux/Windows SSH 目标的命令、传输兼容和最终四工具综合验证留后续任务，当前证据不代表实机兼容验收。
+产物验证要求 Windows/Python 3.14，输出目录必须位于源码树外，可自行选择；每次创建独立子目录并保存 `result.json`、日志、锁定运行依赖及两个隔离环境。脚本安全解压并重建 sdist，再分别验证入口、版本、安装来源与 loopback HTTP；构建及安装可能访问包索引，不承诺离线或逐字节可重现。平台不适用的 pytest skip 须单独报告。
+
+测试使用临时配置、假凭据、动态生成密钥及 loopback 官方 SDK/SSH 服务，不连接生产节点。SSH 集成测试仅放行 fixture 所有的数值 `127.0.0.1` 临时端口。隔离服务不代表实机兼容，Linux/Windows 目标逐项状态及实机操作见 [兼容性记录](docs/compatibility.md)。

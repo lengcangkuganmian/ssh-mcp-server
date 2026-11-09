@@ -17,3 +17,20 @@
 - 边界：业务 deadline 停止新动作，取消传播可等待已启动系统调用；无法确认远端提交/清理标记 partial，不保证远端任意进程死亡。
 - 独立基线：Windows Python 3.14.8；uv run pytest -q 为 832 passed / 1 skipped（POSIX 文件锁权限专用）；uv build 成功生成 0.1.0 wheel/sdist。
 - 调度错误已按错题本要求记录并单独提交 4e1d9e7，不影响实现或验证。
+
+## 2026-11-09 — 实施交付，独立验证中
+
+- 执行者：fixer-gccode-61sol-high；未提交，未修改流程受限文件。
+- 新增 src/ssh_mcp_server/local_io.py：单 worker 所有权、deadline/AnyIO/重复取消、迟到句柄接管、短写、128 KiB 分块及 128 项目录批次。
+- 修改 ssh.py：SFTP 明确能力拒绝保留健康代际；SCP opener 在 pending/迟到取消时精确退役并 join，统一覆盖 probe/-t/-f。
+- 修改 transfer.py：源父链在目标副作用前逐级预检并复查；本地阻塞 I/O 异步托管；owned 暂存台账和必要单次清理租约；确认发布先计数，未知副作用保留 partial，不重发传输。
+- 测试覆盖：新增 test_local_io.py；扩充 transfer、transfer_integration、sessions、gateway_integration，含真实 Windows junction、隔离 AsyncSSH 缺 SFTP、SCP 三阶段 pending、慢 I/O 并行推进/清理顺序、真实 HTTP 与审计资源收尾。
+- README.md 与 docs/compatibility.md 更新实际行为与证据，模拟远端元数据及未连接实机均明确标注。
+- 实施代理自测：uv run --locked python -m pytest -q -rs -o junit_family=xunit1 --junitxml=<scratch>/task007-final-tests.xml，975 passed / 1 skipped，40.25 秒；uv build 成功，wheel/sdist 均含 local_io.py；git diff --check 通过。
+- 当前由独立 test-runner 重新验证全量、构建和验收映射，测试通过后进入审查。
+
+## 2026-11-09 — 独立测试通过，进入审查
+
+- 执行者：test-runner-gccode-61sol-medium；独立日志 task007-independent-tests.log 显示 975 passed / 1 skipped，39.90 秒，唯一跳过为 Windows 不适用的 POSIX flock/权限测试。
+- 锁定环境全量命令：uv run --locked python -m pytest -q -rs -o junit_family=xunit1 --junitxml=<scratch>/task007-independent-tests.xml；uv build 生成 wheel/sdist 成功。
+- 主 agent 据独立结果提交实施阶段；随后由 code-reviewer 进行一次聚焦审查，问题修复与针对性复验按实际发现执行。

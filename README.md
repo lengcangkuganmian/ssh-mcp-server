@@ -118,10 +118,17 @@ asyncio.run(main())
 
 两工具均接受 `name`、`local_path`、`remote_path`，可选 `protocol`（默认 `sftp`，也可选 `scp`）、`recursive` 和 `overwrite`（均默认 false）。`local_path` 是服务进程所在机器的 Windows 驱动器或 UNC 绝对路径，不是 MCP 客户端机器的路径；远端路径由服务器解释。单文件目标为精确文件名，目录目标为精确目录根，目录须显式设置 `recursive=true`，保留空目录。
 
-默认拒绝覆盖文件；`overwrite=true` 只替换普通文件，目录合并但不转换冲突类型。本地源链接及 Windows reparse 项跳过并计数，本地目标链接或 reparse 拒绝；远端 SFTP v3 无法识别所有 Windows reparse 类型，不保证跳过或拒绝所有远端 reparse。完成文件与新建目录不会在后续失败时回滚。结果和审计包含文件、字节、创建目录、跳过链接及 partial 计数，不包含文件内容。单次总超时包括排队和连接，不自动重试；提交确认超时可能已有副作用，partial=true 表示结果不确定。
-远端路径使用正斜杠；SFTP 路径包含反斜杠时在传输前返回 `INVALID_ARGUMENT`，SCP 返回 `SCP_PATH_UNSUPPORTED`，以避免绕过父目录检查。
+默认拒绝覆盖文件；`overwrite=true` 只替换普通文件，目录合并但不转换冲突类型。两协议、两方向都先逐级检查源父目录，再创建目标目录或暂存文件、探测 SCP 或发送 payload。本地源父级为 symlink、junction 或其他 reparse，或远端源父级为 symlink 时，返回 `PATH_TYPE_CONFLICT`；父级不存在返回 `PATH_NOT_FOUND`。父级拒绝不计入 skipped_links。检查保留输入中的 `..` 访问证据，不能通过 `linked/../file` 绕过；递归项和提交前继续复查，但不保证消除其他进程修改路径带来的 TOCTOU。
 
-SCP 内容使用原生 SCP，目录和提交元数据需要同一 SSH 连接提供 SFTP；缺少协议不会回退。为避免默认 shell 歧义，SCP 路径仅接受字母、数字、中文等字母数字、空格及 `/._-:`，不支持反斜杠和 shell 元字符；不支持的路径返回 `SCP_PATH_UNSUPPORTED`。Windows 目标默认 shell、SCP 中文与空格路径及 SFTP 路径映射尚需真实目标核验；隔离 SSH 测试不代表实机兼容。默认无覆盖发布依赖目标 SFTP 无覆盖 rename 或本地硬链接能力，能力不足会失败。
+源叶项自身为链接或本地 Windows reparse 时仍跳过并计数，目标链接或 reparse 拒绝；远端 SFTP v3 无法识别所有 Windows reparse 类型，不保证跳过或拒绝所有远端 reparse。完成文件与新建目录不会在后续失败时回滚。结果和审计包含文件、字节、创建目录、跳过链接及 partial，不包含文件内容。确认提交的文件/字节数是已完成量的下界；失败时 `partial=true` 既可表示已知部分完成，也可表示提交或清理无法确认，即使文件/字节数均为 0。`partial=false` 也不证明远端进程已经终止。
+
+远端路径使用正斜杠；SFTP 路径包含反斜杠时在传输前返回 `INVALID_ARGUMENT`，SCP 返回 `SCP_PATH_UNSUPPORTED`，以避免绕过父目录检查。SCP 内容使用原生 SCP，目录和提交元数据需要 SSH 连接提供 SFTP；缺少协议返回 `PROTOCOL_UNAVAILABLE`，不会回退。明确拒绝 SFTP 子系统且连接仍健康时保留原共享连接代际，并行及后续命令可继续使用；协商半开、超时或连接损坏时退役对应旧代际，后续调用按需建连，不重放已发送操作。
+
+SCP 探测、上传和下载都持有尚未返回的进程打开任务。打开期间取消或超时会退役其连接代际、观察打开任务和迟到返回的进程并等待关闭；同一旧代际上的在途命令可能因此失败。失败收尾只删除本次确认排他创建的暂存项；旧连接已退役时，先归还旧租约，再通过正常信任与并发额度取得至多一次新租约，仅执行 SFTP 元数据清理。不会重发 payload 或提交；停止服务、清理重连失败或删除确认丢失时保留 partial 不确定边界。关闭 SSH 或发送终止请求不能证明任意真实目标系统中的进程已被杀。
+
+本地文件检查、打开、目录分批遍历、读写、关闭和发布均通过受拥有的 worker 异步等待。总 deadline 包含排队和连接，并作为停止新业务动作的时点；已启动系统调用必须先结束，接管句柄或已完成发布的计数，再关闭和删除暂存项；完成收尾后才释放锁/租约及写 finished。取消、超时响应和关停因此可能晚于 deadline；等待期间事件循环和并行命令仍可推进。不会弃置后台文件 I/O，也不保证永久卡死的内核调用能结束。
+
+为避免默认 shell 歧义，SCP 路径仅接受字母、数字、中文等字母数字、空格及 `/._-:`，不支持反斜杠和 shell 元字符；不支持的路径返回 `SCP_PATH_UNSUPPORTED`。Windows 目标默认 shell、SCP 中文与空格路径及 SFTP 路径映射尚需真实目标核验；隔离 SSH 测试不代表实机兼容。默认无覆盖发布依赖目标 SFTP 无覆盖 rename 或本地硬链接能力，能力不足会失败。
 
 ## 配置结构与严格校验
 
@@ -196,7 +203,7 @@ started 持久化失败时不执行回调。finished 失败保留实际 ok/data/
 
 退出码：帮助/版本/正常停止为 0，CLI、配置、非法 Token、审计和已分类 HTTP 启动错误为 2，未分类内部错误或异常中断为 1。诊断只包含固定类别及受控配置字段位置，不输出输入值、连接信息、路径或异常链。
 
-常见故障：Token 缺失或错误检查环境及 401；403 检查精确 Origin；配置或私钥错误检查路径与 passphrase；`SSH_AUTH_FAILED` 核验目标凭据；`HOST_KEY_CHANGED` 按上述停服、独立核验和备份后轮换；`PROTOCOL_UNAVAILABLE` 检查子系统和 scp；`TARGET_EXISTS`、`PATH_TYPE_CONFLICT` 检查目标与覆盖设置；`AUDIT_UNAVAILABLE` 检查日志路径和权限并停服修复后重启，不重放操作。
+常见故障：Token 缺失或错误检查环境及 401；403 检查精确 Origin；配置或私钥错误检查路径与 passphrase；`SSH_AUTH_FAILED` 核验目标凭据；`HOST_KEY_CHANGED` 按上述停服、独立核验和备份后轮换；`PROTOCOL_UNAVAILABLE` 检查子系统和 scp；`TARGET_EXISTS`、`PATH_TYPE_CONFLICT` 检查源/目标父目录、链接与覆盖设置；`AUDIT_UNAVAILABLE` 检查日志路径和权限并停服修复后重启，不重放操作。
 
 ## 本地文件保护与验证
 

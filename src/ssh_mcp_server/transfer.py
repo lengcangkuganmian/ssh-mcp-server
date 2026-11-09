@@ -1,7 +1,8 @@
 """Sequential SFTP and native SCP transfers with per-file staged publication."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+from dataclasses import replace
 import ntpath
 import os
 from pathlib import Path
@@ -13,11 +14,29 @@ import time
 from uuid import uuid4
 
 import asyncssh
+import anyio
 
 from .errors import OperationError
+from .local_io import LocalIO
 from .models import TransferData
 from .operations import OperationOutcome, TransferCounts, _settle
 from .ssh import validate_scp_path
+
+
+async def _owned(action):
+    """Observe cleanup errors as values so cancellation keeps its priority."""
+    async def capture():
+        try:
+            return await action, None
+        except BaseException as error:
+            return None, error
+    (result, error), cancelled = await _settle(asyncio.create_task(capture()))
+    if cancelled:
+        raise asyncio.CancelledError
+    await anyio.lowlevel.checkpoint_if_cancelled()
+    if error is not None:
+        raise error
+    return result
 
 
 class TransferState:
@@ -83,9 +102,22 @@ async def _remote_kind(sftp, path):
 
 
 def _local_parents(path):
-    path = Path(path).absolute()
-    for parent in reversed(path.parents):
-        kind = _local_kind(parent)
+    # Keep every traversed component, including links preceding '..'.
+    raw = os.fspath(path)
+    if not os.path.isabs(raw):
+        raw = os.path.join(os.getcwd(), raw)
+    drive, tail = os.path.splitdrive(raw)
+    separators = '/\\' if os.name == 'nt' else '/'
+    tail = tail.rstrip(separators) or (os.sep if tail else '')
+    parts = re.split(r'[/\\]+', tail) if os.name == 'nt' else tail.split('/')
+    current = drive + os.sep if tail.startswith(('/', '\\')) else drive
+    parents = [current]
+    for part in parts[:-1]:
+        if part:
+            current = os.path.join(current, part)
+            parents.append(current)
+    for parent in parents:
+        kind = _local_kind(Path(parent))
         if kind is None: raise OperationError('PATH_NOT_FOUND')
         if kind != 'dir': raise OperationError('PATH_TYPE_CONFLICT')
 
@@ -111,13 +143,24 @@ async def _ack(process):
         raise OperationError('REMOTE_IO_FAILED')
 
 
-async def _finish_process(process, lease):
-    process.close()
+async def _finish_process(process, lease, failed=False):
+    deadline = time.monotonic() + 1
+    manager = getattr(lease, '_manager', None)
+    shutdown = getattr(manager, 'shutdown_deadline', None)
+    if shutdown is not None:
+        deadline = min(deadline, shutdown)
     try:
-        async with asyncio.timeout(1):
+        if failed:
+            try:
+                process.terminate()
+            except Exception:
+                pass
+        process.close()
+        async with asyncio.timeout_at(deadline):
             await process.wait_closed()
     except Exception:
-        await lease.invalidate()
+        retire = getattr(lease, '_retire_and_wait', lease.invalidate)
+        await retire()
 
 
 async def _probe(lease):
@@ -149,8 +192,7 @@ async def _probe(lease):
             raise OperationError('PROTOCOL_UNAVAILABLE')
         raise OperationError('REMOTE_IO_FAILED')
     finally:
-        _, cancelled = await _settle(asyncio.create_task(_finish_process(process, lease)))
-        if cancelled: raise asyncio.CancelledError
+        await _owned(_finish_process(process, lease, sys.exc_info()[0] is not None))
 
 
 async def _scp_send(lease, remote, file, size, name):
@@ -161,7 +203,7 @@ async def _scp_send(lease, remote, file, size, name):
         await _ack(process)
         remaining = size
         while remaining:
-            chunk = file.read(min(131072, remaining))
+            chunk = await file.read(min(131072, remaining))
             if not chunk: raise OperationError('LOCAL_IO_FAILED')
             process.stdin.write(chunk)
             await process.stdin.drain()
@@ -172,8 +214,7 @@ async def _scp_send(lease, remote, file, size, name):
         await process.wait_closed()
         if process.exit_status != 0: raise OperationError('REMOTE_IO_FAILED')
     finally:
-        _, cancelled = await _settle(asyncio.create_task(_finish_process(process, lease)))
-        if cancelled: raise asyncio.CancelledError
+        await _owned(_finish_process(process, lease, sys.exc_info()[0] is not None))
 
 
 async def _scp_receive(lease, remote, file, expected):
@@ -197,7 +238,7 @@ async def _scp_receive(lease, remote, file, expected):
         while remaining:
             chunk = await process.stdout.read(min(131072, remaining))
             if not chunk: raise OperationError('REMOTE_IO_FAILED')
-            file.write(chunk)
+            await file.write_all(chunk)
             remaining -= len(chunk)
         await _ack(process)
         process.stdin.write(b'\0')
@@ -206,8 +247,7 @@ async def _scp_receive(lease, remote, file, expected):
         if process.exit_status != 0: raise OperationError('REMOTE_IO_FAILED')
         return size
     finally:
-        _, cancelled = await _settle(asyncio.create_task(_finish_process(process, lease)))
-        if cancelled: raise asyncio.CancelledError
+        await _owned(_finish_process(process, lease, sys.exc_info()[0] is not None))
 
 
 class TransferService:
@@ -231,21 +271,23 @@ class TransferService:
                     async with asyncio.timeout(self._budget()):
                         await remote.close()
                 except Exception:
-                    await lease.invalidate()
+                    await getattr(lease, '_retire_and_wait', lease.invalidate)()
                     if not active_error:
                         raise OperationError('REMOTE_IO_FAILED') from None
-            _, cancelled = await _settle(asyncio.create_task(close()))
-            if cancelled:
-                raise asyncio.CancelledError
+            await _owned(close())
 
-    async def _publish(self, sftp, lease, temp, target, overwrite, state, size):
+    async def _publish(self, sftp, lease, temp, target, overwrite, state, size, item=None, deadline=None):
         async def commit():
             try:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise OperationError('OPERATION_TIMEOUT')
                 async with asyncio.timeout(self._budget()):
                     if overwrite:
                         await sftp.posix_rename(temp, target)
                     else:
                         await sftp.rename(temp, target)
+                if item is not None:
+                    item['owned'] = False
                 state.files += 1
                 state.bytes += size
             except TimeoutError:
@@ -258,9 +300,71 @@ class TransferService:
                 state.uncertain = True
                 await lease.invalidate()
                 raise OperationError('REMOTE_IO_FAILED') from None
-        _, cancelled = await _settle(asyncio.create_task(commit()))
-        if cancelled:
-            raise asyncio.CancelledError
+        await _owned(commit())
+
+    async def _close_sftp(self, sftp, lease):
+        try:
+            sftp.exit()
+            async with asyncio.timeout(self._budget()):
+                await sftp.wait_closed()
+        except Exception:
+            await lease._retire_and_wait()
+
+    async def _cleanup(self, io, ledger, sftp, lease, context, state, active_error):
+        """Settle local handles, then clean only confirmed owned staging names."""
+        failed = False
+        try:
+            await io.drain()
+        except Exception:
+            failed = True
+        for item in ledger:
+            if item['owned'] and 'local' in item:
+                try:
+                    await io.call(lambda: os.unlink(item['local']), cleanup=True)
+                    item['owned'] = False
+                except FileNotFoundError:
+                    item['owned'] = False
+                except Exception:
+                    failed = True
+        remote = [item for item in ledger if item['owned'] and 'remote' in item]
+        stack = AsyncExitStack()
+        cleanup_sftp = None
+        try:
+            if remote:
+                deadline = time.monotonic() + self._budget()
+                async with asyncio.timeout_at(deadline):
+                    client = sftp
+                    if not lease._handle.usable():
+                        await self._close_sftp(sftp, lease)
+                        sftp = None
+                        await lease.aclose()
+                        cleanup_context = replace(context, deadline_monotonic=deadline,
+                                                  cleanup=stack, terminal=False)
+                        cleanup_lease = await self.sessions.acquire(context.node_name, cleanup_context)
+                        client = cleanup_sftp = await cleanup_lease.open_sftp()
+                    for item in remote:
+                        path = item['remote']
+                        await _remote_parents(client, path)
+                        kind = await _remote_kind(client, path)
+                        if kind is not None:
+                            if kind != 'file':
+                                raise OperationError('PATH_TYPE_CONFLICT')
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError
+                            await client.remove(path)
+                        item['owned'] = False
+        except Exception:
+            failed = True
+        finally:
+            if cleanup_sftp is not None:
+                await self._close_sftp(cleanup_sftp, cleanup_lease)
+            await stack.aclose()
+            if sftp is not None:
+                await self._close_sftp(sftp, lease)
+        if failed:
+            state.uncertain = True
+            if not active_error:
+                raise OperationError('LOCAL_IO_FAILED' if not remote else 'REMOTE_IO_FAILED')
 
     async def execute(self, request, context, state):
         self.catalog.require_node(request.name)
@@ -269,25 +373,29 @@ class TransferService:
                 validate_scp_path(request.remote_path)
             remote_path = _remote_path(request.remote_path)
             async with self.lock:
-                lease = await self.sessions.acquire(request.name, context)
-                sftp = await lease.open_sftp()
+                io = LocalIO(context)
+                ledger = []
+                lease = sftp = None
                 try:
+                    if state.direction == 'upload':
+                        await io.call(lambda: _local_parents(request.local_path))
+                    await io.checkpoint()
+                    lease = await self.sessions.acquire(request.name, context)
+                    sftp = await lease.open_sftp()
+                    if state.direction == 'download':
+                        await _remote_parents(sftp, remote_path)
+                    await io.checkpoint()
                     if request.protocol == 'scp':
                         await _probe(lease)
                     if state.direction == 'upload':
-                        await self._upload(sftp, lease, Path(request.local_path), remote_path, request, state)
+                        await self._upload(sftp, lease, Path(request.local_path), remote_path,
+                                           request, state, io, ledger)
                     else:
-                        await self._download(sftp, lease, remote_path, Path(request.local_path), request, state)
+                        await self._download(sftp, lease, remote_path, Path(request.local_path),
+                                             request, state, io, ledger)
                 finally:
-                    sftp.exit()
-                    async def close():
-                        try:
-                            async with asyncio.timeout(self._budget()):
-                                await sftp.wait_closed()
-                        except Exception:
-                            await lease.invalidate()
-                    _, cancelled = await _settle(asyncio.create_task(close()))
-                    if cancelled: raise asyncio.CancelledError
+                    active_error = sys.exc_info()[0] is not None
+                    await _owned(self._cleanup(io, ledger, sftp, lease, context, state, active_error))
         except OperationError as error:
             return state.result(context, error.code)
         except asyncio.CancelledError:
@@ -300,8 +408,25 @@ class TransferService:
             return state.result(context, 'LOCAL_IO_FAILED')
         return state.result(context)
 
-    async def _upload(self, sftp, lease, source, target, req, state):
-        kind = _local_kind(source)
+    async def _close_local(self, local, state, active_error):
+        async def close():
+            try:
+                await local.close()
+            except Exception:
+                state.uncertain = True
+                if not active_error:
+                    raise OperationError('LOCAL_IO_FAILED') from None
+        await _owned(close())
+
+    async def _upload(self, sftp, lease, source, target, req, state, io=None, ledger=None):
+        if io is None:
+            io = LocalIO()
+            try:
+                return await self._upload(sftp, lease, source, target, req, state, io, [])
+            finally:
+                await _owned(io.drain())
+        await io.call(lambda: _local_parents(source))
+        kind = await io.call(lambda: _local_kind(source))
         if kind is None: raise OperationError('PATH_NOT_FOUND')
         if kind == 'link':
             state.links += 1
@@ -312,52 +437,81 @@ class TransferService:
         existing = await _remote_kind(sftp, target)
         if kind == 'dir':
             if existing is None:
-                await sftp.mkdir(target)
+                await io.call(lambda: _local_parents(source))
+                if await io.call(lambda: _local_kind(source)) != 'dir':
+                    raise OperationError('PATH_TYPE_CONFLICT')
+                await _remote_parents(sftp, target)
+                await io.checkpoint()
+                try:
+                    await sftp.mkdir(target)
+                except (asyncio.CancelledError, asyncssh.ConnectionLost,
+                        asyncssh.SFTPConnectionLost, OSError):
+                    state.uncertain = True
+                    raise
                 state.dirs += 1
             elif existing != 'dir': raise OperationError('PATH_TYPE_CONFLICT')
-            for entry in os.scandir(source):
-                _component(entry.name)
-                await self._upload(sftp, lease, source / entry.name, posixpath.join(target, entry.name), req, state)
+            async with aclosing(io.names(source)) as names:
+                async for name in names:
+                    _component(name)
+                    await self._upload(sftp, lease, source / name, posixpath.join(target, name),
+                                       req, state, io, ledger)
             return
         if existing not in (None, 'file'): raise OperationError('PATH_TYPE_CONFLICT')
         if existing == 'file' and not req.overwrite: raise OperationError('TARGET_EXISTS')
-        temp = posixpath.join(posixpath.dirname(target), '.ssh-mcp-' + uuid4().hex)
-        owned = False
+        def validate():
+            _local_parents(source)
+            if _local_kind(source) != 'file':
+                raise OperationError('UNSUPPORTED_FILE_TYPE')
+        local = await io.open(source, validate=validate)
         try:
-            async with self._file(sftp, lease, temp, 'xb', attrs=asyncssh.SFTPAttrs(permissions=0o600), encoding=None) as remote:
-                owned = True
-                flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
-                fd = os.open(source, flags)
-                with os.fdopen(fd, 'rb') as local:
-                    info = os.fstat(local.fileno())
-                    if not stat.S_ISREG(info.st_mode) or _local_kind(source) != 'file':
-                        raise OperationError('UNSUPPORTED_FILE_TYPE')
-                    size = info.st_size
+            temp = posixpath.join(posixpath.dirname(target), '.ssh-mcp-' + uuid4().hex)
+            item = {'remote': temp, 'owned': False}
+            ledger.append(item)
+            await _remote_parents(sftp, target)
+            existing = await _remote_kind(sftp, target)
+            if existing not in (None, 'file'): raise OperationError('PATH_TYPE_CONFLICT')
+            if existing and not req.overwrite: raise OperationError('TARGET_EXISTS')
+            await io.checkpoint()
+            try:
+                async with self._file(sftp, lease, temp, 'xb', attrs=asyncssh.SFTPAttrs(permissions=0o600), encoding=None) as remote:
+                    item['owned'] = True
+                    size = local.size
                     if req.protocol == 'sftp':
                         size = 0
-                        while chunk := local.read(131072):
+                        while chunk := await local.read(131072):
+                            await io.checkpoint()
                             await remote.write(chunk)
                             size += len(chunk)
                     else:
                         async with asyncio.timeout(self._budget()):
                             await remote.close()
+                        await io.checkpoint()
                         await _scp_send(lease, temp, local, size, _component(source.name))
+            except BaseException:
+                if not item['owned'] and isinstance(sys.exception(), (asyncio.CancelledError, asyncssh.ConnectionLost, asyncssh.SFTPConnectionLost)):
+                    state.uncertain = True
+                raise
+            await io.call(validate)
             await _remote_parents(sftp, target)
             existing = await _remote_kind(sftp, target)
             if existing not in (None, 'file'): raise OperationError('PATH_TYPE_CONFLICT')
             if existing and not req.overwrite: raise OperationError('TARGET_EXISTS')
-            await self._publish(sftp, lease, temp, target, req.overwrite, state, size)
-            owned = False
+            await io.checkpoint()
+            await self._publish(sftp, lease, temp, target, req.overwrite, state, size, item, io.deadline)
+            if not item['owned']:
+                ledger.remove(item)
         finally:
-            if owned and not state.uncertain:
-                async def cleanup():
-                    try:
-                        async with asyncio.timeout(self._budget()): await sftp.remove(temp)
-                    except Exception: pass
-                _, cancelled = await _settle(asyncio.create_task(cleanup()))
-                if cancelled: raise asyncio.CancelledError
+            await self._close_local(local, state, sys.exc_info()[0] is not None)
 
-    async def _download(self, sftp, lease, source, target, req, state):
+    async def _download(self, sftp, lease, source, target, req, state, io=None, ledger=None):
+        if io is None:
+            io = LocalIO()
+            try:
+                return await self._download(sftp, lease, source, target, req, state, io, [])
+            finally:
+                await _owned(io.drain())
+        await io.checkpoint()
+        await _remote_parents(sftp, source)
         kind = await _remote_kind(sftp, source)
         if kind is None: raise OperationError('PATH_NOT_FOUND')
         if kind == 'link':
@@ -365,50 +519,71 @@ class TransferService:
             return
         if kind == 'other': raise OperationError('UNSUPPORTED_FILE_TYPE')
         if kind == 'dir' and not req.recursive: raise OperationError('RECURSIVE_REQUIRED')
-        _local_parents(target)
-        existing = _local_kind(target)
+        await io.call(lambda: _local_parents(target))
+        existing = await io.call(lambda: _local_kind(target))
         if kind == 'dir':
             if existing is None:
-                target.mkdir()
-                state.dirs += 1
+                await _remote_parents(sftp, source)
+                if await _remote_kind(sftp, source) != 'dir':
+                    raise OperationError('PATH_TYPE_CONFLICT')
+                def created(_): state.dirs += 1
+                def mkdir():
+                    _local_parents(target)
+                    target.mkdir()
+                await io.call(mkdir, adopt=created)
             elif existing != 'dir': raise OperationError('PATH_TYPE_CONFLICT')
             async for entry in sftp.scandir(source):
+                await io.checkpoint()
                 name = entry.filename
                 if isinstance(name, bytes): name = name.decode('utf-8')
                 if name in ('.', '..'): continue
                 _component(name)
-                await self._download(sftp, lease, posixpath.join(source, name), target / name, req, state)
+                await self._download(sftp, lease, posixpath.join(source, name), target / name,
+                                     req, state, io, ledger)
             return
         if existing not in (None, 'file'): raise OperationError('PATH_TYPE_CONFLICT')
         if existing and not req.overwrite: raise OperationError('TARGET_EXISTS')
+        await _remote_parents(sftp, source)
+        if await _remote_kind(sftp, source) != 'file':
+            raise OperationError('UNSUPPORTED_FILE_TYPE')
         temp = target.parent / ('.ssh-mcp-' + uuid4().hex)
-        owned = False
-        try:
-            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
-            owned = True
-            with os.fdopen(fd, 'wb') as local:
-                if await _remote_kind(sftp, source) != 'file': raise OperationError('UNSUPPORTED_FILE_TYPE')
-                if req.protocol == 'sftp':
-                    size = 0
-                    async with self._file(sftp, lease, source, 'rb', encoding=None) as remote:
-                        while chunk := await remote.read(131072):
-                            local.write(chunk)
-                            size += len(chunk)
-                else:
-                    size = await _scp_receive(lease, source, local, _component(posixpath.basename(source)))
+        item = {'local': temp, 'owned': False}
+        ledger.append(item)
+        def own(_): item['owned'] = True
+        def validate_target():
             _local_parents(target)
             existing = _local_kind(target)
             if existing not in (None, 'file'): raise OperationError('PATH_TYPE_CONFLICT')
             if existing and not req.overwrite: raise OperationError('TARGET_EXISTS')
-            if req.overwrite:
-                os.replace(temp, target)
-                owned = False
+        local = await io.open(temp, writing=True, preflight=validate_target, adopt=own)
+        try:
+            if req.protocol == 'sftp':
+                size = 0
+                async with self._file(sftp, lease, source, 'rb', encoding=None) as remote:
+                    while chunk := await remote.read(131072):
+                        await local.write_all(chunk)
+                        size += len(chunk)
             else:
-                try: os.link(temp, target)
-                except FileExistsError: raise OperationError('TARGET_EXISTS') from None
+                await io.checkpoint()
+                size = await _scp_receive(lease, source, local, _component(posixpath.basename(source)))
+        finally:
+            await self._close_local(local, state, sys.exc_info()[0] is not None)
+        await _remote_parents(sftp, source)
+        if await _remote_kind(sftp, source) != 'file':
+            raise OperationError('UNSUPPORTED_FILE_TYPE')
+        await io.call(validate_target)
+        def publish():
+            try:
+                if req.overwrite: os.replace(temp, target)
+                else: os.link(temp, target)
+            except FileExistsError:
+                raise OperationError('TARGET_EXISTS') from None
+        def published(_):
+            if req.overwrite: item['owned'] = False
             state.files += 1
             state.bytes += size
-        finally:
-            if owned:
-                try: os.unlink(temp)
-                except OSError: pass
+        await io.call(publish, adopt=published)
+        if item['owned']:
+            def removed(_): item['owned'] = False
+            await io.call(lambda: os.unlink(temp), adopt=removed)
+        ledger.remove(item)

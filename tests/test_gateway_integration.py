@@ -333,3 +333,151 @@ def test_gateway_shutdown_releases_real_resources(ssh_service, http_service, tmp
                 log.rename(log.with_suffix(".closed"))
                 assert not list(root.rglob(".ssh-mcp-*"))
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('protocol', ['sftp', 'scp'])
+def test_http_parent_refusal_and_missing_sftp_keep_generation(ssh_service, http_service, tmp_path, protocol):
+    import os
+    import subprocess
+    real = tmp_path / 'real'
+    real.mkdir()
+    source = real / 'source'
+    source.write_bytes(b'payload')
+    linked = tmp_path / 'linked'
+    if os.name == 'nt':
+        cmd = os.path.join(os.environ.get('SYSTEMROOT', r'C:\Windows'), 'System32', 'cmd.exe')
+        result = subprocess.run([cmd, '/c', 'mklink', '/J', str(linked), str(real)], capture_output=True)
+        assert result.returncode == 0
+    else:
+        linked.symlink_to(real, target_is_directory=True)
+    async def scenario():
+        async def process(proc):
+            await proc.stdin.read()
+            proc.stdout.write('healthy')
+            proc.exit(0)
+        async with ssh_service(process_factory=process) as ssh:
+            config = {'groups': [{'name': 'group', 'defaults': {'host': '127.0.0.1', 'port': ssh.port,
+                'username': 'TEST_USER', 'password': {'value': FAKE_PASSWORD}}, 'nodes': [{'name': 'node'}]}]}
+            async with http_service(config=config) as runtime:
+                results = []
+                async with httpx.AsyncClient(headers={'Authorization': 'Bearer ' + FAKE_TOKEN}, trust_env=False) as client:
+                    async with streamable_http_client(runtime.url, http_client=client) as (read, write, _):
+                        async with ClientSession(read, write) as session:
+                            await session.initialize()
+                            async def call(tool, args):
+                                result = (await session.call_tool(tool, args)).structuredContent
+                                results.append(result)
+                                return result
+                            assert (await call('execute_command', {'name': 'node', 'command': 'before'}))['ok']
+                            manager = runtime.runner.sessions
+                            handle = manager._entries['node'].handle
+                            request = {'name': 'node', 'local_path': str(linked / 'source'), 'remote_path': '/out', 'protocol': protocol}
+                            refused = await call('upload', request)
+                            assert refused['error']['code'] == 'PATH_TYPE_CONFLICT' and not refused['data']['partial']
+                            for direction in ('upload', 'download'):
+                                failed = await call(direction, {**request, 'local_path': str(source)})
+                                assert failed['error']['code'] == 'PROTOCOL_UNAVAILABLE'
+                                assert manager._entries['node'].handle is handle and handle.usable()
+                            assert (await call('execute_command', {'name': 'node', 'command': 'after'}))['ok']
+                            assert len(ssh.connections) == 1 and not manager._leases
+                            assert manager._global._value == runtime.snapshot.limits.max_concurrent_operations
+                rows = [json.loads(line) for line in runtime.snapshot.logging.path.read_text(encoding='utf-8').splitlines()]
+                for result in results:
+                    events = [row for row in rows if row.get('operation_id') == result['operation_id']]
+                    assert [row['event'] for row in events] == ['started', 'finished']
+                    assert events[-1]['success'] == result['ok']
+    try:
+        asyncio.run(scenario())
+    finally:
+        if os.name == 'nt': os.rmdir(linked)
+        else: linked.unlink()
+
+
+@pytest.mark.parametrize('protocol', ['sftp', 'scp'])
+def test_http_shutdown_waits_for_local_worker_before_finished(ssh_service, http_service, tmp_path, monkeypatch, protocol):
+    import threading
+    from ssh_mcp_server.local_io import LocalIO
+    async def scenario():
+        root = tmp_path / 'remote'
+        root.mkdir()
+        (root / 'source').write_bytes(b'payload' * 30000)
+        destination = tmp_path / 'download'
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        owners, streams, events = [], [], []
+        original = LocalIO.open
+        class Stream:
+            def __init__(self, stream): self.stream = stream
+            def write(self, data):
+                events.append('write-entered')
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(5): raise RuntimeError('HTTP worker watchdog')
+                events.append('write-returned')
+                return self.stream.write(data)
+            def close(self):
+                assert release.is_set()
+                events.append('closed')
+                return self.stream.close()
+        async def open(owner, *args, **kwargs):
+            file = await original(owner, *args, **kwargs)
+            file.stream = Stream(file.stream)
+            owners.append(owner)
+            streams.append(file.stream)
+            return file
+        monkeypatch.setattr(LocalIO, 'open', open)
+        async def process(proc):
+            await proc.stdin.read()
+            proc.stdout.write('parallel')
+            proc.exit(0)
+        async with ssh_service(process_factory=process, sftp_factory=lambda chan: asyncssh.SFTPServer(chan, chroot=str(root).encode()), allow_scp=True) as ssh:
+            config = {'groups': [{'name': 'group', 'defaults': {'host': '127.0.0.1', 'port': ssh.port,
+                'username': 'TEST_USER', 'password': {'value': FAKE_PASSWORD}}, 'nodes': [{'name': 'node'}]}]}
+            async with http_service(config=config) as runtime:
+                async def client_work():
+                    async with httpx.AsyncClient(headers={'Authorization': 'Bearer ' + FAKE_TOKEN}, trust_env=False, timeout=10) as client:
+                        async with streamable_http_client(runtime.url, http_client=client) as (read, write, _):
+                            async with ClientSession(read, write) as session:
+                                await session.initialize()
+                                download = asyncio.create_task(session.call_tool('download', {'name': 'node', 'local_path': str(destination), 'remote_path': '/source', 'protocol': protocol}))
+                                try:
+                                    await asyncio.wait_for(entered.wait(), 3)
+                                    result = await session.call_tool('execute_command', {'name': 'node', 'command': 'parallel'})
+                                    assert result.structuredContent['ok']
+                                    runtime.server.should_exit = True
+                                    await download
+                                finally:
+                                    if not download.done(): download.cancel()
+                                    await asyncio.gather(download, return_exceptions=True)
+                client_task = asyncio.create_task(client_work())
+                try:
+                    await asyncio.wait_for(entered.wait(), 3)
+                    async with asyncio.timeout(3):
+                        while not owners[0].stopped.is_set(): await asyncio.sleep(0)
+                    assert not runtime.task.done() and runtime.runner._active
+                    assert events == ['write-entered']
+                    rows = [json.loads(line) for line in runtime.snapshot.logging.path.read_text(encoding='utf-8').splitlines()]
+                    transfer_rows = [row for row in rows if row.get('tool') == 'download']
+                    assert [row['event'] for row in transfer_rows] == ['started']
+                    release.set()
+                    await asyncio.wait_for(asyncio.shield(runtime.task), 5)
+                    await asyncio.wait_for(asyncio.gather(client_task, return_exceptions=True), 3)
+                    assert all(owner.pending is None and not owner.handles for owner in owners)
+                    assert all(stream.stream.closed for stream in streams)
+                    assert events == ['write-entered', 'write-returned', 'closed']
+                    assert not destination.exists() and not list(tmp_path.glob('.ssh-mcp-*'))
+                    manager = runtime.runner.sessions
+                    assert not runtime.runner._active and not manager._leases and not manager._handles
+                    assert not manager._tasks and not manager._acquirers
+                    assert manager._global._value == runtime.snapshot.limits.max_concurrent_operations
+                    assert manager._entries['node'].quota._value == runtime.snapshot.limits.max_operations_per_node
+                    rows = [json.loads(line) for line in runtime.snapshot.logging.path.read_text(encoding='utf-8').splitlines()]
+                    transfer_rows = [row for row in rows if row.get('tool') == 'download']
+                    assert [row['event'] for row in transfer_rows] == ['started', 'finished']
+                    assert transfer_rows[-1]['error_code'] == 'SERVICE_STOPPING'
+                    assert transfer_rows[-1]['files_transferred'] == transfer_rows[-1]['bytes_transferred'] == 0
+                finally:
+                    release.set()
+                    if not client_task.done(): client_task.cancel()
+                    await asyncio.gather(client_task, return_exceptions=True)
+    asyncio.run(scenario())

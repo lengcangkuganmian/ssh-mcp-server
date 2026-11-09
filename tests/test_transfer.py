@@ -55,7 +55,8 @@ def test_windows_reparse_point_is_link(monkeypatch):
 
 def test_source_link_skipped_without_touching_target(monkeypatch, tmp_path):
     import ssh_mcp_server.transfer as transfer
-    monkeypatch.setattr(transfer, '_local_kind', lambda path: 'link')
+    original = transfer._local_kind
+    monkeypatch.setattr(transfer, '_local_kind', lambda path: 'link' if path == tmp_path / 'link' else original(path))
     service = transfer.TransferService(None, None, None)
     state = transfer.TransferState('upload', 'sftp')
     async def scenario():
@@ -251,4 +252,162 @@ def test_commit_timeout_reports_uncertain_and_invalidates():
         with pytest.raises(OperationError, match='REMOTE_IO_FAILED'):
             await service._publish(SFTP(), lease, 'temp', 'target', False, state, 1)
         assert state.uncertain and lease.invalidated and state.files == 0
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('protocol', ['sftp', 'scp'])
+@pytest.mark.parametrize('direction', ['upload', 'download'])
+@pytest.mark.parametrize('leaf', ['file', 'dir'])
+@pytest.mark.parametrize('ancestor', ['nearest', 'higher'])
+def test_source_parent_rejected_before_any_target_action(tmp_path, monkeypatch, protocol, direction, leaf, ancestor):
+    """Metadata injection; every target adapter is forbidden on rejection."""
+    import ssh_mcp_server.transfer as transfer
+    from test_operations import Sink
+    from ssh_mcp_server.operations import OperationRunner
+    parent = tmp_path / 'linked'
+    source = parent / ('deep' if ancestor == 'higher' else '') / 'source'
+    original = transfer._local_kind
+    local_checks = []
+    def kind(path):
+        local_checks.append(path)
+        if path == parent: return 'link'
+        return original(path)
+    monkeypatch.setattr(transfer, '_local_kind', kind)
+    class SFTP:
+        def __init__(self): self.checks = []
+        async def lstat(self, path):
+            import asyncssh
+            import stat
+            self.checks.append(path)
+            mode = stat.S_IFLNK if path == '/linked' else stat.S_IFDIR
+            return asyncssh.SFTPAttrs(permissions=mode | 0o755)
+        def exit(self): pass
+        async def wait_closed(self): pass
+        async def mkdir(self, *a): pytest.fail('mkdir before source validation')
+        async def open(self, *a, **k): pytest.fail('open before source validation')
+    class Lease:
+        async def open_sftp(self): return sftp
+        async def open_scp(self, *a): pytest.fail('SCP before source validation')
+    class Sessions:
+        async def acquire(self, *a):
+            assert direction == 'download', 'upload acquired SSH before local preflight'
+            return Lease()
+    async def scenario():
+        sink = Sink()
+        runner = OperationRunner(sink)
+        service = transfer.TransferService(SimpleNamespace(require_node=lambda name: None), Sessions(), runner)
+        state = transfer.TransferState(direction, protocol)
+        remote = '/linked/' + ('deep/' if ancestor == 'higher' else '') + leaf
+        req = SimpleNamespace(name='node', local_path=str(source), remote_path=remote,
+                              recursive=True, overwrite=True, protocol=protocol)
+        result = await runner.run(direction, direction, {}, lambda ctx: service.execute(req, ctx, state),
+                                  node_name='node', timeout_s=2)
+        assert result.error.code == 'PATH_TYPE_CONFLICT'
+        assert not result.data.partial
+        assert state.files == state.dirs == state.bytes == state.links == 0
+        assert not source.exists() and not service.lock.locked()
+        assert sink.events[-1].partial is False
+    sftp = SFTP()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('suffix', ['/../file', '/./file', '/deep/file', '/deep/'])
+def test_local_parent_keeps_link_evidence(tmp_path, monkeypatch, suffix):
+    import ssh_mcp_server.transfer as transfer
+    parent = tmp_path / 'linked'
+    seen = []
+    def kind(path):
+        seen.append(str(path))
+        return 'link' if path == parent else 'dir'
+    monkeypatch.setattr(transfer, '_local_kind', kind)
+    with pytest.raises(OperationError, match='PATH_TYPE_CONFLICT'):
+        transfer._local_parents(str(parent) + suffix)
+    assert str(parent) == seen[-1]
+
+
+@pytest.mark.parametrize('path', ['/linked/../file', '/linked/./file', '/linked/deep/file'])
+def test_remote_parent_keeps_link_evidence(monkeypatch, path):
+    import ssh_mcp_server.transfer as transfer
+    seen = []
+    async def kind(sftp, item):
+        seen.append(item)
+        return 'link' if item == '/linked' else 'dir'
+    monkeypatch.setattr(transfer, '_remote_kind', kind)
+    async def scenario():
+        with pytest.raises(OperationError, match='PATH_TYPE_CONFLICT'):
+            await transfer._remote_parents(None, path)
+        assert seen == ['/', '/linked']
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('path', ['C:/file', 'C:/a/./b/../file', '//server/share/a/file'])
+def test_windows_parent_anchor_order(monkeypatch, path):
+    import os
+    if os.name != 'nt': pytest.skip('Windows path semantics')
+    import ssh_mcp_server.transfer as transfer
+    seen = []
+    monkeypatch.setattr(transfer, '_local_kind', lambda item: seen.append(str(item)) or 'dir')
+    transfer._local_parents(path)
+    from pathlib import Path
+    assert seen[0] == str(Path(path).anchor)
+    if '..' in path:
+        assert any('..' in item for item in seen)
+        assert any(item.endswith('a\\b') for item in seen)
+
+
+def test_expired_publish_starts_no_remote_commit():
+    import time
+    from ssh_mcp_server.transfer import TransferService, TransferState
+    class SFTP:
+        async def rename(self, *args): pytest.fail('commit after deadline')
+    async def scenario():
+        state = TransferState('upload', 'sftp')
+        service = TransferService(None, None, None)
+        with pytest.raises(OperationError, match='OPERATION_TIMEOUT'):
+            await service._publish(SFTP(), None, 'temp', 'target', False, state, 1, deadline=time.monotonic() - 1)
+        assert state.files == 0 and not state.uncertain
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('mode', ['cancel', 'timeout'])
+def test_commit_error_during_cancellation_preserves_original_terminal_reason(mode):
+    from ssh_mcp_server.transfer import TransferService, TransferState
+    from ssh_mcp_server.operations import OperationRunner
+    from test_operations import Sink
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+        class SFTP:
+            async def rename(self, *args):
+                entered.set()
+                await release.wait()
+                raise OSError('late confirmation failure')
+        class Lease:
+            async def invalidate(self): pass
+        sink = Sink()
+        runner = OperationRunner(sink)
+        state = TransferState('upload', 'sftp')
+        service = TransferService(None, None, runner)
+        async def invoke(ctx):
+            await service._publish(SFTP(), Lease(), 'temp', 'target', False, state, 1)
+            return state.result(ctx)
+        task = asyncio.create_task(runner.run('upload', 'upload', {}, invoke,
+            timeout_s=0.03 if mode == 'timeout' else 3,
+            on_timeout=lambda ctx: state.result(ctx, 'OPERATION_TIMEOUT'),
+            on_cancel=lambda ctx, code: state.result(ctx, code)))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            if mode == 'cancel': task.cancel()
+            async with asyncio.timeout(1):
+                while not task.cancelling(): await asyncio.sleep(0)
+            release.set()
+            if mode == 'cancel':
+                with pytest.raises(asyncio.CancelledError): await task
+            else:
+                result = await task
+                assert result.error.code == 'OPERATION_TIMEOUT'
+            assert sink.events[-1].error_code == ('OPERATION_TIMEOUT' if mode == 'timeout' else 'EXECUTION_FAILED')
+            assert state.uncertain and sink.events[-1].partial
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
     asyncio.run(scenario())

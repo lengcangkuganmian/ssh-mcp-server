@@ -181,7 +181,8 @@ def test_partial_counts_and_temp_cleanup(ssh_service, load, tmp_path, monkeypatc
     asyncio.run(scenario())
 
 
-def test_windows_junction_source_and_target(ssh_service, load, tmp_path):
+@pytest.mark.parametrize('protocol', ['sftp', 'scp'])
+def test_windows_junction_source_and_target(ssh_service, load, tmp_path, protocol):
     import os
     import subprocess
     if os.name != 'nt': pytest.skip('Windows junction required')
@@ -193,22 +194,37 @@ def test_windows_junction_source_and_target(ssh_service, load, tmp_path):
         real = tmp_path / 'real'
         real.mkdir()
         (real / 'secret').write_bytes(b'secret')
+        (real / 'directory').mkdir()
+        (real / 'directory' / 'child').write_bytes(b'child')
         link = source / 'junction'
         cmd = os.path.join(os.environ.get('SYSTEMROOT', r'C:\Windows'), 'System32', 'cmd.exe')
         result = subprocess.run([cmd, '/c', 'mklink', '/J', str(link), str(real)], capture_output=True)
         assert result.returncode == 0
         try:
-            async with ssh_service(sftp_factory=lambda chan: asyncssh.SFTPServer(chan, chroot=str(root).encode())) as server:
+            async with ssh_service(sftp_factory=lambda chan: asyncssh.SFTPServer(chan, chroot=str(root).encode()), allow_scp=True) as server:
                 snapshot = configuration(load, server.port)
                 async with manager_for(snapshot) as (manager, _):
                     runner = OperationRunner(Sink(), sessions=manager)
                     service = TransferService(Catalog(snapshot.nodes), manager, runner)
                     async def run(direction, local, remote):
-                        request = SimpleNamespace(name='node', local_path=str(local), remote_path=remote, protocol='sftp', recursive=True, overwrite=False)
-                        state = TransferState(direction, 'sftp')
+                        request = SimpleNamespace(name='node', local_path=str(local), remote_path=remote, protocol=protocol, recursive=True, overwrite=False)
+                        state = TransferState(direction, protocol)
                         return await runner.run(direction, direction, {}, lambda ctx: service.execute(request, ctx, state), node_name='node', timeout_s=5)
+                    for leaf in ('secret', 'directory'):
+                        refused = await run('upload', link / leaf, '/refused')
+                        assert refused.error.code == 'PATH_TYPE_CONFLICT'
+                        assert not refused.data.partial and refused.data.skipped_links == 0
+                        assert not (root / 'refused').exists() and not manager._leases
+                        normal = await run('upload', real / leaf, '/normal-' + leaf)
+                        assert normal.ok
+                    assert hashlib.sha256((root / 'normal-secret').read_bytes()).digest() == hashlib.sha256((real / 'secret').read_bytes()).digest()
                     root_link = await run('upload', link, '/ignored')
                     assert root_link.ok and root_link.data.skipped_links == 1
+                    trailing_link = await run('upload', str(link) + os.sep, '/ignored-trailing')
+                    assert trailing_link.ok and trailing_link.data.skipped_links == 1
+                    dot_parent = await run('upload', str(link) + '/../junction/secret', '/dot-refused')
+                    assert dot_parent.error.code == 'PATH_TYPE_CONFLICT' and not dot_parent.data.partial
+                    assert not (root / 'ignored-trailing').exists() and not (root / 'dot-refused').exists()
                     nested = await run('upload', source, '/copy')
                     assert nested.ok and nested.data.skipped_links == 1 and not (root / 'copy' / 'junction').exists()
                     (root / 'file').write_bytes(b'payload')
@@ -422,4 +438,528 @@ def test_remote_symlink_metadata_full_transfers(ssh_service, load, tmp_path, pro
                 assert (root / 'tree' / 'plain').read_bytes() == b'visible'
                 assert (root / 'leaf-link').read_bytes() == (b'visible' if used_real else b'protected')
                 assert not (root / 'parent-link' / 'file').exists()
+                for path in ('/parent-link/file', '/parent-link/directory', '/parent-link/../tree/plain', '/tree/nested-link/secret'):
+                    destination = tmp_path / 'refused'
+                    result = await run('download', destination, path)
+                    assert result.error.code == 'PATH_TYPE_CONFLICT'
+                    assert not result.data.partial and result.data.skipped_links == 0
+                    assert not destination.exists()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('protocol', ['sftp', 'scp'])
+def test_real_missing_sftp_preserves_parallel_exec_generation(ssh_service, load, tmp_path, protocol):
+    from test_ssh_integration import context
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def process(proc):
+            await proc.stdin.read()
+            if proc.command == 'long':
+                entered.set()
+                await release.wait()
+            proc.stdout.write('healthy')
+            proc.exit(0)
+        source = tmp_path / 'source'
+        source.write_bytes(b'payload')
+        async with ssh_service(process_factory=process) as server:
+            snapshot = configuration(load, server.port)
+            async with manager_for(snapshot) as (manager, _):
+                ctx = context()
+                lease = await manager.acquire('node', ctx)
+                handle, connection = lease._handle, lease.connection
+                long = await lease.open_exec('long')
+                await asyncio.wait_for(entered.wait(), 2)
+                runner = OperationRunner(Sink(), sessions=manager)
+                service = TransferService(Catalog(snapshot.nodes), manager, runner)
+                try:
+                    for _ in range(2):
+                        for direction in ('upload', 'download'):
+                            state = TransferState(direction, protocol)
+                            req = SimpleNamespace(name='node', local_path=str(source), remote_path='/out',
+                                                  protocol=protocol, recursive=False, overwrite=True)
+                            result = await runner.run(direction, direction, {}, lambda context: service.execute(req, context, state),
+                                                      node_name='node', timeout_s=3)
+                            assert result.error.code == 'PROTOCOL_UNAVAILABLE' and not result.data.partial
+                            assert manager._entries['node'].handle is handle
+                            assert lease.connection is connection and handle.usable()
+                            assert len(server.connections) == 1 and len(manager._leases) == 1
+                    release.set()
+                    assert await long.stdout.read() == b'healthy'
+                    await long.wait_closed()
+                    follow = await lease.open_exec('after')
+                    assert await follow.stdout.read() == b'healthy'
+                    await follow.wait_closed()
+                finally:
+                    release.set()
+                    long.close()
+                    await long.wait_closed()
+                    await ctx.cleanup.aclose()
+                assert not manager._leases and manager._global._value == snapshot.limits.max_concurrent_operations
+                assert manager._entries['node'].quota._value == snapshot.limits.max_operations_per_node
+                assert len(server.connections) == 1
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('stage', ['probe', 'upload', 'download'])
+@pytest.mark.parametrize('failure', ['cancel', 'timeout'])
+@pytest.mark.parametrize('opening', ['channel', 'accepted'])
+def test_real_scp_pending_open_converges_and_recovers(ssh_service, load, tmp_path, monkeypatch, stage, failure, opening):
+    """Delay actual channel confirmation or return a real accepted process late."""
+    from dataclasses import replace
+    import importlib
+    scp_module = importlib.import_module('asyncssh.scp')
+    async def scenario():
+        root = tmp_path / 'remote'
+        root.mkdir()
+        (root / 'source').write_bytes(b'download payload')
+        local = tmp_path / 'local'
+        if stage != 'download': local.write_bytes(b'upload payload')
+        entered, release = asyncio.Event(), asyncio.Event()
+        active_handlers, ended_handlers, openers, calls = set(), [], [], []
+        enabled = True
+        hold_confirmation = False
+        original = asyncssh.SSHClientConnection.create_process
+        confirm = asyncssh.SSHServerConnection.send_channel_open_confirmation
+        for cls in (scp_module._SCPSource, scp_module._SCPSink):
+            run = cls.run
+            async def observed(handler, path, original_run=run):
+                current = asyncio.current_task()
+                active_handlers.add(current)
+                try: return await original_run(handler, path)
+                finally:
+                    active_handlers.discard(current)
+                    ended_handlers.append(current)
+            monkeypatch.setattr(cls, 'run', observed)
+
+        def delayed_confirmation(conn, *args):
+            if hold_confirmation:
+                entered.set()
+                return
+            return confirm(conn, *args)
+        monkeypatch.setattr(asyncssh.SSHServerConnection, 'send_channel_open_confirmation', delayed_confirmation)
+
+        async def create(conn, command, **kwargs):
+            nonlocal hold_confirmation
+            calls.append(command)
+            selected = enabled and ((stage == 'probe' and '.ssh-mcp-probe-' in command)
+                or (stage == 'upload' and command.startswith('scp -t '))
+                or (stage == 'download' and command == 'scp -f "/source"'))
+            if not selected: return await original(conn, command, **kwargs)
+            openers.append(asyncio.current_task())
+            hold_confirmation = opening == 'channel'
+            process = await original(conn, command, **kwargs)
+            entered.set()
+            try: await release.wait()
+            except asyncio.CancelledError: pass
+            return process
+        monkeypatch.setattr(asyncssh.SSHClientConnection, 'create_process', create)
+        async with ssh_service(sftp_factory=lambda chan: asyncssh.SFTPServer(chan, chroot=str(root).encode()), allow_scp=True) as server:
+            snapshot = configuration(load, server.port)
+            snapshot = replace(snapshot, limits=replace(snapshot.limits, max_concurrent_operations=1, max_operations_per_node=1))
+            async with manager_for(snapshot) as (manager, _):
+                sink = Sink()
+                runner = OperationRunner(sink, sessions=manager)
+                service = TransferService(Catalog(snapshot.nodes), manager, runner)
+                direction = 'download' if stage == 'download' else 'upload'
+                state = TransferState(direction, 'scp')
+                req = SimpleNamespace(name='node', local_path=str(local), remote_path='/source' if direction == 'download' else '/out',
+                                      protocol='scp', recursive=False, overwrite=False)
+                task = asyncio.create_task(runner.run(direction, direction, {}, lambda ctx: service.execute(req, ctx, state),
+                    node_name='node', timeout_s=0.2 if failure == 'timeout' else 5,
+                    on_timeout=lambda ctx: state.result(ctx, 'OPERATION_TIMEOUT'),
+                    on_cancel=lambda ctx, code: state.result(ctx, code)))
+                try:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    old = manager._entries['node'].handle
+                    hold_confirmation = False
+                    if failure == 'cancel':
+                        task.cancel()
+                        await asyncio.sleep(0)
+                        task.cancel()
+                        with pytest.raises(asyncio.CancelledError): await asyncio.wait_for(task, 3)
+                    else:
+                        result = await asyncio.wait_for(task, 3)
+                        assert result.error.code == 'OPERATION_TIMEOUT'
+                    assert len(openers) == 1 and all(t.done() for t in openers)
+                    assert old.connection.is_closed() and not old.connection._channels
+                    await asyncio.wait_for(server.connections[0].wait_closed(), 2)
+                    assert not server.connections[0]._channels
+                    async with asyncio.timeout(2):
+                        while active_handlers: await asyncio.sleep(0)
+                    if opening == 'accepted': assert ended_handlers
+                    assert not (root / 'out').exists() and not list(root.glob('.ssh-mcp-*'))
+                    if direction == 'download': assert not local.exists()
+                    assert not list(tmp_path.glob('.ssh-mcp-*'))
+                    assert not manager._leases and not service.lock.locked()
+                    assert manager._global._value == manager._entries['node'].quota._value == 1
+                    assert state.files == state.bytes == 0 and not state.uncertain
+                    assert [event.event for event in sink.events] == ['started', 'finished']
+                    assert len(calls) == (1 if stage == 'probe' else 2)
+                    enabled = False
+                    release.set()
+                    recovery = TransferState(direction, 'scp')
+                    result = await runner.run(direction, direction, {}, lambda ctx: service.execute(req, ctx, recovery), node_name='node', timeout_s=3)
+                    assert result.ok, result.error
+                    assert not manager._leases
+                finally:
+                    enabled = hold_confirmation = False
+                    release.set()
+                    if not task.done(): task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('protocol', ['sftp', 'scp'])
+@pytest.mark.parametrize('failure', ['cancel', 'timeout'])
+@pytest.mark.parametrize('action', ['read', 'write', 'close', 'link', 'replace', 'mkdir', 'unlink'])
+def test_slow_local_io_keeps_loop_live_and_adopts_results(ssh_service, load, tmp_path, monkeypatch, protocol, failure, action):
+    import os
+    from pathlib import Path
+    # The in-process fixture owns its SCP handlers. Catch TERM at their boundary
+    # like an isolated scp process exit, rather than AsyncSSH aborting all SSH.
+    import importlib
+    scp_module = importlib.import_module('asyncssh.scp')
+    for handler_class in (scp_module._SCPSource, scp_module._SCPSink):
+        original_run = handler_class.run
+        async def run(handler, path, original=original_run):
+            try:
+                return await original(handler, path)
+            except asyncssh.SignalReceived:
+                pass
+        monkeypatch.setattr(handler_class, 'run', run)
+    import threading
+    from ssh_mcp_server.local_io import LocalIO
+    from test_ssh_integration import context
+    async def scenario():
+        root = tmp_path / 'remote'
+        root.mkdir()
+        remote_source = root / 'source'
+        if action == 'mkdir':
+            remote_source.mkdir()
+            (remote_source / 'child').write_bytes(b'child')
+        else: remote_source.write_bytes(b'payload' * 30000)
+        local = tmp_path / 'local'
+        direction = 'upload' if action == 'read' else 'download'
+        if direction == 'upload': local.write_bytes(b'payload' * 30000)
+        if action == 'replace': local.write_bytes(b'old')
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        events, owners, handles = [], [], []
+        blocked = False
+        working = False
+        def barrier():
+            nonlocal blocked, working
+            if blocked: return
+            blocked = working = True
+            events.append('blocked')
+            loop.call_soon_threadsafe(entered.set)
+            try:
+                if not release.wait(5): raise RuntimeError('local worker watchdog')
+            finally:
+                working = False
+                events.append('released')
+        original_open = LocalIO.open
+        class Stream:
+            def __init__(self, stream): self.stream = stream
+            def read(self, size):
+                if action == 'read': barrier()
+                events.append('read')
+                return self.stream.read(size)
+            def write(self, data):
+                if action == 'write': barrier()
+                events.append('write')
+                return self.stream.write(data)
+            def close(self):
+                assert not working
+                if action == 'close': barrier()
+                events.append('close')
+                return self.stream.close()
+        async def opened(owner, path, **kwargs):
+            handle = await original_open(owner, path, **kwargs)
+            handle.stream = Stream(handle.stream)
+            owners.append(owner)
+            handles.append(handle)
+            return handle
+        monkeypatch.setattr(LocalIO, 'open', opened)
+        for name in ('link', 'replace', 'unlink'):
+            original_action = getattr(os, name)
+            def changed(*args, _name=name, _original=original_action, **kwargs):
+                relevant = (str(args[-1]) == str(local) if _name != 'unlink' else
+                            Path(args[0]).parent == local.parent and Path(args[0]).name.startswith('.ssh-mcp-'))
+                if relevant:
+                    assert not working
+                    result = _original(*args, **kwargs)
+                    events.append(_name)
+                    if action == _name: barrier()
+                    return result
+                return _original(*args, **kwargs)
+            monkeypatch.setattr(os, name, changed)
+        original_mkdir = Path.mkdir
+        def mkdir(path, *args, **kwargs):
+            result = original_mkdir(path, *args, **kwargs)
+            if path == local and action == 'mkdir': barrier()
+            return result
+        monkeypatch.setattr(Path, 'mkdir', mkdir)
+        async def process(proc):
+            await proc.stdin.read()
+            proc.stdout.write('parallel')
+            proc.exit(0)
+        async with ssh_service(process_factory=process, sftp_factory=lambda chan: asyncssh.SFTPServer(chan, chroot=str(root).encode()), allow_scp=True) as server:
+            snapshot = configuration(load, server.port)
+            async with manager_for(snapshot) as (manager, _):
+                sink = Sink()
+                runner = OperationRunner(sink, sessions=manager)
+                service = TransferService(Catalog(snapshot.nodes), manager, runner)
+                state = TransferState(direction, protocol)
+                req = SimpleNamespace(name='node', local_path=str(local), remote_path='/source' if direction == 'download' else '/out',
+                                      protocol=protocol, recursive=True, overwrite=action == 'replace')
+                task = asyncio.create_task(runner.run(direction, direction, {}, lambda ctx: service.execute(req, ctx, state),
+                    node_name='node', timeout_s=0.2 if failure == 'timeout' else 5,
+                    on_timeout=lambda ctx: state.result(ctx, 'OPERATION_TIMEOUT'),
+                    on_cancel=lambda ctx, code: state.result(ctx, code)))
+                try:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    handle = manager._entries['node'].handle
+                    if failure == 'cancel': task.cancel()
+                    async with asyncio.timeout(2):
+                        while not task.cancelling(): await asyncio.sleep(0)
+                    before = list(events)
+                    for _ in range(3):
+                        if failure == 'cancel': task.cancel()
+                        await asyncio.sleep(0)
+                    ctx = context()
+                    lease = await manager.acquire('node', ctx)
+                    proc = await lease.open_exec('parallel')
+                    assert await asyncio.wait_for(proc.stdout.read(), 1) == b'parallel'
+                    await proc.wait_closed()
+                    await ctx.cleanup.aclose()
+                    assert events == before and not task.done()
+                    assert service.lock.locked() and len(manager._leases) == 1
+                    assert [event.event for event in sink.events] == ['started']
+                    release.set()
+                    if failure == 'cancel':
+                        with pytest.raises(asyncio.CancelledError): await asyncio.wait_for(task, 3)
+                    else:
+                        result = await asyncio.wait_for(task, 3)
+                        assert result.error.code == 'OPERATION_TIMEOUT'
+                    assert all(owner.pending is None and not owner.handles for owner in owners)
+                    assert all(file.stream.stream.closed for file in handles)
+                    assert not manager._leases and not service.lock.locked()
+                    assert manager._entries['node'].handle is handle and handle.usable()
+                    assert len(server.connections) == 1
+                    assert not list(root.glob('.ssh-mcp-*')) and not list(tmp_path.glob('.ssh-mcp-*'))
+                    assert not (root / 'out').exists()
+                    committed = action in ('link', 'replace', 'unlink')
+                    assert state.files == int(committed) and state.dirs == int(action == 'mkdir')
+                    assert sink.events[-1].files_transferred == state.files
+                    assert sink.events[-1].directories_created == state.dirs
+                    assert sink.events[-1].partial == (committed or action == 'mkdir')
+                    assert [event.event for event in sink.events] == ['started', 'finished']
+                    assert not state.uncertain
+                    assert manager._global._value == snapshot.limits.max_concurrent_operations
+                    assert manager._entries['node'].quota._value == snapshot.limits.max_operations_per_node
+                    if committed: assert local.read_bytes() == remote_source.read_bytes()
+                    elif action == 'mkdir': assert list(local.iterdir()) == []
+                    elif direction == 'upload': assert local.read_bytes() == b'payload' * 30000
+                    else: assert not local.exists()
+                finally:
+                    release.set()
+                    if not task.done(): task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('fault', ['reconnect', 'remove-reply', 'stopping'])
+def test_pending_scp_cleanup_failure_is_uncertain_without_payload_retry(ssh_service, load, tmp_path, monkeypatch, fault):
+    from dataclasses import replace
+    async def scenario():
+        root = tmp_path / 'remote'
+        root.mkdir()
+        local = tmp_path / 'local'
+        local.write_bytes(b'payload')
+        entered, release = asyncio.Event(), asyncio.Event()
+        original_create = asyncssh.SSHClientConnection.create_process
+        original_connect = asyncssh.connect
+        original_remove = asyncssh.SFTPClient.remove
+        calls, removes, openers = [], [], []
+        async def create(connection, command, **kwargs):
+            calls.append(command)
+            process = await original_create(connection, command, **kwargs)
+            if command.startswith('scp -t '):
+                openers.append(asyncio.current_task())
+                entered.set()
+                try: await release.wait()
+                except asyncio.CancelledError: pass
+            return process
+        async def remove(client, path):
+            removes.append(path)
+            await original_remove(client, path)
+            raise asyncssh.SFTPConnectionLost('confirmation lost')
+        async def disconnected(*args, **kwargs): raise OSError('cleanup unavailable')
+        monkeypatch.setattr(asyncssh.SSHClientConnection, 'create_process', create)
+        async with ssh_service(sftp_factory=lambda chan: asyncssh.SFTPServer(chan, chroot=str(root).encode()), allow_scp=True) as server:
+            snapshot = configuration(load, server.port)
+            snapshot = replace(snapshot, limits=replace(snapshot.limits, max_concurrent_operations=1, max_operations_per_node=1))
+            async with manager_for(snapshot) as (manager, _):
+                sink = Sink()
+                runner = OperationRunner(sink, sessions=manager)
+                service = TransferService(Catalog(snapshot.nodes), manager, runner)
+                state = TransferState('upload', 'scp')
+                req = SimpleNamespace(name='node', local_path=str(local), remote_path='/out', protocol='scp', recursive=False, overwrite=False)
+                task = asyncio.create_task(runner.run('upload', 'upload', {}, lambda ctx: service.execute(req, ctx, state),
+                    node_name='node', timeout_s=5, on_cancel=lambda ctx, code: state.result(ctx, code)))
+                try:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    assert len(list(root.glob('.ssh-mcp-*'))) == 1
+                    if fault == 'reconnect': monkeypatch.setattr(asyncssh, 'connect', disconnected)
+                    elif fault == 'remove-reply': monkeypatch.setattr(asyncssh.SFTPClient, 'remove', remove)
+                    else: manager.begin_stopping()
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError): await asyncio.wait_for(task, 3)
+                    assert state.uncertain and state.files == state.bytes == 0
+                    assert sink.events[-1].partial and sink.events[-1].error_code == 'EXECUTION_FAILED'
+                    assert not (root / 'out').exists() and len(calls) == 2
+                    assert len(removes) == int(fault == 'remove-reply')
+                    assert len(list(root.glob('.ssh-mcp-*'))) == int(fault != 'remove-reply')
+                    assert all(opener.done() for opener in openers)
+                    assert not manager._leases and not service.lock.locked()
+                    assert manager._global._value == manager._entries['node'].quota._value == 1
+                finally:
+                    release.set()
+                    if not task.done(): task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    monkeypatch.setattr(asyncssh, 'connect', original_connect)
+                    monkeypatch.setattr(asyncssh.SFTPClient, 'remove', original_remove)
+                # Fixture cleanup after asserting the product's residual evidence.
+                for temp in root.glob('.ssh-mcp-*'): temp.unlink()
+    asyncio.run(scenario())
+
+
+def test_download_fstat_failure_cleans_exclusively_created_temp(ssh_service, load, tmp_path, monkeypatch):
+    import ssh_mcp_server.local_io as local_io
+    async def scenario():
+        root = tmp_path / 'remote'
+        root.mkdir()
+        (root / 'source').write_bytes(b'payload')
+        original = local_io.os.fstat
+        def fail(fd): raise OSError('injected local fstat error')
+        async with ssh_service(sftp_factory=lambda chan: asyncssh.SFTPServer(chan, chroot=str(root).encode())) as server:
+            snapshot = configuration(load, server.port)
+            async with manager_for(snapshot) as (manager, _):
+                runner = OperationRunner(Sink(), sessions=manager)
+                service = TransferService(Catalog(snapshot.nodes), manager, runner)
+                # Scope fault to the LocalIO worker's file, leaving server metadata real.
+                original_open = local_io.LocalIO.open
+                async def open(owner, *args, **kwargs):
+                    with monkeypatch.context() as patch:
+                        patch.setattr(local_io.os, 'fstat', fail)
+                        return await original_open(owner, *args, **kwargs)
+                monkeypatch.setattr(local_io.LocalIO, 'open', open)
+                state = TransferState('download', 'sftp')
+                req = SimpleNamespace(name='node', local_path=str(tmp_path / 'out'), remote_path='/source', protocol='sftp', recursive=False, overwrite=False)
+                result = await runner.run('download', 'download', {}, lambda ctx: service.execute(req, ctx, state), node_name='node', timeout_s=3)
+                assert result.error.code == 'LOCAL_IO_FAILED'
+                assert not list(tmp_path.glob('.ssh-mcp-*')) and not (tmp_path / 'out').exists()
+                assert not manager._leases and not service.lock.locked()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('protocol', ['sftp', 'scp'])
+@pytest.mark.parametrize('direction', ['upload', 'download'])
+def test_changed_source_parent_stops_remaining_children(ssh_service, load, tmp_path, monkeypatch, protocol, direction):
+    """Deterministic metadata mutation after the first real file publication."""
+    import os
+    import ssh_mcp_server.transfer as transfer
+    async def scenario():
+        root = tmp_path / 'remote'
+        root.mkdir()
+        local = tmp_path / 'local'
+        if direction == 'upload':
+            local.mkdir()
+            tree = local
+        else:
+            tree = root / 'source'
+            tree.mkdir()
+        for name in ('a', 'b'): (tree / name).write_bytes(b'child')
+        changed = False
+        original_local = transfer._local_kind
+        original_remote = transfer._remote_kind
+        def local_kind(path):
+            if changed and direction == 'upload' and path == local: return 'link'
+            return original_local(path)
+        async def remote_kind(client, path):
+            if changed and direction == 'download' and path == '/source': return 'link'
+            return await original_remote(client, path)
+        monkeypatch.setattr(transfer, '_local_kind', local_kind)
+        monkeypatch.setattr(transfer, '_remote_kind', remote_kind)
+        original_publish = TransferService._publish
+        async def publish(*args, **kwargs):
+            nonlocal changed
+            await original_publish(*args, **kwargs)
+            changed = True
+        monkeypatch.setattr(TransferService, '_publish', publish)
+        original_link = os.link
+        def link(source, target):
+            nonlocal changed
+            result = original_link(source, target)
+            changed = True
+            return result
+        if direction == 'download': monkeypatch.setattr(os, 'link', link)
+        async with ssh_service(sftp_factory=lambda chan: asyncssh.SFTPServer(chan, chroot=str(root).encode()), allow_scp=True) as server:
+            snapshot = configuration(load, server.port)
+            async with manager_for(snapshot) as (manager, _):
+                runner = OperationRunner(Sink(), sessions=manager)
+                service = TransferService(Catalog(snapshot.nodes), manager, runner)
+                state = TransferState(direction, protocol)
+                req = SimpleNamespace(name='node', local_path=str(local), remote_path='/source' if direction == 'download' else '/out', protocol=protocol, recursive=True, overwrite=False)
+                result = await runner.run(direction, direction, {}, lambda ctx: service.execute(req, ctx, state), node_name='node', timeout_s=3)
+                assert result.error.code == 'PATH_TYPE_CONFLICT' and result.data.partial
+                assert state.files == state.dirs == 1 and state.bytes == 5 and state.links == 0
+                destination = local if direction == 'download' else root / 'out'
+                assert len(list(destination.iterdir())) == 1
+                assert next(destination.iterdir()).read_bytes() == b'child'
+                assert not list(destination.glob('.ssh-mcp-*')) and not manager._leases
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('failure', ['cancel', 'timeout'])
+def test_remote_mkdir_confirmation_unknown_is_partial(ssh_service, load, tmp_path, monkeypatch, failure):
+    async def scenario():
+        root, source = tmp_path / 'remote', tmp_path / 'source'
+        root.mkdir()
+        source.mkdir()
+        (source / 'child').write_bytes(b'payload')
+        entered = asyncio.Event()
+        original = asyncssh.SFTPClient.mkdir
+        calls = []
+        async def mkdir(client, path, *args, **kwargs):
+            calls.append(path)
+            await original(client, path, *args, **kwargs)
+            entered.set()
+            await asyncio.Event().wait()
+        monkeypatch.setattr(asyncssh.SFTPClient, 'mkdir', mkdir)
+        async with ssh_service(sftp_factory=lambda chan: asyncssh.SFTPServer(chan, chroot=str(root).encode())) as server:
+            snapshot = configuration(load, server.port)
+            async with manager_for(snapshot) as (manager, _):
+                sink = Sink()
+                runner = OperationRunner(sink, sessions=manager)
+                service = TransferService(Catalog(snapshot.nodes), manager, runner)
+                state = TransferState('upload', 'sftp')
+                req = SimpleNamespace(name='node', local_path=str(source), remote_path='/out', protocol='sftp', recursive=True, overwrite=False)
+                task = asyncio.create_task(runner.run('upload', 'upload', {}, lambda ctx: service.execute(req, ctx, state),
+                    node_name='node', timeout_s=0.2 if failure == 'timeout' else 3,
+                    on_timeout=lambda ctx: state.result(ctx, 'OPERATION_TIMEOUT'),
+                    on_cancel=lambda ctx, code: state.result(ctx, code)))
+                await asyncio.wait_for(entered.wait(), 2)
+                if failure == 'cancel':
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError): await asyncio.wait_for(task, 2)
+                else:
+                    result = await asyncio.wait_for(task, 2)
+                    assert result.error.code == 'OPERATION_TIMEOUT'
+                assert calls == ['/out'] and (root / 'out').is_dir()
+                assert not list((root / 'out').iterdir()) and state.files == state.dirs == state.bytes == 0
+                assert state.uncertain and sink.events[-1].partial
+                assert not manager._leases and not service.lock.locked()
     asyncio.run(scenario())

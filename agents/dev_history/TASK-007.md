@@ -67,3 +67,14 @@
 - 定向测试命令：uv run --locked python -m pytest -q tests/test_local_io.py tests/test_transfer.py tests/test_transfer_integration.py --tb=short；189 passed，12.52 秒。
 - 修复后全量：981 passed / 1 POSIX skipped，40.96 秒；git diff --check 通过。scratch 证据 task007-p2-red.log、task007-p2-related.log、task007-p2-full.log/xml。
 - 唯一必须修复项已用复现/通过证据关闭；不重复宽泛审查。进入待验收，由独立 test-runner 对当前最终代码重新运行全量、构建及打包成员检查。
+
+## 2026-11-09 — 最终独立验收通过，等待用户确认
+
+- 执行者：test-runner-gccode-61sol-medium；验证代码提交 30c25cfb24ae60431d9893359d08a17da7eb120b，主 agent 只整理本报告，不自行执行验收检查。
+- 最终命令：uv run --locked python -m pytest -q -rs -o junit_family=xunit1 --junitxml=<scratch>/task007-acceptance-tests.xml；981 passed、0 failed、1 skipped，39.28 秒（墙钟 40.48 秒），退出码 0。
+- 唯一跳过 tests/test_known_hosts.py:1014，POSIX flock/权限在 Windows 不适用；本次测试/构建/diff 检查无警告。
+- 独立核对审查小 diff 与 6 项屏障回归，preflight 后不创建、首次短写后不追加，cancel/timeout/AnyIO 均通过，worker/句柄/清理顺序符合要求。此前六项验收映射保持有效，未发现阻塞项。
+- uv build 成功；wheel 62,288 字节、sdist 55,157 字节。两个包内 local_io.py 与当前源码逐字节相同，SHA-256 为 af8e4977e4b28fb5bb1bffb17f01ad067005b0a7a5eaeadbb70966334dc012a5。git diff --check 退出码 0。
+- 最终 scratch 证据：task007-acceptance-tests.log/xml、task007-acceptance-build.log、task007-acceptance-members.log、task007-acceptance-diff-check.log。
+- 已完成实现、独立全量回归、构建、一次审查及唯一问题修复，六项验收均有对应证据。任务保持「待验收」；用户确认后才合并 master、删除任务分支并标记已完成。不推送远程。
+- 尚未覆盖的外部实机和远端/内核边界沿用上文记录及 README/docs/compatibility，不作为本次受控验收的已验证承诺。

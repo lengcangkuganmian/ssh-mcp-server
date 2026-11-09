@@ -34,3 +34,36 @@
 - 执行者：test-runner-gccode-61sol-medium；独立日志 task007-independent-tests.log 显示 975 passed / 1 skipped，39.90 秒，唯一跳过为 Windows 不适用的 POSIX flock/权限测试。
 - 锁定环境全量命令：uv run --locked python -m pytest -q -rs -o junit_family=xunit1 --junitxml=<scratch>/task007-independent-tests.xml；uv build 生成 wheel/sdist 成功。
 - 主 agent 据独立结果提交实施阶段；随后由 code-reviewer 进行一次聚焦审查，问题修复与针对性复验按实际发现执行。
+
+## 2026-11-09 — 独立验收证据映射
+
+独立 test-runner 完成六项映射，以下所列测试均在本次 JUnit 中执行通过；当前尚待审查及验收阶段最终复跑。
+
+| 验收 | 证据与结果 |
+| --- | --- |
+| 1. 双向双协议源父链拒绝先于目标副作用 | tests/test_transfer.py:262 的 test_source_parent_rejected_before_any_target_action 覆盖 16 组合且目标动作/计数为 0；test_local_parent_keeps_link_evidence、test_remote_parent_keeps_link_evidence、test_windows_parent_anchor_order 覆盖点组件、驱动器/UNC。tests/test_transfer_integration.py:185 实际 Windows junction，两协议正常父链上传哈希成功；:387 明确模拟远端 symlink 元数据并验证两协议下载拒绝；:870 父链变化停止后续项。 |
+| 2. SFTP 能力拒绝保留健康代际 | test_real_missing_sftp_preserves_parallel_exec_generation（transfer_integration.py:451）真实隔离 SSH 缺子系统，两协议各重复双向请求，handle/connection 同对象且仅一次建连，并行/后续 exec 成功、额度归还；gateway_integration.py:339 真实 HTTP/SDK 复验；原有 handshake/version stall 退役恢复继续通过。 |
+| 3. SCP pending 收敛、不重发、恢复 | test_real_scp_pending_open_converges_and_recovers（transfer_integration.py:506）三阶段 × cancel/timeout × channel-open/accepted 共 12 项，检查 opener、连接、真实 channels/受控 handlers、暂存、租约/额度与恢复；sessions.py:813 的 6 项迟到/同轮取消/manager 锁测试检查精确代际；transfer_integration.py:774 覆盖清理连接失败/remove 确认丢失/stopping 的 partial 与无 payload 重试。 |
+| 4. 本地 I/O deadline、取消、并行与清理所有权 | test_local_io.py 共 50 项，含 11 动作 × 3 取消模式 33 项、排队 worker、迟到 fd、短写、目录游标、异常；transfer_integration.py:615 共 28 慢 I/O 组合，检查 heartbeat、并行 exec、屏障前无抢跑清理/finished/额度释放，释放后零资源及计数；gateway_integration.py:397 两协议真实 HTTP 慢写关停，恰一 started/finished。 |
+| 5. 全量契约与构建 | 20 个模块全量：975 passed、1 POSIX skipped、0 failed/errors，39.90 秒；命令、双协议、HTTP/Bearer/Origin/脱敏、审计、TOFU/额度均回归。uv build 成功，Python zipfile/tarfile 确认 wheel/sdist 含 local_io.py；git diff --check 退出码 0。 |
+| 6. 设计索引 | TASKS.md:131 和 :151 分别链接 agents/designs/TASK-005.md、TASK-006.md，目标均存在，基线已正确无需改动。 |
+
+- 独立原始证据位于本会话 scratch：task007-independent-tests.log、task007-independent-tests.xml、task007-independent-build.log。
+- wheel 62,278 字节；sdist 55,134 字节；Python 3.14.8 / Windows AMD64。
+- 证据边界：真实本地 junction 已执行，远端 symlink 元数据含明确模拟；未连接外部 Linux/Windows 实机。不能从受控 handler 收敛推断任意目标进程必然死亡；永久内核 I/O 和不可达远端删除仍保留文档边界。仅检查包成员，未重复 TASK-006 双产物隔离安装。
+
+## 2026-11-09 — 审查发现与定向修复
+
+- 执行者：code-reviewer-gccode-61sol-xhigh，一次静态只读审查 master→07a632a 的业务 diff。
+- 必须修复 P2（验收 4）：local_io.py:107,198 中 worker 内复合动作缺少步骤间停止检查；download preflight 的末次 lstat 阻塞时被取消/超时，返回后仍可能 os.open 创建暂存；阻塞 write 返回短写后仍可能继续下一 write。
+- 定向修复：preflight 后/open 前及每次 write 前检查 stopped 和原 deadline；保留迟到 fd 接管/关闭，新增 cancel/timeout 组合屏障测试，断言零创建和无第二写入。
+- 其余审查重点未发现关键问题或实质验收遗漏；非阻塞建议无。交由 fixer 修复并由 test-runner 验证，不另启宽泛审查。
+
+## 2026-11-09 — 审查问题修复完成
+
+- 执行者：fixer-gccode-61sol-high，第 1 次定向修复，仅修改 local_io.py 与 test_local_io.py。
+- 根因：worker 入口检查不足以保护内部复合步骤；已在 preflight 后/os.open 前，以及每次短写 stream.write 前检查 stopped 与原 deadline，cleanup 与迟到 fd 接管路径保留。
+- 新增 test_stop_during_worker_blocks_next_file_action，两个动作边界 × cancel/timeout/AnyIO 共 6 项；原实现 6 failed（命中零创建/无第二写入断言），修复后通过。
+- 定向测试命令：uv run --locked python -m pytest -q tests/test_local_io.py tests/test_transfer.py tests/test_transfer_integration.py --tb=short；189 passed，12.52 秒。
+- 修复后全量：981 passed / 1 POSIX skipped，40.96 秒；git diff --check 通过。scratch 证据 task007-p2-red.log、task007-p2-related.log、task007-p2-full.log/xml。
+- 唯一必须修复项已用复现/通过证据关闭；不重复宽泛审查。进入待验收，由独立 test-runner 对当前最终代码重新运行全量、构建及打包成员检查。

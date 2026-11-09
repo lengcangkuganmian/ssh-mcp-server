@@ -365,3 +365,96 @@ def test_failed_open_cleanup_retains_handle_for_final_drain(tmp_path, monkeypatc
         for fd in fds:
             with pytest.raises(OSError): os.fstat(fd)
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('mode', ['cancel', 'timeout', 'anyio'])
+@pytest.mark.parametrize('boundary', ['preflight-open', 'short-write'])
+def test_stop_during_worker_blocks_next_file_action(tmp_path, monkeypatch, mode, boundary):
+    """Stop between real filesystem actions while retaining the worker owner."""
+    async def scenario():
+        target = tmp_path / '.ssh-mcp-boundary'
+        entered, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        deadline = time.monotonic() + (0.2 if mode == 'timeout' else 5)
+        owner = LocalIO(SimpleNamespace(deadline_monotonic=deadline))
+        actions, adopted, events = [], [], []
+        scope = None
+        stream = None
+
+        def barrier():
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5), 'worker watchdog'
+
+        def preflight():
+            os.lstat(target.parent)
+            barrier()
+
+        original_open = os.open
+        def observed_open(path, *args, **kwargs):
+            if os.fspath(path) == str(target): actions.append('open')
+            return original_open(path, *args, **kwargs)
+        monkeypatch.setattr(os, 'open', observed_open)
+
+        class ShortStream:
+            def write(self, data):
+                actions.append('write')
+                count = stream.write(data[:3])
+                if len(actions) == 1: barrier()
+                return count
+
+            def close(self):
+                events.append('close')
+                stream.close()
+
+        if boundary == 'short-write':
+            stream = target.open('wb', buffering=0)
+            file = LocalFile(owner, ShortStream(), 0)
+            owner.handles.append(file)
+
+        async def operation():
+            nonlocal scope
+            try:
+                with anyio.CancelScope() as scope:
+                    async with asyncio.timeout_at(deadline):
+                        if boundary == 'preflight-open':
+                            await owner.open(target, writing=True, preflight=preflight,
+                                             adopt=adopted.append)
+                        else:
+                            await file.write_all(b'abcdef')
+            finally:
+                events.append('cleanup')
+                await _settle(asyncio.create_task(owner.drain()))
+                events.append('finished')
+
+        task = asyncio.create_task(operation())
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            if mode == 'cancel': task.cancel()
+            elif mode == 'anyio': scope.cancel()
+            async with asyncio.timeout(2):
+                while not owner.stopped.is_set(): await asyncio.sleep(0)
+            assert not task.done() and owner.pending is not None
+            assert not events and not adopted
+            assert actions == ([] if boundary == 'preflight-open' else ['write'])
+            release.set()
+            if mode == 'cancel':
+                with pytest.raises(asyncio.CancelledError): await asyncio.wait_for(task, 2)
+            elif mode == 'timeout':
+                with pytest.raises(TimeoutError): await asyncio.wait_for(task, 2)
+            else:
+                await asyncio.wait_for(task, 2)
+            assert owner.pending is None and not owner.handles
+            if boundary == 'preflight-open':
+                assert actions == [], 'open started after preflight observed stop'
+                assert not adopted and not target.exists()
+                assert events == ['cleanup', 'finished']
+            else:
+                assert actions == ['write'], 'short write resumed after stop'
+                assert stream.closed and target.read_bytes() == b'abc'
+                assert events == ['cleanup', 'close', 'finished']
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            if stream is not None: stream.close()
+            target.unlink(missing_ok=True)
+    asyncio.run(scenario())

@@ -104,6 +104,7 @@ class LocalIO:
                 preflight()
             flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL if writing else
                      os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+            self.check()
             fd = os.open(path, flags | getattr(os, 'O_BINARY', 0), 0o600)
             stream = None
             try:
@@ -195,6 +196,7 @@ class LocalFile:
             remaining = memoryview(data)
             while remaining:
                 chunk = remaining[:131072]
+                self.owner.check()
                 count = self.stream.write(chunk)
                 if count is None or count <= 0 or count > len(chunk):
                     raise OSError('Invalid short write')

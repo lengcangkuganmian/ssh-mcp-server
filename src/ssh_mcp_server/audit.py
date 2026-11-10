@@ -119,6 +119,7 @@ class JsonlAuditSink:
                     raise AuditUnavailable from None
             if cancelled:
                 raise asyncio.CancelledError
+            await anyio.lowlevel.checkpoint_if_cancelled()
 
     async def aclose(self) -> None:
         """Wait for writes; never close or flush borrowed stdout on shutdown."""

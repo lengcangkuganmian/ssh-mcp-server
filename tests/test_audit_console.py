@@ -231,6 +231,7 @@ def test_A4_cancel_close_and_heartbeat_wait_for_actual_io(tmp_path, phase, cance
         release = threading.Event()
         loop = asyncio.get_running_loop()
         scopes = []
+        returned = []
         class Slow(Stream):
             def block(self):
                 loop.call_soon_threadsafe(entered.set)
@@ -250,6 +251,7 @@ def test_A4_cancel_close_and_heartbeat_wait_for_actual_io(tmp_path, phase, cance
             with anyio.CancelScope() as scope:
                 scopes.append(scope)
                 await sink.start()
+                returned.append(True)
         task = asyncio.create_task(append())
         closing = None
         try:
@@ -278,6 +280,9 @@ def test_A4_cancel_close_and_heartbeat_wait_for_actual_io(tmp_path, phase, cance
             await sink.aclose()
         assert not sink.available and not stream.closed
         assert len(stream.getvalue().splitlines()) == 1
+        assert not returned
+        if cancel_kind == "anyio":
+            assert scopes[0].cancelled_caught
         stream.write("host still owns stdout")
     asyncio.run(scenario())
 

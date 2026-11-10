@@ -42,3 +42,35 @@
 - 进程测试 helper 在生产 I/O、asyncio.run 和 aclose 结算后使用测试专用 os._exit(0)，避免解释器再次 flush 故意破损 stdout；此退出码不作为实际 CLI 解释器收尾证据，已在文档注明。其余无设计语义偏离。
 - 独立证据：scratch/task009-independent-full.xml、*-full.log、*-full.stderr.log、*-build.log、*-diff.log 和对应 *-result.json；自测证据同目录 task009-full.xml 等。
 - 下一阶段：一次只读代码审查；Linux 环境缺口保留，所有可执行检查继续完成后再向用户汇报。
+
+### 独立测试的验收证据映射（审查前）
+
+| 标准 | 现有测试证据 | 当前结论 |
+| --- | --- | --- |
+| 1. 三模式、旧配置兼容、轮转、纯 console 无审计文件、文档校验 | tests/test_config_input.py:267、:280、:289；test_config_resolution.py:504；test_audit_console.py:62；test_audit.py:31、:79；test_lifecycle.py:432；test_cli.py:29；README 与 config.example.json | Windows 独立全量通过。 |
+| 2. 统一 JSONL 事件，started/finished 门禁与真实结果 | test_audit_console.py:62；test_operations.py:241、:294、:348；test_http_integration.py:280、:358；test_gateway_integration.py:22 | 独立测试通过，包含三目的地及真实 HTTP→隔离 SSH 四工具。 |
+| 3. 共用脱敏/字段白名单，文件/stdout/stderr 无秘密和完整输出 | test_audit_console.py:286、:330；test_config_resolution.py:516；test_gateway_integration.py:22；test_lifecycle.py:534 | 独立测试通过，JSON 解码后扫描秘密，包含临时生成私钥正文与原始/解析路径。 |
+| 4. 启动失败不监听，运行失败熔断，不降级及部分投递边界 | test_operations.py:241、:294、:348；test_audit_console.py:111、:163、:182；test_lifecycle.py:388、:463、:479；test_http_security.py:128；test_cli.py:390 | 独立测试通过，包含损坏 stderr、file/console 任一失败及部分抵达。 |
+| 5. 并发、关闭/断管、flush、编码、退出收敛及两平台验证 | test_audit_console.py:111、:135、:149、:163、:204、:228；test_audit_console_process.py:216、:240、:265、:278、:297、:365；test_lifecycle.py:479 | Windows 自动化、真实 PIPE 和私有 Win32 控制台通过；Linux PIPE 未执行，PTY :310、:339 跳过。跨平台验收尚缺证据，不记为完全通过。 |
+
+上述行号和结论来自独立 test-runner；主 agent 未自行运行测试或构建。审查与最终复验结果在后续追加。
+
+## 2026-11-10 — 一次审查与关键问题修复
+
+- 审查者：code-reviewer-gccode-61sol-xhigh，只读审查已提交 diff 及调用链；未运行命令，无可用审查技能，按角色备用要求执行。
+- 发现 1 个 P2 关键问题：audit.py:108 在外层 AnyIO CancelScope 写入期间取消时，shield 等待真实 I/O 后缺少取消检查点，append 可能正常返回并丢失取消。
+- 主 agent 打回 fixer 第 1/3 次修复，要求先加强哨兵/scope 断言复现，再补结算后的 AnyIO 取消检查点，保留 asyncio 取消和真实 I/O 收敛。
+- 其他已审查范围无关键问题：默认模式/轮转、纯 console 无文件、统一脱敏、both 熔断、startup/started 门禁、finished 真实结果及 warning、stderr 隔离、损坏 console 尾部处理、锁及 shutdown 顺序。
+- Linux 证据缺口和测试 helper os._exit 边界保持既有记录；无次要问题或优化建议。
+- 不启动第二次广泛审查；修复后由独立 test-runner 验证具体缺陷和完整回归。
+- 修复续接初次参数被拒绝，去掉模型覆盖后成功；调度机制错误已记入 MISTAKE.md 并单独提交 cc3835e。
+
+## 2026-11-10 — 审查缺陷修复完成
+
+- fixer 第 1 次修复先加强 test_audit_console.py 的返回哨兵及 cancelled_caught 断言，复现 2 failed（anyio-write/anyio-flush）、2 passed、29 deselected，退出 1，0.57s。
+- 根因：外层 AnyIO 取消被内部 shield 延迟，未触发 asyncio CancelledError 捕获，退出 shield 后无检查点。
+- 最小修改：audit.py:122 在实际 I/O 结算及既有 asyncio 取消处理后 await anyio.lowlevel.checkpoint_if_cancelled()；test_audit_console.py:234、:254、:283 增强断言。仅这两个业务/测试文件变更。
+- fixer 定向回归含 audit、console/process、operations、lifecycle、HTTP security/integration、gateway：288 passed、2 skipped，退出 0，32.13s，无 warnings；两跳过仍为 Linux PTY。Windows 真 PIPE/私有 Win32 控制台通过。
+- 定向 git diff --check 退出 0；未以旧全量或旧构建冒充本轮结果。
+- 证据：scratch/task009-r1-repro.log/.xml、task009-r1-regression.log/.xml。
+- 无新增语义偏离。一次审查发现的具体缺陷已修复，下一步独立 test-runner 校验最小差异并进行最终全量/构建；不重启广泛审查。

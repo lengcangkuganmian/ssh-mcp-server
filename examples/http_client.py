@@ -16,7 +16,9 @@ async def main() -> None:
         async with streamable_http_client(url, http_client=http) as (read, write, _):
             async with ClientSession(read, write) as session:
                 await session.initialize()
-                print((await session.call_tool("list_nodes", {})).structuredContent)
+                # {} is equivalent; after checking ok, select data.nodes names before operations.
+                result = await session.call_tool("list_nodes")
+                print(result.structuredContent)
 
 
 if __name__ == "__main__":

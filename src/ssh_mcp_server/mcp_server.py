@@ -45,9 +45,16 @@ def _tool_schema() -> dict[str, Any]:
     return {
         "type": "object", "additionalProperties": False,
         "properties": {
-            "name": {"type": "string", "minLength": 1, "maxLength": 128},
-            "group": {"type": "string", "minLength": 1, "maxLength": 128},
+            "name": {
+                "type": "string", "minLength": 1, "maxLength": 128,
+                "description": "可省略；节点名精确匹配且区分大小写；all 和 * 是普通字面值，不代表全部。",
+            },
+            "group": {
+                "type": "string", "minLength": 1, "maxLength": 128,
+                "description": "可省略；组名精确匹配且区分大小写；all 和 * 是普通字面值，不代表全部；与其他筛选按 AND 组合。",
+            },
             "tags": {
+                "description": "可省略；数组内全部标签须精确匹配（ALL）；[] 无标签限制；与其他筛选按 AND 组合。",
                 "type": "array", "items": {
                     "type": "string", "minLength": 1, "maxLength": 128,
                 },
@@ -75,7 +82,14 @@ class McpAdapter:
         self.transfers = (TransferService(catalog, runner.sessions, runner)
                           if runner.sessions is not None else None)
         self.tool = types.Tool(
-            name="list_nodes", description="列出配置节点并按精确条件筛选。",
+            name="list_nodes",
+            description=(
+                "发现可操作节点：省略全部筛选参数（无参数或 {}）时，按配置顺序返回全部节点的公开元数据。"
+                "name、group 精确匹配且区分大小写；多个筛选条件按 AND 组合，tags 中所有标签均须匹配（ALL），"
+                "空 tags 数组不限制标签。all 和 * 在 name/group 中均为普通字面值，不是通配符；无匹配时返回空列表。"
+                "客户端应先调用 list_nodes 获取节点 name，再用该 name 调用 execute_command、upload 或 download；"
+                "本工具不验证 SSH 连通性，也不返回连接信息或凭据。"
+            ),
             inputSchema=_tool_schema(),
             outputSchema=ToolResult[ListNodesData].model_json_schema(),
             annotations=types.ToolAnnotations(

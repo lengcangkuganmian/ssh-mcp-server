@@ -1,7 +1,8 @@
 """Authentication and official SDK behavior over real loopback TCP."""
 
 import asyncio
-from datetime import datetime
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 import json
 import socket
 
@@ -10,7 +11,7 @@ from mcp import ClientSession, types
 from mcp.client.streamable_http import streamable_http_client
 import pytest
 
-from conftest import FAKE_PASSWORD, FAKE_TOKEN
+from conftest import FAKE_PASSWORD, FAKE_PASSPHRASE, FAKE_TOKEN
 from ssh_mcp_server.catalog import Catalog
 
 pytestmark = pytest.mark.http_integration
@@ -375,3 +376,326 @@ def test_command_surrogate_audit_does_not_trip_http(http_service, monkeypatch):
                                 + ["low" + chr(0xdc00) + "\\ud800"] * 2 + ["正常命令"] * 2)
             assert FAKE_PASSWORD not in text and "中" in text and "\\ud800" in text
     asyncio.run(scenario())
+
+
+def assert_discovery_no_leaks(text, secrets=()):
+    """Scan values, not short port-number substrings; fields are allowlisted below."""
+    no_leaks(text)
+    for value in (FAKE_PASSPHRASE, "BEGIN OPENSSH PRIVATE KEY", "ResolvedNode", *secrets):
+        assert value not in text
+
+
+@asynccontextmanager
+async def discovery_session(http_service, config, *, timeout=3, secrets=()):
+    """Use real SDK validation and HTTP, observing without mutating requests."""
+    calls = []
+
+    async def request_hook(request):
+        if request.method == "POST":
+            payload = json.loads(request.content)
+            if payload.get("method") == "tools/call":
+                calls.append(payload["params"])
+
+    async def response_hook(response):
+        if (response.request.method == "POST"
+                and response.headers.get("content-type", "").startswith("application/json")):
+            body = (await response.aread()).decode("utf-8")
+            assert_discovery_no_leaks(body, secrets)
+
+    async with http_service(config=config) as runtime:
+        async with httpx.AsyncClient(
+            headers=auth(), trust_env=False, timeout=timeout,
+            event_hooks={"request": [request_hook], "response": [response_hook]},
+        ) as client:
+            async with streamable_http_client(runtime.url, http_client=client) as (read, write, _):
+                async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=timeout)) as session:
+                    await session.initialize()
+                    tools = (await session.list_tools()).tools
+                    assert next(tool for tool in tools if tool.name == "list_nodes").outputSchema
+                    yield session, tools, calls, runtime
+    assert_discovery_no_leaks(runtime.snapshot.logging.path.read_text(encoding="utf-8"), secrets)
+
+
+@pytest.fixture
+def discovery_diagnostics(capsys, caplog):
+    """Keep captured service diagnostics under the same secret checks as responses."""
+    yield
+    captured = capsys.readouterr()
+    diagnostics = "\n".join(record.getMessage() for phase in ("setup", "call", "teardown")
+                            for record in caplog.get_records(phase))
+    assert_discovery_no_leaks(captured.out + captured.err + diagnostics)
+
+
+def assert_discovery_envelope(result):
+    """Require the entire JSON TextContent to equal the structured envelope."""
+    envelope = result.structuredContent
+    assert set(envelope) == {"ok", "operation_id", "data", "error", "audit_warning"}
+    assert isinstance(envelope["operation_id"], str) and envelope["operation_id"]
+    assert envelope["audit_warning"] is False
+    assert len(result.content) == 1 and isinstance(result.content[0], types.TextContent)
+    assert json.loads(result.content[0].text) == envelope
+    assert_discovery_no_leaks(result.content[0].text)
+    assert_discovery_no_leaks(json.dumps(envelope, ensure_ascii=False))
+    return envelope
+
+
+def assert_discovery_success(result, expected):
+    envelope = assert_discovery_envelope(result)
+    assert result.isError is False and envelope["ok"] is True and envelope["error"] is None
+    assert envelope["data"] == {"nodes": expected}
+    for node in envelope["data"]["nodes"]:
+        fields = {"name", "group", "tags", "description"}
+        if "os_type" in node:
+            fields.add("os_type")
+            assert node["os_type"] in {"linux", "windows"}
+        assert set(node) == fields
+    return envelope["data"]["nodes"]
+
+
+def assert_discovery_failure(result, code):
+    envelope = assert_discovery_envelope(result)
+    assert result.isError is True and envelope["ok"] is False and envelope["data"] is None
+    messages = {"INVALID_ARGUMENT": "工具参数无效。", "NODE_NOT_FOUND": "指定节点不存在。"}
+    assert envelope["error"] == {"code": code, "message": messages[code]}
+
+
+def discovery_defaults():
+    return {"host": "test.example.invalid", "port": 22408, "username": "TEST_ONLY_USER",
+            "password": {"value": FAKE_PASSWORD}, "encoding": "utf-8"}
+
+
+@pytest.fixture
+def discovery_inventory():
+    """Use deliberate nonlexical group/node order, with independently declared expected DTOs."""
+    config = {"groups": [
+        {"name": "Z组", "defaults": discovery_defaults(), "nodes": [
+            {"name": "zulu", "tags": ["ops", "linux"], "description": "公开-zulu", "os_type": "linux"},
+            {"name": "Alpha", "tags": ["ops"], "description": "公开-Alpha"},
+            {"name": "alpha", "tags": ["ops", "linux"], "description": "公开-alpha", "os_type": "windows"},
+        ]},
+        {"name": "all", "defaults": discovery_defaults(), "nodes": [
+            {"name": "all", "tags": ["linux"], "description": "公开-all"},
+            {"name": "node-in-all", "tags": ["ops", "linux"], "description": "公开-node-in-all", "os_type": "linux"},
+        ]},
+        {"name": "*", "defaults": discovery_defaults(), "nodes": [
+            {"name": "*", "tags": ["ops", "linux"], "description": "公开-*", "os_type": "windows"},
+            {"name": "node-in-star", "tags": [], "description": "公开-node-in-star"},
+        ]},
+    ]}
+    expected = [
+        {"name": "zulu", "group": "Z组", "tags": ["ops", "linux"], "description": "公开-zulu", "os_type": "linux"},
+        {"name": "Alpha", "group": "Z组", "tags": ["ops"], "description": "公开-Alpha"},
+        {"name": "alpha", "group": "Z组", "tags": ["ops", "linux"], "description": "公开-alpha", "os_type": "windows"},
+        {"name": "all", "group": "all", "tags": ["linux"], "description": "公开-all"},
+        {"name": "node-in-all", "group": "all", "tags": ["ops", "linux"], "description": "公开-node-in-all", "os_type": "linux"},
+        {"name": "*", "group": "*", "tags": ["ops", "linux"], "description": "公开-*", "os_type": "windows"},
+        {"name": "node-in-star", "group": "*", "tags": [], "description": "公开-node-in-star"},
+    ]
+    return config, expected
+
+
+def test_list_nodes_discovery_schema_and_filter_matrix(http_service, discovery_inventory, discovery_diagnostics):
+    """H01-H08/H09: preserve all metadata and prove omission on the actual wire."""
+    config, expected = discovery_inventory
+
+    async def scenario():
+        async with discovery_session(http_service, config) as (session, tools, calls, _):
+            assert [tool.name for tool in tools] == ["list_nodes", "execute_command", "upload", "download"]
+            tool = tools[0]
+            for fragment in ("省略", "无参数", "{}", "配置顺序", "全部", "公开元数据", "name", "group",
+                             "精确", "区分大小写", "AND", "ALL", "空 tags", "all", "*", "字面值",
+                             "空列表", "先调用 list_nodes", "name", "execute_command", "upload", "download",
+                             "不验证 SSH", "不返回连接信息或凭据"):
+                assert fragment in tool.description
+            schema = tool.inputSchema
+            assert set(schema["properties"]) == {"name", "group", "tags"}
+            assert not schema.get("required") and schema["additionalProperties"] is False
+            assert schema["type"] == "object"
+            for field in ("name", "group"):
+                prop = schema["properties"][field]
+                assert {key: value for key, value in prop.items() if key != "description"} == {
+                    "type": "string", "minLength": 1, "maxLength": 128,
+                }
+                for fragment in ("可省略", "精确", "区分大小写", "all", "*", "字面值", "不代表全部"):
+                    assert fragment in prop["description"]
+            assert "AND" in schema["properties"]["group"]["description"]
+            tags = schema["properties"]["tags"]
+            assert {key: value for key, value in tags.items() if key != "description"} == {
+                "type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128},
+            }
+            for fragment in ("可省略", "全部", "精确", "ALL", "[]", "AND"):
+                assert fragment in tags["description"]
+            public = tool.outputSchema["$defs"]["PublicNode"]
+            assert set(public["properties"]) == {"name", "group", "tags", "description", "os_type"}
+            assert public["additionalProperties"] is False
+            assert tool.annotations.readOnlyHint is True
+            assert tool.annotations.destructiveHint is False and tool.annotations.openWorldHint is False
+
+            omitted = await session.call_tool("list_nodes")
+            explicit = await session.call_tool("list_nodes", {})
+            assert_discovery_success(omitted, expected)
+            assert_discovery_success(explicit, expected)
+            assert "arguments" not in calls[0]
+            assert calls[1]["arguments"] == {}
+            assert [call["name"] for call in calls] == ["list_nodes", "list_nodes"]
+
+            cases = [
+                ({"tags": []}, list(range(7))), ({"group": "Z组", "tags": []}, [0, 1, 2]),
+                ({"name": "alpha"}, [2]), ({"name": "Alpha"}, [1]),
+                ({"name": "ALPHA"}, []), ({"name": "alp"}, []),
+                ({"group": "Z组"}, [0, 1, 2]), ({"group": "z组"}, []), ({"group": "Z"}, []),
+                ({"tags": ["ops", "linux"]}, [0, 2, 4, 5]),
+                ({"tags": ["linux", "ops"]}, [0, 2, 4, 5]),
+                ({"tags": ["ops", "missing"]}, []), ({"tags": ["op"]}, []), ({"tags": ["OPS"]}, []),
+                ({"group": "Z组", "tags": ["ops", "linux"]}, [0, 2]),
+                ({"name": "alpha", "group": "Z组", "tags": ["linux", "ops"]}, [2]),
+                ({"name": "alpha", "group": "all"}, []),
+                ({"name": "alpha", "tags": ["ops", "missing"]}, []),
+                ({"name": "all"}, [3]), ({"name": "*"}, [5]),
+                ({"group": "all"}, [3, 4]), ({"group": "*"}, [5, 6]),
+                ({"name": "all", "group": "*"}, []),
+                ({"name": "missing"}, []), ({"group": "missing"}, []), ({"tags": ["missing"]}, []),
+            ]
+            for filters, indexes in cases:
+                assert_discovery_success(await session.call_tool("list_nodes", filters), [expected[i] for i in indexes])
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("empty", [False, True], ids=["ordinary", "empty"])
+def test_list_nodes_no_literal_matches_and_empty_catalog(http_service, empty, discovery_diagnostics):
+    """H09/H10: unknown literals do not trigger a full listing, nor need a group."""
+    config = {"groups": [] if empty else [
+        {"name": "ordinary", "defaults": discovery_defaults(), "nodes": [{"name": "ordinary"}]},
+    ]}
+    expected = [] if empty else [{"name": "ordinary", "group": "ordinary", "tags": [], "description": ""}]
+
+    async def scenario():
+        async with discovery_session(http_service, config) as (session, _, calls, _):
+            assert_discovery_success(await session.call_tool("list_nodes"), expected)
+            assert_discovery_success(await session.call_tool("list_nodes", {}), expected)
+            assert "arguments" not in calls[0] and calls[1]["arguments"] == {}
+            for field in ("name", "group"):
+                for value in ("all", "*"):
+                    assert_discovery_success(await session.call_tool("list_nodes", {field: value}), [])
+    asyncio.run(scenario())
+
+
+def test_list_nodes_invalid_filters_are_stable_and_redacted(http_service, discovery_diagnostics):
+    """H11: omission is not an empty string, null, an all flag or connection override."""
+    cases = [
+        {"name": ""}, {"group": ""}, {"name": " DIAGNOSTIC_SENTINEL"}, {"group": "DIAGNOSTIC_SENTINEL "},
+        {"name": None}, {"group": None}, {"tags": None}, {"tags": "DIAGNOSTIC_SENTINEL"},
+        {"tags": [True]}, {"tags": [""]}, {"tags": [" DIAGNOSTIC_SENTINEL"]},
+        {"name": True}, {"group": 7}, {"host": "DIAGNOSTIC_SENTINEL"},
+        {"all": True}, {"all": False},
+    ]
+
+    async def scenario():
+        async with discovery_session(http_service, {"groups": []}) as (session, _, _, _):
+            for filters in cases:
+                assert_discovery_failure(await session.call_tool("list_nodes", filters), "INVALID_ARGUMENT")
+    asyncio.run(scenario())
+
+
+def test_list_nodes_unknown_operation_targets_remain_errors(http_service, discovery_diagnostics):
+    """H12: all three operations fail before SSH or touching local paths."""
+    config = {"groups": [{"name": "ordinary", "defaults": discovery_defaults(), "nodes": [{"name": "ordinary"}]}]}
+
+    async def scenario():
+        async with discovery_session(http_service, config) as (session, _, _, _):
+            for name in ("missing", "all", "*"):
+                for tool in ("execute_command", "upload", "download"):
+                    args = {"name": name, "command": "echo"} if tool == "execute_command" else {
+                        "name": name, "local_path": r"C:\TASK008\file.txt", "remote_path": "/task008/file.txt",
+                    }
+                    assert_discovery_failure(await session.call_tool(tool, args), "NODE_NOT_FOUND")
+    asyncio.run(scenario())
+
+
+def test_list_nodes_password_and_encrypted_key_allowlist(http_service, keys, capsys, caplog):
+    """H13: actual loaded password and encrypted key never enter either representation."""
+    encrypted = keys[1]
+    key_text = encrypted.read_text(encoding="utf-8")
+    secrets = (str(encrypted), encrypted.as_posix(), key_text, *key_text.splitlines()[1:-1])
+    config = {"groups": [{"name": "safe", "defaults": discovery_defaults(), "nodes": [
+        {"name": "password-node", "tags": ["public"], "description": "公开密码节点", "os_type": "windows"},
+        {"name": "key-node", "password": None, "private_key": str(encrypted),
+         "passphrase": {"value": FAKE_PASSPHRASE}, "description": "公开密钥节点"},
+    ]}]}
+    expected = [
+        {"name": "password-node", "group": "safe", "tags": ["public"], "description": "公开密码节点", "os_type": "windows"},
+        {"name": "key-node", "group": "safe", "tags": [], "description": "公开密钥节点"},
+    ]
+
+    async def scenario():
+        async with discovery_session(http_service, config, secrets=secrets) as (session, _, _, runtime):
+            password, key = runtime.snapshot.nodes
+            assert password.password == FAKE_PASSWORD and password.private_key is None
+            assert key.password is None and key.private_key_bytes and key.passphrase == FAKE_PASSPHRASE
+            for result, wanted in (
+                (await session.call_tool("list_nodes"), expected),
+                (await session.call_tool("list_nodes", {}), expected),
+                (await session.call_tool("list_nodes", {"name": "key-node"}), expected[1:]),
+            ):
+                assert_discovery_success(result, wanted)
+                assert_discovery_no_leaks(result.content[0].text, secrets)
+                assert_discovery_no_leaks(json.dumps(result.structuredContent, ensure_ascii=False), secrets)
+    asyncio.run(scenario())
+    captured = capsys.readouterr()
+    assert_discovery_no_leaks(captured.out + captured.err + caplog.text, secrets)
+
+
+def test_list_nodes_1024_complete_dual_representation(http_service, capsys, caplog):
+    """H14: >1 MiB of independent expected DTOs, despite a 4096-byte command limit."""
+    groups = []
+    expected = []
+    prose = ("节点发现公开元数据回归验证" * 40)[:512]
+    measurements = []
+    for group_id in (3, 1, 4, 2):
+        group = f"组-{group_id}"
+        nodes = []
+        for node_id in reversed(range(256)):
+            name = f"node-{group_id}-{node_id:03d}"
+            description = f"节点-{group_id}-{node_id:03d}:" + prose + f":LAST-{group_id}-{node_id:03d}"
+            tags = ["public", f"tag-{node_id % 5}"] if node_id % 2 else []
+            os_type = (None, "linux", "windows")[node_id % 3]
+            entry = {"name": name, "tags": tags, "description": description}
+            public = {"name": name, "group": group, "tags": list(tags), "description": description}
+            if os_type is not None:
+                entry["os_type"] = os_type
+                public["os_type"] = os_type
+            nodes.append(entry)
+            expected.append(public)
+        groups.append({"name": group, "defaults": discovery_defaults(), "nodes": nodes})
+    config = {"groups": groups, "limits": {"max_output_bytes": 4096}}
+    expected_bytes = len(json.dumps(expected, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    assert len(expected) == 1024 and expected_bytes > 1024 * 1024 and expected_bytes > 4096
+    names = [node["name"] for node in expected]
+    assert len(set(names)) == 1024 and names != sorted(names)
+
+    async def scenario():
+        async with discovery_session(http_service, config, timeout=30) as (session, _, calls, runtime):
+            assert len(runtime.snapshot.nodes) == 1024 and runtime.snapshot.limits.max_output_bytes == 4096
+            results = [
+                await session.call_tool("list_nodes", read_timeout_seconds=timedelta(seconds=30)),
+                await session.call_tool("list_nodes", {}, read_timeout_seconds=timedelta(seconds=30)),
+            ]
+            assert "arguments" not in calls[0] and calls[1]["arguments"] == {}
+            for mode, result in zip(("omitted", "empty"), results):
+                actual = assert_discovery_success(result, expected)
+                assert len(actual) == 1024
+                assert [node["name"] for node in actual] == names
+                for index in (0, 255, 256, 511, 512, 767, 768, 1023):
+                    assert actual[index] == expected[index]
+                assert actual[-1]["description"].endswith(":LAST-2-000")
+                text_bytes = len(result.content[0].text.encode("utf-8"))
+                assert text_bytes > expected_bytes
+                measurements.append(
+                    f"H14 {mode}: nodes={len(actual)} expected_utf8_bytes={expected_bytes} "
+                    f"TextContent_utf8_bytes={text_bytes}"
+                )
+    asyncio.run(scenario())
+    captured = capsys.readouterr()
+    assert_discovery_no_leaks(captured.out + captured.err + caplog.text)
+    with capsys.disabled():
+        print("\n" + "\n".join(measurements))

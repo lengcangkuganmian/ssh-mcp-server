@@ -130,22 +130,39 @@ $env:SSH_MCP_BEARER_TOKEN = Read-Host 'Service token'
 uv run --locked python examples/http_client.py
 ```
 
-示例只调用 `list_nodes`；空目录会返回空列表。服务地址已修改时，可在运行示例前设置 `$env:SSH_MCP_URL`。
+示例只读发现全部节点，省略筛选参数，不会自动执行命令或传输；空目录会返回空列表。服务地址已修改时，可在运行示例前设置 `$env:SSH_MCP_URL`。
+
+官方 SDK 的以下两种调用等价，均按配置中的组顺序、再按组内节点顺序返回全部公开节点：
+
+```python
+result = await session.call_tool("list_nodes")       # 请求中省略 arguments
+result = await session.call_tool("list_nodes", {})   # 显式空筛选对象
+```
+
+发现全部无需预先知道组名，也无需传入 `all`、`*`、空字符串或手工枚举组。先检查 `result.structuredContent["ok"]`，再从 `result.structuredContent["data"]["nodes"]` 中选取返回的 `name`，将该名称用于后续操作；空列表时不要凭空构造目标。发现成功不表示已验证 SSH 连通性。
 
 ## 工具试用
 
-通过 MCP 客户端调用下列工具，先将 `my-node` 和路径替换为自己的配置。命令示例适用于 POSIX shell，实际命令须适配目标默认 shell，且应先在授权的测试目标上试用。
+通过 MCP 客户端先调用 `list_nodes` 发现节点并检查成功信封，再选用 `data.nodes` 返回的 `name` 替换下例中的 `my-node`，不要使用主机地址或组名代替节点名。路径须按自己的环境调整。命令示例适用于 POSIX shell，实际命令须适配目标默认 shell，且应先在授权的测试目标上试用。
 
 | 工具 | 参数示例 | 作用 |
 | --- | --- | --- |
-| `list_nodes` | `{}` | 查询节点；可按 `name`、`group`、`tags` 筛选 |
+| `list_nodes` | 无参数或 `{}` | 按配置顺序查询全部公开节点；可按 `name`、`group`、`tags` 筛选 |
 | `execute_command` | `{"name":"my-node","command":"pwd"}` | 在远端同步执行命令 |
 | `upload` | `{"name":"my-node","local_path":"C:\\transfer\\test.txt","remote_path":"/tmp/test.txt"}` | 上传本地文件 |
 | `download` | `{"name":"my-node","local_path":"C:\\transfer\\download.txt","remote_path":"/tmp/test.txt"}` | 下载远端文件 |
 
 传输的 `local_path` 是**服务所在 Windows 主机**上的驱动器或 UNC 绝对路径，不是客户端机器的路径。`remote_path` 由远端解释；单文件路径为目标文件的完整路径。可选 `protocol` 为 `sftp`（默认）或 `scp`；传目录须设置 `recursive: true`，覆盖已有文件须显式设置 `overwrite: true`。上传下载依赖远端服务能力，SCP 还需要 SFTP 提供目录和提交元数据。
 
-`list_nodes` 的 `name`、`group` 精确且区分大小写；多个 `tags` 必须全部匹配（ALL），不同筛选条件之间为 AND。结果保留配置顺序，空结果不是错误。
+### list_nodes 发现契约
+
+- 省略全部筛选（无参数或 `{}`）返回**全部** PublicNode；`name`、`group` 精确匹配且区分大小写，不做子串匹配。不同筛选按 **AND** 组合；`tags` 中所有标签必须精确匹配（**ALL**），也区分大小写。`tags: []` 不限制标签，但不移除其他筛选。
+- `name="all"`、`name="*"`、`group="all"`、`group="*"` 都是普通字面值，只匹配实际配置的确切名称，不是通配符，也不代表全部。例如 `{"name":"alpha","group":"Z组","tags":["ops","linux"]}` 要同时满足三个条件。
+- 合法但未知的 name/group/tag、AND 交集为空、或空目录，均成功返回 `nodes: []`，不是错误。空字符串和首尾空白非法；显式 `null`、错误类型、未知参数（包括 `all: true/false`）及连接覆盖字段仍返回 `INVALID_ARGUMENT`。**省略筛选不等于 `name=""`。**
+- 查询中的未知名称返回成功空列表，但 `execute_command`、`upload`、`download` 指向未知节点名时返回 `NODE_NOT_FOUND`（`ok=false`、`isError=true`）。
+- 每个 PublicNode 只有 `name`、`group`、`tags`（数组）、`description`，以及设置时才存在的 `os_type`（`linux` 或 `windows`）；没有 OS 时该字段省略。不会返回 host、port、username、password、private_key、passphrase、private_key_bytes、encoding 或内部 ResolvedNode。管理员仍应保证公开 tags/description 等元数据本身不含秘密，不应依赖自动脱敏。
+- 结果保持配置顺序，不分页、无默认节点数上限、不静默裁剪；`limits.max_output_bytes` 只限制命令输出，不限制节点发现。较大目录由客户端完整读取后按需处理；这不承诺任意规模响应容量、客户端 UI 展示长度或模型上下文窗口，受限客户端须另行评估。
+- group 只是节点公开元数据，不提供独立组目录，也不枚举空组。
 
 工具返回统一信封，例如：
 
@@ -160,7 +177,7 @@ uv run --locked python examples/http_client.py
 ### 首次试用验证
 
 1. 按快速开始使用空 `groups` 启动，在另一个窗口运行上面的示例客户端，确认 `ok` 为 `true` 且 `data.nodes` 为空。
-2. 停止服务，配置真实节点及凭据后重启。用 MCP 客户端调用 `list_nodes` 的 `{}`，确认列表含 `my-node`；此时仍未验证 SSH 连接。
+2. 停止服务，配置真实节点及凭据后重启。用 MCP 客户端无参数或 `{}` 调用 `list_nodes`，检查 `ok=true`，从 `data.nodes` 选择一个返回的 `name` 替换下例的 `my-node`；空列表时先检查配置，不执行操作。此时仍未验证 SSH 连接。
 3. 在授权的测试目标调用 `execute_command`，例如 `{"name":"my-node","command":"pwd"}`，确认 `ok`、退出码和输出；Windows 或其他 shell 请改用其无害命令。
 4. 在服务主机上创建独立的临时目录和测试文件，生成可直接用于 MCP 客户端的参数。将 `$remote` 的 `/tmp` 替换成目标上已存在、可写且授权的测试目录，远端路径映射须按目标确认：
 

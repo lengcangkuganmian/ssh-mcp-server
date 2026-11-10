@@ -18,3 +18,17 @@
 - 验证设计包括真实请求省略 arguments、完整公开对象与双表示一致、私钥凭据白名单，以及 1,024 节点且公开 JSON 超过 1 MiB 的完整解析。
 - 不涉及 UI，无需 ui-designer；不偏离整体设计，无待确认问题。设计阶段未运行测试或构建。
 - 下一阶段：按设计实施；保留现有功能，测试和构建由 test-runner 独立执行。
+
+## 2026-11-10 — 实施与独立验证完成
+
+- 执行者：fixer-gccode-61sol-high；独立验证：test-runner-gccode-61sol-medium。
+- 修改文件：src/ssh_mcp_server/mcp_server.py（仅工具和参数描述）、README.md、examples/http_client.py、tests/test_catalog.py、tests/test_http_integration.py、tests/test_examples.py。
+- 保持 Catalog、DTO、操作与结果封装逻辑不变；示例仅发现，不自动执行远端操作；无依赖、配置或版本变更，无设计偏离。
+- fixer 定向测试 84 passed、uv build 通过；test-runner 独立定向测试 84 passed（11.23s），全量 1031 passed、1 skipped（43.03s），均退出码 0。
+- 唯一跳过：Windows 无法执行的 POSIX flock/私有文件权限测试 test_h7_posix_real_flock_and_private_file_permissions；无本任务测试跳过。
+- test-runner 独立 uv build 退出码 0，产物 dist/ssh_mcp_server-0.1.0.tar.gz 和 dist/ssh_mcp_server-0.1.0-py3-none-any.whl；git diff --check 通过，仅 README 的 Git LF/CRLF 提示。
+- H01-H14 覆盖：工具 schema/description；真实请求无 arguments 对比 {}；精确大小写、AND、tags ALL、空 tags；all/* 字面值正反例；空目录、非法输入；三操作工具未知目标 NODE_NOT_FOUND；密码及加密私钥白名单；完整较大响应。
+- H14 另行独立运行 1 passed、35 deselected：无参数与 {} 均 1024 节点，expected nodes UTF-8 1685113 字节，TextContent 各 1685231 字节。完整数组、顺序、组边界、末尾与双表示一致；命令输出限额 4096，超时有界 30 秒。字节数不代表 HTTP 总线流量。
+- 环境：Windows、PowerShell 7.6.6、Python 3.14.8、pytest 9.2.0；未验证 Linux/其他客户端，不宣称任意规模容量或模型上下文兼容。
+- 独立验证日志：会话 scratch 中 task008-directed.log、task008-full.log、task008-build.log、task008-large.log、task008-diff-check.log。
+- 下一阶段：一次只读代码审查；无失败或待修复项。

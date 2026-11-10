@@ -1,4 +1,5 @@
 """Validate shipped examples with generated credentials only."""
+import ast
 import json
 import shutil
 
@@ -30,20 +31,48 @@ def test_example_config_inheritance(tmp_path, keys):
 
 
 @pytest.mark.http_integration
-def test_example_client_real_http(http_service, monkeypatch, capsys):
+@pytest.mark.parametrize("empty", [True, False], ids=["empty", "ordered-cross-group"])
+def test_example_client_real_http(http_service, monkeypatch, capsys, empty):
     import asyncio
     import importlib.util
-    from conftest import FAKE_TOKEN
+    from conftest import FAKE_PASSWORD, FAKE_TOKEN
 
     spec = importlib.util.spec_from_file_location("example_http_client", ROOT / "examples" / "http_client.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    defaults = {"host": "example.invalid", "username": "TEST_ONLY_USER",
+                "password": {"value": FAKE_PASSWORD}, "port": 22408}
+    config = {"groups": [] if empty else [
+        {"name": "Z组", "defaults": defaults, "nodes": [
+            {"name": "zulu", "tags": ["public"], "description": "公开节点", "os_type": "linux"},
+        ]},
+        {"name": "A组", "defaults": defaults, "nodes": [{"name": "alpha", "description": "另一个节点"}]},
+    ]}
+    expected = [] if empty else [
+        {"name": "zulu", "group": "Z组", "tags": ["public"], "description": "公开节点", "os_type": "linux"},
+        {"name": "alpha", "group": "A组", "tags": [], "description": "另一个节点"},
+    ]
+
     async def scenario():
-        async with http_service(config={"groups": []}) as runtime:
+        async with http_service(config=config) as runtime:
             monkeypatch.setenv("SSH_MCP_BEARER_TOKEN", FAKE_TOKEN)
             monkeypatch.setenv("SSH_MCP_URL", runtime.url)
             await module.main()
-            rows = [json.loads(line) for line in runtime.snapshot.logging.path.read_text(encoding="utf-8").splitlines()]
-            assert {row.get("tool") for row in rows if row.get("tool")} == {"list_nodes"}
+        rows = [json.loads(line) for line in runtime.snapshot.logging.path.read_text(encoding="utf-8").splitlines()]
+        operations = [row for row in rows if row.get("tool")]
+        assert [row["tool"] for row in operations] == ["list_nodes", "list_nodes"]
+        assert [row["event"] for row in operations] == ["started", "finished"]
+        assert operations[1]["success"] is True
+        assert operations[0]["operation_id"] == operations[1]["operation_id"]
     asyncio.run(scenario())
-    assert "nodes" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    envelope = ast.literal_eval(captured.out.strip())
+    assert set(envelope) == {"ok", "operation_id", "data", "error", "audit_warning"}
+    assert envelope["ok"] is True and envelope["error"] is None and envelope["audit_warning"] is False
+    assert isinstance(envelope["operation_id"], str) and envelope["operation_id"]
+    assert envelope["data"] == {"nodes": expected}
+    for node in envelope["data"]["nodes"]:
+        assert set(node) == ({"name", "group", "tags", "description", "os_type"}
+                             if "os_type" in node else {"name", "group", "tags", "description"})
+    for secret in (FAKE_TOKEN, FAKE_PASSWORD, "example.invalid", "TEST_ONLY_USER"):
+        assert secret not in captured.out + captured.err

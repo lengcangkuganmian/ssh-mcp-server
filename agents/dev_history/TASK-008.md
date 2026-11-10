@@ -32,3 +32,12 @@
 - 环境：Windows、PowerShell 7.6.6、Python 3.14.8、pytest 9.2.0；未验证 Linux/其他客户端，不宣称任意规模容量或模型上下文兼容。
 - 独立验证日志：会话 scratch 中 task008-directed.log、task008-full.log、task008-build.log、task008-large.log、task008-diff-check.log。
 - 下一阶段：一次只读代码审查；无失败或待修复项。
+
+## 2026-11-10 — 审查完成
+
+- 执行者：code-reviewer-gccode-61sol-xhigh；范围为本任务六个代码、测试与用户文档文件，审查一次，无复审。
+- 关键问题：无。五条验收标准均通过，无行为回归或验收阻塞；无可选优化建议。
+- 次要问题（非阻塞）：tests/test_http_integration.py:385（关联 :416、:619）的日志原始文本扫描，可能漏报 JSON 转义后的 Windows 私钥路径；当前未发现实际泄漏，严格 PublicNode 字段白名单及响应双表示断言仍有效。建议将来解析 JSONL 后递归扫描字符串，并补充 Windows 路径转义反例。
+- 主 agent 决策：按项目规则记录次要覆盖缺口，不打回实施；本次不扩大修改、不启动新一轮审查。
+- 审查核对了真实 HTTP 请求省略、全量顺序与筛选、未知节点错误、密码/加密私钥投影、1024 节点双表示完整性、文档与只读示例；审查未自行运行命令，使用独立 test-runner 运行证据。
+- 下一阶段：待验收；test-runner 对当前分支重新执行完整测试与构建，主 agent 整理逐条证据后交用户确认，不自动合并或推送。

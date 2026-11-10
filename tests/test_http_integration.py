@@ -275,10 +275,18 @@ def test_raw_session_open_get_reconnect_and_shutdown(http_service):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("destination", ["file", "console", "both"])
 @pytest.mark.parametrize("fault", ["started", "finished_success", "finished_failure"])
-def test_http_tool_audit_failure_uses_shared_runner_and_fuses(http_service, monkeypatch, fault, capsys):
+def test_http_tool_audit_failure_uses_shared_runner_and_fuses(http_service, monkeypatch, fault, capsys, destination):
+    import io
+    import sys
     async def scenario():
-        async with http_service() as runtime:
+        console = io.StringIO()
+        monkeypatch.setattr(sys, "stdout", console)
+        async with http_service(config={"groups": [{"name": "g", "nodes": [{
+            "name": "n", "host": "test.example.invalid", "username": "TEST_USER",
+            "password": {"value": FAKE_PASSWORD}}]}],
+            "logging": {"destination": destination}}) as runtime:
             calls = []
             original_query = Catalog.list_nodes
             def query(self, filters):
@@ -313,7 +321,12 @@ def test_http_tool_audit_failure_uses_shared_runner_and_fuses(http_service, monk
                         assert len(calls) == (0 if fault == "started" else 1)
                         no_leaks(json.dumps(first))
                         no_leaks(json.dumps(second))
-            no_leaks(runtime.sink.path.read_text(encoding="utf-8"))
+            if destination != "console":
+                no_leaks(runtime.sink.path.read_text(encoding="utf-8"))
+            if destination != "file":
+                no_leaks(console.getvalue())
+                assert all(json.loads(line)["event"] in {"service_started", "started", "finished"}
+                           for line in console.getvalue().splitlines())
     asyncio.run(scenario())
     no_leaks(capsys.readouterr().err)
 
@@ -341,11 +354,16 @@ def test_command_http_schema_and_stable_invalid_arguments(http_service):
     asyncio.run(scenario())
 
 
-def test_command_surrogate_audit_does_not_trip_http(http_service, monkeypatch):
+@pytest.mark.parametrize("destination", ["file", "console", "both"])
+def test_command_surrogate_audit_does_not_trip_http(http_service, monkeypatch, destination):
     from ssh_mcp_server.commands import CommandService
     from ssh_mcp_server.models import CommandData
     from ssh_mcp_server.operations import OperationOutcome
 
+    import io
+    import sys
+    console = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", console)
     async def scenario():
         sent = []
         async def execute(self, name, command, context, state):
@@ -353,7 +371,10 @@ def test_command_surrogate_audit_does_not_trip_http(http_service, monkeypatch):
             return OperationOutcome(data=CommandData(stdout="ok", stderr="", exit_code=0,
                 duration_ms=0, timed_out=False, output_limited=False))
         monkeypatch.setattr(CommandService, "execute", execute)
-        async with http_service() as runtime:
+        async with http_service(config={"groups": [{"name": "g", "nodes": [{
+            "name": "测试节点", "host": "test.example.invalid", "username": "TEST_USER",
+            "password": {"value": FAKE_PASSWORD}}]}],
+            "logging": {"destination": destination}}) as runtime:
             async with httpx.AsyncClient(headers=auth(), trust_env=False, timeout=3) as client:
                 async with streamable_http_client(runtime.url, http_client=client) as (read, write, session_id):
                     async with ClientSession(read, write) as session:
@@ -369,7 +390,10 @@ def test_command_surrogate_audit_does_not_trip_http(http_service, monkeypatch):
                             assert response.json()["result"]["structuredContent"]["ok"]
                         assert sent == ["中" + chr(0xd800) + FAKE_PASSWORD,
                                         "low" + chr(0xdc00) + "\\ud800", "正常命令"]
-            text = runtime.snapshot.logging.path.read_text(encoding="utf-8")
+            text = (console.getvalue() if destination == "console" else
+                    runtime.snapshot.logging.path.read_text(encoding="utf-8"))
+            if destination == "both":
+                assert text.splitlines() == console.getvalue().splitlines()
             rows = [json.loads(line) for line in text.splitlines()]
             commands = [row["inputs"]["command"] for row in rows if row.get("tool") == "execute_command"]
             assert commands == (["中" + chr(0xd800) + "[REDACTED]"] * 2

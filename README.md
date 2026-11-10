@@ -67,7 +67,7 @@ JSON 根对象必须包含 `groups`，其他节可省略并使用以下默认值
 | `limits` | `idle_connection_s: 300`、`shutdown_grace_s: 5` | 空闲连接时间和关停宽限，单位秒 |
 | `limits` | `max_output_bytes: 1048576`、`max_concurrent_operations: 16`、`max_operations_per_node: 4` | 命令输出总字节上限、全局和单节点并发上限 |
 | `filter` | `mode: "blacklist"`、`blacklist: []`、`whitelist: []` | 命令正则策略 |
-| `logging` | `path: "./runtime/operations.jsonl"`、`max_bytes: 10485760`、`backup_count: 5`、`redact_patterns: []` | 审计路径、轮转字节数、备份数和脱敏正则 |
+| `logging` | `destination: "file"`、`path: "./runtime/operations.jsonl"`、`max_bytes: 10485760`、`backup_count: 5`、`redact_patterns: []` | 审计目的地、文件路径、轮转字节数、备份数和脱敏正则 |
 
 端口为 1 至 65535 的整数；时间限制须为有限正数，并发数、输出上限及日志轮转大小须为正整数，备份数为非负整数。`allowed_origins` 每项为无通配符的绝对 HTTP(S) Origin，不含路径、末尾斜线、查询或片段；请求 Origin 必须与其中一项原串精确相等。默认空列表拒绝带 Origin 的请求，不发送 Origin 的客户端可使用；不提供 CORS 预检支持。
 
@@ -109,7 +109,7 @@ JSON 根对象必须包含 `groups`，其他节可省略并使用以下默认值
 
 ### 路径和命令策略
 
-`--config` 默认 `./config.json`，`--env-file` 默认 `./.env`，两者的相对路径均相对于**启动时的工作目录**，不会向父目录搜索。默认 `.env` 缺失时可只使用进程环境；显式指定的环境文件缺失会报错。`private_key`、`state.known_hosts` 和 `logging.path` 的相对路径则以 JSON 配置文件所在目录为基准。状态和日志所在目录必须可创建和写入；默认运行状态保存在配置目录下的 `runtime/`。
+`--config` 默认 `./config.json`，`--env-file` 默认 `./.env`，两者的相对路径均相对于**启动时的工作目录**，不会向父目录搜索。默认 `.env` 缺失时可只使用进程环境；显式指定的环境文件缺失会报错。`private_key`、`state.known_hosts` 和 `logging.path` 的相对路径则以 JSON 配置文件所在目录为基准。状态目录必须可创建和写入，包含 file 的模式还要求日志目录可写；默认运行状态保存在配置目录下的 `runtime/`。
 
 `filter` 的 `mode` 为 `blacklist` 或 `whitelist`。黑名单用正则 `search` 匹配完整命令中的任意位置，命中即拒绝；白名单用 `fullmatch` 匹配整个命令，至少命中一条才允许。空黑名单允许所有命令，空白名单拒绝所有命令。两组表达式都会在启动时检查，示例为配置根对象中的一个节：
 
@@ -199,6 +199,38 @@ Get-FileHash -Algorithm SHA256 $source, $download | Format-Table Path, Hash
 ```
 
 完成后删除本地临时目录和远端测试文件；仅清理本次创建且已确认的路径。若 MCP 客户端和服务不在同一台机器，以上 PowerShell 操作必须在服务主机执行。
+
+## 审计目的地与运行
+
+在 JSON 中配置 `logging.destination`，重启后生效；没有 CLI 覆盖开关。旧配置、省略 logging 或空对象均保持 `file`。字段只接受区分大小写的 `file`、`console`、`both`，其他值和 null 会被拒绝。
+
+| destination | 行为 |
+| --- | --- |
+| `file`（默认） | UTF-8 JSON Lines 写入 `logging.path`，沿用按字节轮转；不依赖 stdout |
+| `console` | 每个 JSON Lines 事件写入 stdout 并立即 flush；不检查或创建审计文件、目录和轮转备份 |
+| `both` | 同一份安全事件依次写入 file→console，全部成功才接受该记录；不静默降级 |
+
+示例节：`"logging": {"destination":"console"}`。console 下 path/max_bytes/backup_count 仍严格校验，但不检查未使用文件的可写性；`state.known_hosts` 和独占锁仍是独立必需资源，仍可能创建状态目录和锁文件。轮转仅用于 file/both，单条超大事件整体写入，`backup_count: 0` 不保留备份。
+
+审计 stdout 只含固定的 `service_started`、操作 `started`/`finished`、`http_auth_rejected`/`http_origin_rejected` 事件；运行诊断走 stderr，第三方日志仅保留固定安全提示。不要合并 `2>&1`，否则不再是纯审计 JSONL。命令 stdout/stderr 和文件内容不进入审计。各目的地共用字段白名单、启动期已知 Token/密码/passphrase/私钥路径和 UTF-8 私钥文本及正文行脱敏，以及 `redact_patterns`；无法识别任意未知秘密片段或编码、转义等变形，公开节点元数据仍应由管理员保证安全。
+
+建议使用 UTF-8 终端和 UTF-8 重定向。PowerShell 启动示例（先在配置选择 console/both）：
+
+```powershell
+$env:PYTHONIOENCODING = 'utf-8:strict'
+$env:PYTHONUTF8 = '1'
+uv run --locked ssh-mcp-server --config .\config.json 1> .\audit-output.jsonl 2> .\service-diagnostics.log
+```
+
+Linux 已具备项目环境时可用 `PYTHONIOENCODING=utf-8:strict PYTHONUTF8=1 uv run --locked ssh-mcp-server --config ./config.json >audit-output.jsonl 2>service-diagnostics.log`。Windows 原生控制台的 Unicode IO 与重定向编码是不同路径；平台实测范围见 [兼容性记录](docs/compatibility.md)。不要求 `-u`：产品逐行主动 flush。对流声明的 encoding 始终严格预检，即使 errors=replace/ignore 也不容许已知不可表示字符被替换。ASCII 启动事件成功后，首次中文/emoji 事件仍可能失败并熔断，须正确配置编码。
+
+`service_started` 在所有选中端成功后才开始 HTTP 监听；操作 `started` 成功后才执行。started 失败返回 `AUDIT_UNAVAILABLE`，finished 失败保留真实成功/失败、输出和 partial 数据并设置 `audit_warning=true`；后续新工具调用拒绝，修复目的地后重启，不自动重放操作。安全拒绝日志故障仍返回原 401/403。stderr 关闭或写入失败不会覆盖业务结果或启动退出码。
+
+both 不提供跨介质原子提交：文件可能已有完整行而控制台没有、只有部分行，或 flush 报错时实际上已送达整行；文件短写也可能留下半行而 console 未尝试。不会回滚、补写或重试该事件。控制台实际 write/flush 故障后，因尾部无法修复，在途 finished 也不再向任一端追加；仅预检编码失败或可恢复文件故障时，已入场操作的 finished 可尽力投递全部选中端，成功也不恢复门禁。
+
+成功仅表示所选接口报告完整 write、flush（文件还完成 close），不等于 fsync、断电持久化、用户看见、下游已读取/解析/持久化或采集器无丢失；没有端到端 ACK。一个进程共享串行 sink 保证完整行及双端成功事件顺序，不保证多独立进程共享输出时不交错。stdout 为借用流，服务不会关闭、重配或接管其 fd。
+
+关停顺序为停止新业务→结算在途操作/finished→SSH→审计→状态锁。取消和关闭等待已开始同步 write/flush 的真实结果；`shutdown_grace_s` 是操作等待/取消预算，不能强制终止线程中的系统 I/O。有限慢写释放后会收敛，永久不消费的满管道或永久设备 I/O 挂起可能无限拖住退出，需要外部进程管理器终止，末条记录可能不完整。宿主关闭终端若由 OS 直接终止进程，也无法返回 audit_warning。
 
 ## 常见问题与安全
 

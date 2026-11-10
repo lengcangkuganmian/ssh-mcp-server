@@ -17,6 +17,7 @@
   },
   "filter": {"mode": "blacklist", "blacklist": [], "whitelist": []},
   "logging": {
+    "destination": "file",
     "path": "./runtime/operations.jsonl",
     "max_bytes": 10485760,
     "backup_count": 5,

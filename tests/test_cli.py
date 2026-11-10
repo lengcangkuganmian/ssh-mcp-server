@@ -41,6 +41,8 @@ def test_help_version_without_config_or_secret_io(
     else:
         assert "--config" in captured.out
         assert "--env-file" in captured.out
+        assert "logging.destination" in captured.out
+        assert all(mode in captured.out for mode in ("file", "console", "both"))
 
 
 @pytest.mark.parametrize("args", [
@@ -382,3 +384,15 @@ def test_cli_valid_env_link_and_environment_priority(
     assert snapshots[0].bearer_token == expected
     assert "TEST_ONLY" not in output.out
     assert set(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.parametrize("code", ["AUDIT_STARTUP_FAILED", "HTTP_STARTUP_FAILED"])
+def test_L1_broken_stderr_preserves_cli_status(monkeypatch, code):
+    import io
+    broken = io.StringIO()
+    broken.close()
+    monkeypatch.setattr(sys, "stderr", broken)
+    def fail(*args, **kwargs):
+        raise StartupError(code)
+    monkeypatch.setattr(app, "prepare", fail)
+    assert cli.run([]) == 2

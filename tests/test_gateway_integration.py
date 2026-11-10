@@ -16,10 +16,15 @@ from conftest import FAKE_PASSWORD, FAKE_PASSPHRASE, FAKE_TOKEN
 pytestmark = [pytest.mark.http_integration, pytest.mark.ssh_integration]
 
 
+@pytest.mark.parametrize("destination", ["file", "console", "both"])
 @pytest.mark.parametrize("protocol", ["sftp", "scp"])
 @pytest.mark.parametrize("auth", ["password", "encrypted_key"])
-def test_four_tools_http_ssh_audit(ssh_service, http_service, tmp_path, keys, protocol, auth, monkeypatch):
+def test_four_tools_http_ssh_audit(ssh_service, http_service, tmp_path, keys, protocol, auth, monkeypatch, destination, capsys):
     async def scenario():
+        import io
+        import sys
+        console = io.StringIO()
+        monkeypatch.setattr(sys, "stdout", console)
         from ssh_mcp_server.ssh import AsyncSSHSessionLease
         scp_calls = []
         original_scp = AsyncSSHSessionLease.open_scp
@@ -53,7 +58,7 @@ def test_four_tools_http_ssh_audit(ssh_service, http_service, tmp_path, keys, pr
                 allow_scp=True) as ssh:
             credentials = ({"password": {"value": FAKE_PASSWORD}} if auth == "password" else
                            {"private_key": str(keys[1]), "passphrase": {"value": FAKE_PASSPHRASE}})
-            config = {"logging": {"redact_patterns": ["PATTERN_SENTINEL"]}, "groups": [{
+            config = {"logging": {"destination": destination, "redact_patterns": ["PATTERN_SENTINEL"]}, "groups": [{
                 "name": "group", "defaults": {"host": "127.0.0.1", "port": ssh.port,
                     "username": "TEST_USER", "tags": ["one", "two"], **credentials},
                 "nodes": [{"name": "node"}]}]}
@@ -104,8 +109,14 @@ def test_four_tools_http_ssh_audit(ssh_service, http_service, tmp_path, keys, pr
                             await call("download", {**args, "local_path": str(tmp_path / "leaf"), "remote_path": "/leaf", "recursive": False})
                             assert (tmp_path / "leaf").read_bytes() == b"single"
                             assert len({r["operation_id"] for r in results}) == len(results)
-                log = runtime.snapshot.logging.path.read_text(encoding="utf-8")
+                if destination == "console":
+                    assert not runtime.snapshot.logging.path.exists()
+                    log = console.getvalue()
+                else:
+                    log = runtime.snapshot.logging.path.read_text(encoding="utf-8")
                 rows = [json.loads(line) for line in log.splitlines()]
+                if destination == "both":
+                    assert rows == [json.loads(line) for line in console.getvalue().splitlines()]
                 for result in results:
                     events = [row for row in rows if row.get("operation_id") == result["operation_id"]]
                     assert [e["event"] for e in events] == ["started", "finished"]
@@ -115,8 +126,11 @@ def test_four_tools_http_ssh_audit(ssh_service, http_service, tmp_path, keys, pr
                     if result["data"] and "files_transferred" in result["data"]:
                         for field in ("files_transferred", "bytes_transferred", "directories_created", "skipped_links", "partial"):
                             assert events[1][field] == result["data"][field]
-                for secret in (FAKE_TOKEN, FAKE_PASSWORD, FAKE_PASSPHRASE, "PATTERN_SENTINEL", "OUTPUT_SENTINEL", "ERROR_SENTINEL"):
-                    assert secret not in log
+                decoded = repr(rows)
+                diagnostics = capsys.readouterr().err
+                for secret in (FAKE_TOKEN, FAKE_PASSWORD, FAKE_PASSPHRASE, "PATTERN_SENTINEL", "OUTPUT_SENTINEL", "ERROR_SENTINEL", "replacement"):
+                    assert secret not in decoded
+                    assert secret not in diagnostics
                 if protocol == "scp":
                     assert {direction for direction, _ in scp_calls} == {"f", "t"}
     asyncio.run(scenario())

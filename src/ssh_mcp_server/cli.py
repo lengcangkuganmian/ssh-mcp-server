@@ -6,9 +6,8 @@ from collections.abc import Sequence
 from importlib.metadata import version
 import os
 from pathlib import Path
-import sys
 
-from .errors import StartupError
+from .errors import StartupError, safe_diagnostic
 
 
 class SafeParser(argparse.ArgumentParser):
@@ -37,7 +36,8 @@ def run(argv: Sequence[str] | None = None) -> int:
     try:
         parser = SafeParser(
             prog="ssh-mcp-server", allow_abbrev=False,
-            description="启动带 Bearer 认证的 HTTP MCP 服务。",
+            description=("启动带 Bearer 认证的 HTTP MCP 服务；"
+                         "通过 logging.destination 选择 file、console 或 both 审计输出。"),
         )
         parser.add_argument("--config", default="./config.json", metavar="PATH")
         parser.add_argument("--env-file", default=None, metavar="PATH")
@@ -63,11 +63,11 @@ def run(argv: Sequence[str] | None = None) -> int:
         asyncio.run(app.serve(snapshot))
         return 0
     except StartupError as error:
-        print(error.format(), file=sys.stderr)
+        safe_diagnostic(error.format())
         return 2
     except KeyboardInterrupt:
-        print(StartupError("STARTUP_INTERNAL").format(), file=sys.stderr)
+        safe_diagnostic(StartupError("STARTUP_INTERNAL").format())
         return 1
     except Exception:
-        print(StartupError("STARTUP_INTERNAL").format(), file=sys.stderr)
+        safe_diagnostic(StartupError("STARTUP_INTERNAL").format())
         return 1

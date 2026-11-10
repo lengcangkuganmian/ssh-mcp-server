@@ -6,7 +6,6 @@ from importlib.metadata import version
 import hmac
 import json
 import re
-import sys
 from typing import Any
 
 from mcp import types
@@ -21,7 +20,7 @@ from ssh_mcp_server.ports import AuditSink
 from ssh_mcp_server.catalog import Catalog
 from ssh_mcp_server.commands import CommandService, CommandState
 from ssh_mcp_server.policy import CompiledCommandPolicy
-from ssh_mcp_server.errors import OperationError, public_message
+from ssh_mcp_server.errors import OperationError, public_message, safe_diagnostic
 from ssh_mcp_server.models import (
     CommandData, ConfigSnapshot, ExecuteCommandInput, ListNodesData, ListNodesInput,
     SecurityRecord, ToolResult,
@@ -322,7 +321,7 @@ async def _security_event(sink: AuditSink, event: str) -> None:
     try:
         await sink.append(SecurityRecord(event, datetime.now(UTC).isoformat()))
     except Exception:
-        print("安全请求审计写入失败。", file=sys.stderr)
+        safe_diagnostic("安全请求审计写入失败。")
 
 
 async def _respond(
@@ -375,7 +374,7 @@ async def _sanitize_errors(
             await _respond(send, 500, _fixed_http(500))
         elif not completed:
             await send({"type": "http.response.body", "body": b""})
-            print("HTTP 请求处理失败。", file=sys.stderr)
+            safe_diagnostic("HTTP 请求处理失败。")
 
 
 async def _lifespan(

@@ -121,3 +121,45 @@ def test_sdk_non_tool_guard_and_conversion_failures_are_fixed(load, monkeypatch)
         result = await adapter._call_tool(types.CallToolRequest(params=types.CallToolRequestParams(name="list_nodes", task={})))
         assert result.root.structuredContent["error"]["code"] == "INVALID_ARGUMENT"
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("destination", ["console", "both"])
+@pytest.mark.parametrize("fault", [None, "write", "flush"])
+def test_H1_real_sink_auth_rejection_no_body_with_broken_stderr(
+        load, tmp_path, monkeypatch, destination, fault):
+    import io
+    import sys
+    from ssh_mcp_server.audit import JsonlAuditSink, Redactor
+    from test_audit_console import Stream
+    async def scenario():
+        snapshot = load({"groups": []})
+        stream = Stream()
+        sink = JsonlAuditSink(tmp_path / "audit.jsonl", 100000, 1, Redactor((FAKE_TOKEN,), ()),
+                              destination=destination, console_stream=stream)
+        try:
+            await sink.start()
+            if fault:
+                stream.fault = OSError("PRIVATE_DIAGNOSTIC") if fault == "write" else "flush"
+            diagnostic = io.StringIO()
+            diagnostic.close()
+            monkeypatch.setattr(sys, "stderr", diagnostic)
+            application = McpAdapter(snapshot, Catalog(()), OperationRunner(sink)).asgi(snapshot, sink)
+            async def receive():
+                pytest.fail("rejected body was read")
+            for headers, status in (([], 401), ([(b"authorization", b"Bearer " + FAKE_TOKEN.encode()),
+                                                (b"origin", b"https://invalid.example")], 403)):
+                sent = []
+                async def send(message):
+                    sent.append(message)
+                await application({"type": "http", "method": "POST", "path": "/mcp",
+                                   "headers": headers}, receive, send)
+                assert sent[0]["status"] == status
+            assert sink.available == (fault is None)
+            if fault is None:
+                rows = [json.loads(line) for line in stream.getvalue().splitlines()]
+                assert [row["event"] for row in rows] == ["service_started", "http_auth_rejected", "http_origin_rejected"]
+                if destination == "both":
+                    assert rows == [json.loads(line) for line in sink.path.read_text(encoding="utf-8").splitlines()]
+        finally:
+            await sink.aclose()
+    asyncio.run(scenario())

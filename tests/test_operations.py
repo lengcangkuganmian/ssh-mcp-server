@@ -230,3 +230,158 @@ def test_transfer_counts_are_written_to_finished_audit(code):
                 finished.bytes_transferred, finished.skipped_links) == (2, 3, 41, 1)
         assert finished.partial == bool(code)
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("destination,endpoint", [
+    ("file", "file"), ("console", "console"), ("both", "file"), ("both", "console"),
+])
+@pytest.mark.parametrize("phase", ["started", "finished"])
+@pytest.mark.parametrize("code", [None, "REMOTE_IO_FAILED"])
+@pytest.mark.parametrize("diagnostic_fault", ["closed", "encoding", "flush"])
+def test_F1_real_destinations_preserve_outcome_and_stop_admission(
+        tmp_path, monkeypatch, destination, endpoint, phase, code, diagnostic_fault):
+    import io
+    import sys
+    from ssh_mcp_server.audit import JsonlAuditSink, Redactor
+    from test_audit_console import Stream
+    class BadDiagnostic(Stream):
+        def write(self, text):
+            if diagnostic_fault == "encoding":
+                raise UnicodeEncodeError("ascii", text, 0, 1, "diagnostic")
+            return super().write(text)
+    broken = BadDiagnostic("flush" if diagnostic_fault == "flush" else None)
+    if diagnostic_fault == "closed":
+        broken.close()
+    monkeypatch.setattr(sys, "stderr", broken)
+    async def scenario():
+        stream = Stream()
+        sink = JsonlAuditSink(tmp_path / "ops.jsonl", 100000, 1, Redactor((), ()),
+                              destination=destination, console_stream=stream)
+        await sink.start()
+        runner = OperationRunner(sink)
+        calls = []
+        original = getattr(sink, "_write_" + endpoint)
+        def fail(line):
+            raise BrokenPipeError("PRIVATE_DIAGNOSTIC")
+        async def invoke(ctx):
+            calls.append(ctx.operation_id)
+            if phase == "finished":
+                monkeypatch.setattr(sink, "_write_" + endpoint, fail)
+            return OperationOutcome(data={"partial": True, "stdout": "ACTUAL_OUTPUT"}, error_code=code)
+        try:
+            if phase == "started":
+                monkeypatch.setattr(sink, "_write_" + endpoint, fail)
+            result = await runner.run("test", "synthetic", {}, invoke)
+            if phase == "started":
+                assert result.error.code == "AUDIT_UNAVAILABLE" and not calls
+            else:
+                assert result.ok == (code is None) and result.audit_warning
+                assert result.data == {"partial": True, "stdout": "ACTUAL_OUTPUT"}
+                assert len(calls) == 1
+                if code:
+                    assert result.error.code == code
+            monkeypatch.setattr(sink, "_write_" + endpoint, original)
+            refused = await runner.run("test", "synthetic", {}, invoke)
+            assert refused.error.code == "AUDIT_UNAVAILABLE"
+            assert len(calls) == (phase == "finished")
+            assert not runner._active
+        finally:
+            await sink.aclose()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fault", ["file", "console"])
+def test_F1_inflight_A_failed_B_queued_C(tmp_path, monkeypatch, fault):
+    from ssh_mcp_server.audit import JsonlAuditSink, Redactor
+    from test_audit_console import Stream
+    import threading
+    async def scenario():
+        sink = JsonlAuditSink(tmp_path / "race.jsonl", 100000, 1, Redactor((), ()),
+                              destination="both", console_stream=Stream())
+        await sink.start()
+        runner = OperationRunner(sink)
+        a_entered, b_entered = asyncio.Event(), asyncio.Event()
+        release_a, release_b = asyncio.Event(), threading.Event()
+        calls = []
+        loop = asyncio.get_running_loop()
+        async def a(ctx):
+            calls.append("A")
+            a_entered.set()
+            await release_a.wait()
+            return OperationOutcome(data="A actual")
+        async def b(ctx):
+            calls.append("B")
+            return OperationOutcome(data="B actual")
+        task_a = asyncio.create_task(runner.run("A", "synthetic", {}, a))
+        task_b = task_c = None
+        original = getattr(sink, "_write_" + fault)
+        def failed(line):
+            if '"tool":"B"' in (line.decode() if isinstance(line, bytes) else line):
+                loop.call_soon_threadsafe(b_entered.set)
+                if not release_b.wait(5):
+                    raise TimeoutError("watchdog")
+                raise OSError("PRIVATE_DIAGNOSTIC")
+            return original(line)
+        try:
+            await asyncio.wait_for(a_entered.wait(), 2)
+            monkeypatch.setattr(sink, "_write_" + fault, failed)
+            task_b = asyncio.create_task(runner.run("B", "synthetic", {}, b))
+            await asyncio.wait_for(b_entered.wait(), 2)
+            task_c = asyncio.create_task(runner.run("C", "synthetic", {}, b))
+            await asyncio.sleep(0)
+            release_b.set()
+            result_b, result_c = await asyncio.wait_for(asyncio.gather(task_b, task_c), 3)
+            assert result_b.error.code == result_c.error.code == "AUDIT_UNAVAILABLE"
+            release_a.set()
+            result_a = await asyncio.wait_for(task_a, 3)
+            assert result_a.ok and result_a.data == "A actual"
+            assert calls == ["A"] and not sink.available
+        finally:
+            release_b.set()
+            release_a.set()
+            await asyncio.wait_for(asyncio.gather(*(task for task in (task_a, task_b, task_c)
+                                                  if task is not None), return_exceptions=True), 3)
+            await sink.aclose()
+    asyncio.run(scenario())
+
+
+def test_F1_cancel_during_started_never_invokes_after_io_settles(tmp_path):
+    import threading
+    from ssh_mcp_server.audit import JsonlAuditSink, Redactor
+    from test_audit_console import Stream
+    async def scenario():
+        entered, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        class Slow(Stream):
+            def write(self, text):
+                if '"event":"started"' in text:
+                    loop.call_soon_threadsafe(entered.set)
+                    if not release.wait(5):
+                        raise TimeoutError("watchdog")
+                return super().write(text)
+        stream = Slow()
+        sink = JsonlAuditSink(tmp_path / "audit.jsonl", 100000, 1, Redactor((), ()),
+                              destination="console", console_stream=stream)
+        await sink.start()
+        runner = OperationRunner(sink)
+        calls = []
+        async def invoke(ctx):
+            calls.append(True)
+            return OperationOutcome(data="must not execute")
+        task = asyncio.create_task(runner.run("test", "synthetic", {}, invoke))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done() and not calls
+        finally:
+            release.set()
+            results = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
+            await sink.aclose()
+        assert isinstance(results[0], asyncio.CancelledError)
+        assert not calls and not runner._active
+        import json
+        rows = [json.loads(line) for line in stream.getvalue().splitlines()]
+        assert [row["event"] for row in rows] == ["service_started", "started", "finished"]
+        assert rows[-1]["error_code"] == "EXECUTION_FAILED"
+    asyncio.run(scenario())

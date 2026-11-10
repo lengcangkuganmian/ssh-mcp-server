@@ -5,7 +5,6 @@ from contextlib import contextmanager
 import logging
 import os
 import re
-import sys
 import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
@@ -15,7 +14,7 @@ import uvicorn
 from .audit import AuditUnavailable, JsonlAuditSink, Redactor
 from .catalog import Catalog
 from .config import load_config, load_environment
-from .errors import StartupError
+from .errors import StartupError, safe_diagnostic
 from .mcp_server import McpAdapter
 from .models import ConfigSnapshot
 from .operations import OperationRunner, _settle
@@ -41,11 +40,8 @@ class _FixedHandler(logging.Handler):
     """Discard third-party message/args/exception data before formatting."""
 
     def emit(self, record: logging.LogRecord) -> None:
-        try:
-            if record.levelno >= logging.WARNING:
-                sys.stderr.write("服务运行期间发生内部事件。\n")
-        except Exception:
-            pass
+        if record.levelno >= logging.WARNING:
+            safe_diagnostic("服务运行期间发生内部事件。")
 
 
 @contextmanager
@@ -99,6 +95,8 @@ class _Server(uvicorn.Server):
 
 def _check_state_paths(snapshot: ConfigSnapshot) -> None:
     """Reject trust/lock collisions with the active log or rotated backups."""
+    if snapshot.logging.destination == "console":
+        return
     try:
         state = snapshot.state.known_hosts.resolve()
         lock = state.with_name(state.name + ".lock")
@@ -142,6 +140,7 @@ async def serve(snapshot: ConfigSnapshot) -> None:
             sink = JsonlAuditSink(
                 snapshot.logging.path, snapshot.logging.max_bytes,
                 snapshot.logging.backup_count, redactor,
+                destination=snapshot.logging.destination,
             )
             try:
                 await sink.start()

@@ -41,3 +41,25 @@
 - 主 agent 决策：按项目规则记录次要覆盖缺口，不打回实施；本次不扩大修改、不启动新一轮审查。
 - 审查核对了真实 HTTP 请求省略、全量顺序与筛选、未知节点错误、密码/加密私钥投影、1024 节点双表示完整性、文档与只读示例；审查未自行运行命令，使用独立 test-runner 运行证据。
 - 下一阶段：待验收；test-runner 对当前分支重新执行完整测试与构建，主 agent 整理逐条证据后交用户确认，不自动合并或推送。
+
+## 2026-11-10 — 最终验收复验与交付
+
+- 执行者：test-runner-gccode-61sol-medium 对审查后 HEAD 732c920 重新执行；主 agent 仅整理运行及审查证据。
+- 最新全量命令 uv run --locked python -m pytest：退出码 0，1031 passed、0 failed、1 skipped，39.57 秒；唯一跳过为 Windows 不适用的 POSIX flock/权限项，无 TASK-008 测试跳过。
+- 最新 uv build：退出码 0，生成 dist/ssh_mcp_server-0.1.0.tar.gz 和 dist/ssh_mcp_server-0.1.0-py3-none-any.whl。
+- 最新 H14 单独复测：退出码 0，1 passed、35 deselected，1.42 秒。无参数与 {} 均 1024 节点；expected nodes 1685113 UTF-8 字节，TextContent 各 1685231 UTF-8 字节；max_output_bytes=4096、30 秒超时、完整数组/顺序/尾标记/双表示均验证。
+- 最新 git diff --check：退出码 0，无输出、无空白错误；本轮运行未报告警告。
+
+### 逐条验收证据
+
+| 标准 | 结果 | 证据 |
+| --- | --- | --- |
+| 1. 无筛选与 {} 全量且按配置顺序；保留筛选 | 通过 | tests/test_http_integration.py:389（真实请求 hook）、:534（省略 arguments 与 {} 的完整七节点）、:542（筛选）、:564（空目录）、:648（大目录）；tests/test_catalog.py:87。 |
+| 2. description/用户文档明确精确、AND、tags ALL、先发现 name 后操作 | 通过 | src/ssh_mcp_server/mcp_server.py:44、:84；README.md:135；examples/http_client.py:19；tests/test_http_integration.py:497（工具及参数元数据）；tests/test_examples.py:33（真实 HTTP 示例）；一次审查确认文档契约。 |
+| 3. all/* 保持字面值；未知筛选空列表、未知操作 NODE_NOT_FOUND | 通过 | tests/test_http_integration.py:542（筛选与字面值正反例）、:564（普通目录无字面值）、:583（非法输入）、:600（三工具/三个未知目标）；catalog.py:16、:33。 |
+| 4. PublicNode 白名单、秘密隔离、真实 SDK 完整解析无裁剪 | 通过 | tests/test_http_integration.py:429（完整信封/双表示/字段）、:528（公开 schema）、:615（密码/加密私钥）、:648（1024 节点且 >1 MiB）；models.py:115；catalog.py:27 保持显式投影。附已记录的非阻塞日志路径扫描覆盖限制。 |
+| 5. 真实证据支持无需 all，不破坏筛选 | 通过 | tests/test_http_integration.py:503（原四工具与原三属性）、:534（真实省略请求）、:583（拒绝额外 all 参数）；设计 ADR-T008-01。不新增独立 group 清单或空组枚举。 |
+
+- 日志：会话 scratch 中 task008-acceptance-full.log、task008-acceptance-build.log、task008-acceptance-large.log、task008-acceptance-diff-check.log。
+- 验证边界：Windows/Python 3.14.8；未运行 Linux/POSIX、其他 Python 或第三方 MCP 客户端；较大列表测试不代表任意规模或模型上下文容量保证。未部署、未连接外部 SSH 目标。
+- 状态保持待验收，所有开发和验收检查已完成，无阻塞项；非阻塞次要问题见审查记录。等待用户确认后才合并 master、删除任务分支并将 TASKS 状态更新为已完成；未推送。

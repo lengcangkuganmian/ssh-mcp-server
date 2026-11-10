@@ -74,3 +74,18 @@
 - 定向 git diff --check 退出 0；未以旧全量或旧构建冒充本轮结果。
 - 证据：scratch/task009-r1-repro.log/.xml、task009-r1-regression.log/.xml。
 - 无新增语义偏离。一次审查发现的具体缺陷已修复，下一步独立 test-runner 校验最小差异并进行最终全量/构建；不重启广泛审查。
+
+## 2026-11-10 — 最终复验与验收阻塞交付
+
+- 执行者：独立 test-runner-gccode-61sol-medium；主 agent 仅整理证据和流程记录。
+- 验证 HEAD 96730b7：.venv\\Scripts\\python.exe -m pytest -q -rs -o junit_family=xunit1，日志、JUnit、basetemp 位于会话 scratch。
+- 最新全量 1198 项：1195 passed、0 failed、3 skipped；退出 0，JUnit 54.197s、外层 55.69s，180s watchdog 未触发。
+- 取消修复核验：相对 f18279d 的业务/测试 diff 仅 audit.py、test_audit_console.py；真实 I/O 先结算、asyncio 分支保留、shield 外 AnyIO 检查点及返回哨兵/cancelled_caught 断言均确认。asyncio/AnyIO × write/flush 四节点实际通过，审查 P2 缺陷已关闭。
+- Windows 真实 PIPE flush、断管、编码、有限背压及并发长行全部通过；私有 Win32 控制台 Unicode/关闭句柄实际通过。
+- 最新 uv build --offline 退出 0，产物 dist/ssh_mcp_server-0.1.0.tar.gz 与 dist/ssh_mcp_server-0.1.0-py3-none-any.whl；git diff --check 退出 0。
+- 三个 skip 不变：两 Linux PTY（test_audit_console_process.py:310、:339）及既有 POSIX flock/权限（test_known_hosts.py:1014）。运行环境 Windows 11 10.0.26300 AMD64、CPython 3.14.8。
+- 最新证据：scratch/task009-acceptance-full.xml 及同前缀 .log/.stderr.log/*-result.json，task009-acceptance-build 与 task009-acceptance-diff 前缀日志及退出码。
+- 逐条结论：标准 1–4 通过；标准 5 的自动化和 Windows 真 PIPE/控制台通过，Linux PIPE/PTY 未实测，不能标为跨平台验收完成。前述证据映射继续适用。
+- 任务状态改为阻塞：唯一剩余项为缺少可用 Linux 执行环境和该平台实际 PIPE/PTY 证据。WSL 查询失败、Docker 不可用；未自动安装环境、未连接未知外部目标、未将 skip 记为通过。
+- 代码、测试、使用文档、一次审查及缺陷修复均已完成，无其余已知代码阻塞；验收缺口如实保留，不执行 completed and verified 提交，不合并 master、不推送。
+- 继续步骤：在已有授权且依赖就绪的 Linux/Python 3.14 环境执行设计 §7.2/§7.3 的真实 PIPE/PTY 和适用审计测试，记录命令、平台、退出码、通过/skip 及边界；若无缺陷且证据齐全，状态恢复待验收，呈现最终结果后等待用户确认合并。

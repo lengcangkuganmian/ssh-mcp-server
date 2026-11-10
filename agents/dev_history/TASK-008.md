@@ -63,3 +63,12 @@
 - 日志：会话 scratch 中 task008-acceptance-full.log、task008-acceptance-build.log、task008-acceptance-large.log、task008-acceptance-diff-check.log。
 - 验证边界：Windows/Python 3.14.8；未运行 Linux/POSIX、其他 Python 或第三方 MCP 客户端；较大列表测试不代表任意规模或模型上下文容量保证。未部署、未连接外部 SSH 目标。
 - 状态保持待验收，所有开发和验收检查已完成，无阻塞项；非阻塞次要问题见审查记录。等待用户确认后才合并 master、删除任务分支并将 TASKS 状态更新为已完成；未推送。
+
+## 2026-11-10 — 用户确认验收与合并完成
+
+- 用户明确回复“合并”，确认 TASK-008 验收并授权合并。
+- 合并前工作区干净，task/TASK-008 停留在已验收提交 4b30744；确认 master 为任务分支祖先。
+- 执行 git switch master 与 git merge --no-ff task/TASK-008；无冲突，合并提交 8f0c527，保留两条父提交与完整任务历史。
+- 合并后 git diff --exit-code task/TASK-008 HEAD 通过，合并树与已验收分支完全一致；未修改业务代码，不重复运行测试或构建，沿用上节最终复验结果。
+- 已删除本地 task/TASK-008 分支，当前分支 master；TASKS.md 状态更新为已完成，更新时间 2026-11-10（与验收同日）。分支字段保留历史任务分支名。
+- 本次仅追加验收合并记录与更新任务状态；非阻塞审查记录和平台验证边界仍保留。未推送远程，无阻塞项。

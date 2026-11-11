@@ -65,3 +65,30 @@
 - 输入产物SHA与前轮一致，sdist重建wheel SHA一致；证据scratch/task010-independent-smoke-cache.result.json、stdout/stderr、task010-independent-artifacts/run-56cdea59bb87491b9ce769acb70278dd/result.json及分阶段日志。
 - 等待参数校验错误已纠正并按机制记录提交8c9de04，未影响代理或验证。
 - 下一步：状态待验收；test-runner对审查后的当前提交重新全量、构建和产物smoke，取得最终证据。标准2的Linux可靠性仍缺证据，按标准7明确降级交付，不声称双平台完成。
+
+## 2026-11-11 — 最终验收复验与待验收交付
+
+- 执行者：独立test-runner-gccode-61sol-medium；验证HEAD3822fba7b0645213feee5fdf644e0d0e4ca893e1。相对fc18e67的src/tests/scripts/pyproject.toml/uv.lock差异为空，可关联唯一审查结论；主agent只整理证据和流程记录，未运行测试或构建。
+- Windows11 10.0.26300 x64、CPython3.14.8，本地D:/C: NTFS。全量1351项：1344 passed、0 failed/errors、7 skipped、无报告warning，pytest70.66s、外层72.04s，退出0，180s watchdog未触发；stderr为空。
+- 最新uv build --offline退出0（0.13s），git diff --check退出0；新wheel与sdist完整原verifier的16阶段全部成功，8.98s、退出0，watchdog未触发。独立venv/site-packages导入、help/version0.1.0、认证/SDK/四工具schema/list/ping、正常停止端口/trust锁/审计清理均通过。
+- smoke强制offline、never下载，显式复用本机现有uv cache；无联网、外部主机或平台安装，未改项目验证脚本。sdist重建wheel与输入wheel哈希相同。
+- 产物wheel SHA256：45b10b6fcf2373f5e5967662e5008f7244c58e94edd6271745229c271d6f3154；sdist SHA256：7629016634bdeea5078cbbdd4c83622bb26d6ca7dc15b13b3f76d3592b800c06。
+- 七个skip：Linux PTY两项、POSIX flock/权限、POSIX配置路径、Linux原生事件、Linux取消资源子进程、Linux控制器/父目录重建。Windows三组真实原生/重建/30轮正常取消资源节点本轮再次通过；PIPE间歇异常未重现，不宣称原根因已消除。
+- 最新证据（scratch）：task010-acceptance-full.xml/.stdout.log/.stderr.log/.result.json；task010-acceptance-context.json、summary.json；task010-acceptance-build/diff/smoke日志与结果；task010-acceptance-artifacts/run-a486a64de26944dea031bd25ef8c3bed/result.json。
+
+### 七条标准逐项核对
+
+| 标准 | 证据 | 交付结论 |
+| --- | --- | --- |
+| 1 服务/inventory边界、迁移、路径、环境 | test_inventory_reload.py:91/108/113，test_examples.py:12，test_inventory_integration.py:111 split/legacy；README及双示例 | 已验证Windows适用范围；POSIX路径实测缺口保留。 |
+| 2 自动稳定监视、原子替换、恢复/退出 | test_inventory_watch_native.py:187/234，test_inventory_watcher.py:242；Windows真实原生事件、排除周期兜底触发、父目录重建、30轮正常取消；W1/W2注入故障 | Windows NTFS通过；Linux未验证，不将双平台要求标为完全满足，按标准7降级。真实ACL/kernel overflow未测，不把注入当真实。 |
+| 3 完整候选与失败零应用 | C1严格矩阵，test_inventory_reload.py:185，test_inventory_watcher.py:102/136 | 自动化与审查通过，失败保留旧版本，安全类别诊断。 |
+| 4 不可变generation/旧操作目标 | test_inventory_reload.py:154/206/253，H1同一HTTP会话长命令A/新操作B，P1字段变化 | 自动化与审查通过。 |
+| 5 旧连接排空、原目标清理、额度/竞争 | test_inventory_sessions.py:27/65/97/140/196，test_inventory_integration.py:34/213/190，有限工作stop测试 | 自动化与审查通过；受控connector与loopback AsyncSSH，不宣称外部平台SSH或任意交错穷尽。 |
+| 6 新旧秘密脱敏、信任、环境 | test_inventory_reload.py:269 file/console/both及:288 barrier/guard，C1环境快照，T1/H1 trust bytes | 自动化与审查通过，旧秘密保留至退出，reload不改trust。 |
+| 7 证据不足显式降级 | test_inventory_watcher.py:290/169，README热重载章节，docs/compatibility.md:97起 | 已落实：Linux仅设计实现、运维保证为重启；后端失败静态保留旧代、修复后重启，无手动入口。 |
+
+- 任务状态为待验收，按标准7明确降级交付；无已知代码缺陷/本机可执行检查阻塞，但不宣称Linux或双平台自动热重载验收完成。
+- 保留边界：合法中间JSON需发布方原子替换避免；真实ACL/内核overflow/网络共享/外部SSH未测；永久IO、极端Windows取消未完成需外部进程管理且不能虚报零泄漏；秘密单调并集增长。
+- 完成实现、测试、一次审查及最终复验，等待用户确认该边界下的验收与合并；未合并master、未删除任务分支、未推送。
+- 后续如需完整Linux保证：在已授权Linux/Python3.14实际执行C1路径、W3/W4原生事件/取消/fd/恢复及适用回归，追加真实平台证据；不得用Windows替身替代。

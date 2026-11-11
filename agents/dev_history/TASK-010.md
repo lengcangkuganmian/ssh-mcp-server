@@ -54,3 +54,14 @@
 - 七标准逐项已由test-runner提供实际节点映射；Linux真实POSIX/inotify/资源/恢复仍无证据，标准2仅Windows已验证，按标准7明确降级。ACL/kernel overflow仅注入不是真实验证。
 - 独立证据：scratch/task010-independent-full.xml/.stdout.log/.stderr.log/.result.json、node-retention.json、package-members.json、build/diff日志及smoke.result.json。
 - 进入一次只读代码审查，重点发布原子性、binding释放、pool代际/清理、监视取消与降级；不重启广泛审查循环。
+
+## 2026-11-11 — 一次审查与离线产物验证完成
+
+- 审查者：code-reviewer-gccode-61sol-xhigh；读取fc18e67相对master的完整diff、设计及调用链。关键问题0、次要问题0、可选建议0；无修复循环，不再启动广泛审查。
+- 实际审查：audit→pool锁序/同步commit/new secrets先安装；binding在started前且各出口settle释放；revision/quota/pending/flight/reaper/shutdown；旧binding传输重连/诱饵及无payload重放；严格候选与环境/服务固定；Win32未完成OVERLAPPED内存保留、epoch guard/有限重建/任务收敛。
+- 静态审查不冒充测试执行；Linux未测及文档降级保持，不当作新代码缺陷。
+- 离线artifact smoke恢复：先在原环境取uv cache dir，scratch wrapper仅显式传已有UV_CACHE_DIR及UV_OFFLINE=1/UV_PYTHON_DOWNLOADS=never，原脚本隔离与全部检查保留，不联网、不改锁/项目。
+- wheel/sdist独立venv：16个阶段全部退出0，status=passed，外层11.23s；依赖同步、安装、help、version0.1.0、HTTP MCP、cleanup均通过。包从对应site-packages导入，401、SDK初始化、四工具schema、list/ping、停止后端口及trust锁回收、审计配对均通过。
+- 输入产物SHA与前轮一致，sdist重建wheel SHA一致；证据scratch/task010-independent-smoke-cache.result.json、stdout/stderr、task010-independent-artifacts/run-56cdea59bb87491b9ce769acb70278dd/result.json及分阶段日志。
+- 等待参数校验错误已纠正并按机制记录提交8c9de04，未影响代理或验证。
+- 下一步：状态待验收；test-runner对审查后的当前提交重新全量、构建和产物smoke，取得最终证据。标准2的Linux可靠性仍缺证据，按标准7明确降级交付，不声称双平台完成。

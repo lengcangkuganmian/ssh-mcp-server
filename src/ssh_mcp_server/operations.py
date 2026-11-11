@@ -4,14 +4,13 @@ import asyncio
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
-import sys
 import time
 from typing import Awaitable, Callable, Generic, TypeVar
 from uuid import uuid4
 
 import anyio
 
-from ssh_mcp_server.errors import OperationError, public_message
+from ssh_mcp_server.errors import OperationError, public_message, safe_diagnostic
 from ssh_mcp_server.models import (
     OperationContext, OperationRecord, PublicError, ToolResult,
 )
@@ -139,7 +138,7 @@ class OperationRunner:
                     _, cleanup_cancelled = await _settle(cleanup_task)
                     cancelled |= cleanup_cancelled
                 except Exception:
-                    print("操作资源清理失败。", file=sys.stderr)
+                    safe_diagnostic("操作资源清理失败。")
                     if outcome is None:
                         outcome = OperationOutcome(error_code="INTERNAL_ERROR")
                 context.terminal = True
@@ -166,7 +165,7 @@ class OperationRunner:
                 cancelled |= finish_cancelled
             except Exception:
                 warning = True
-                print("操作完成审计失败；后续操作已停止，请修复后重启。", file=sys.stderr)
+                safe_diagnostic("操作完成审计失败；后续操作已停止，请修复后重启。")
             if cancelled:
                 raise asyncio.CancelledError
             return result.model_copy(update={"audit_warning": warning})

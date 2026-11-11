@@ -1,7 +1,6 @@
-"""Redacted JSONL audit with byte rotation and fail-closed health state."""
+"""One safe JSONL projection, serialized delivery and fail-closed health."""
 
 import asyncio
-from dataclasses import asdict
 from datetime import UTC, datetime
 import json
 import os
@@ -9,7 +8,11 @@ from pathlib import Path
 import re
 import sys
 import threading
+from typing import Literal, TextIO
 
+import anyio
+
+from ssh_mcp_server.errors import PUBLIC_CODES, safe_diagnostic
 from ssh_mcp_server.models import (
     AuditRecord, OperationRecord, SecurityRecord, ServiceRecord,
 )
@@ -19,10 +22,11 @@ _INPUT_KEYS = frozenset({
     "protocol", "recursive", "overwrite",
 })
 _WARNING = "操作日志写入失败；后续操作已停止，请修复后重启。"
+_DEFAULT_STREAM = object()
 
 
 class AuditUnavailable(Exception):
-    """Audit storage is unavailable without exposing an OS diagnostic."""
+    """A selected audit output failed, without exposing its diagnostic."""
 
 
 class Redactor:
@@ -56,7 +60,7 @@ class Redactor:
 
     def value(self, value: object) -> object:
         """Accept only scalar audit values and arrays of strings."""
-        if isinstance(value, str):
+        if type(value) is str:
             return self.redact(value)
         if type(value) in (list, tuple) and all(type(item) is str for item in value):
             return [self.redact(item) for item in value]
@@ -66,19 +70,26 @@ class Redactor:
 
 
 class JsonlAuditSink:
-    """Serialize file actions and permanently reject new starts after failure."""
+    """Own projection, serialization and every selected output's health."""
 
     def __init__(
         self, path: Path, max_bytes: int, backup_count: int, redactor: Redactor,
+        *, destination: Literal["file", "console", "both"] = "file",
+        console_stream: TextIO | None | object = _DEFAULT_STREAM,
     ) -> None:
         self.path = path
         self.max_bytes = max_bytes
         self.backup_count = backup_count
         self.redactor = redactor
+        self.destination = destination
+        self._console = (
+            sys.stdout if console_stream is _DEFAULT_STREAM else console_stream
+        ) if destination in ("console", "both") else None
         self._io_lock = threading.Lock()
         self._async_lock = asyncio.Lock()
         self._healthy = True
         self._closed = False
+        self._console_uncertain = False
 
     @property
     def available(self) -> bool:
@@ -86,85 +97,152 @@ class JsonlAuditSink:
         return self._healthy and not self._closed
 
     async def start(self) -> None:
-        """Persist a startup record before the HTTP listener is created."""
+        """Flush a startup record before the HTTP listener is created."""
         await self.append(ServiceRecord(datetime.now(UTC).isoformat()))
 
     async def append(self, record: AuditRecord) -> None:
-        """Wait for the actual file action even when its caller is cancelled."""
+        """Settle actual I/O before propagating asyncio or AnyIO cancellation."""
         async with self._async_lock:
             task = asyncio.create_task(asyncio.to_thread(self._append_sync, record))
             cancelled = False
-            while not task.done():
+            with anyio.CancelScope(shield=True):
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                    except Exception:
+                        break
                 try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    cancelled = True
+                    task.result()
                 except Exception:
-                    break
-            try:
-                task.result()
-            except Exception:
-                raise AuditUnavailable from None
+                    raise AuditUnavailable from None
             if cancelled:
                 raise asyncio.CancelledError
+            await anyio.lowlevel.checkpoint_if_cancelled()
 
     async def aclose(self) -> None:
-        """Wait for writes to settle; each action already closes its file."""
+        """Wait for writes; never close or flush borrowed stdout on shutdown."""
         async with self._async_lock:
             self._closed = True
 
     def _sanitize(self, record: AuditRecord) -> dict[str, object]:
+        """Construct an explicit projection; never copy arbitrary dataclass data."""
         if type(record) not in (OperationRecord, ServiceRecord, SecurityRecord):
             raise ValueError("invalid audit record")
-        raw = asdict(record)
-        if isinstance(record, OperationRecord):
+        if type(record.recorded_at) is not str:
+            raise ValueError("invalid audit timestamp")
+        raw: dict[str, object] = {
+            "event": record.event, "recorded_at": record.recorded_at,
+        }
+        if type(record) is OperationRecord:
             if record.event not in {"started", "finished"}:
                 raise ValueError("invalid audit event")
-            if set(record.inputs) - _INPUT_KEYS:
+            if type(record.inputs) is not dict or set(record.inputs) - _INPUT_KEYS:
                 raise ValueError("invalid audit projection")
-            raw["inputs"] = {
-                key: self.redactor.value(value) for key, value in record.inputs.items()
-            }
-            for key in ("node_name", "tool", "operation"):
-                raw[key] = self.redactor.value(raw[key])
-        elif isinstance(record, SecurityRecord):
+            if type(record.operation_id) is not str or type(record.started_at) is not str:
+                raise ValueError("invalid audit identity")
+            if record.error_code is not None and record.error_code not in PUBLIC_CODES:
+                raise ValueError("invalid audit category")
+            raw.update({
+                "operation_id": record.operation_id, "started_at": record.started_at,
+                "node_name": self.redactor.value(record.node_name),
+                "tool": self.redactor.value(record.tool),
+                "operation": self.redactor.value(record.operation),
+                "inputs": {key: self.redactor.value(value)
+                           for key, value in record.inputs.items()},
+                "error_code": record.error_code,
+            })
+            for key in ("duration_ms", "exit_code", "files_transferred",
+                        "directories_created", "bytes_transferred", "skipped_links"):
+                value = getattr(record, key)
+                if value is not None and type(value) is not int:
+                    raise ValueError("invalid audit count")
+                raw[key] = value
+            for key in ("success", "partial"):
+                value = getattr(record, key)
+                if value is not None and type(value) is not bool:
+                    raise ValueError("invalid audit flag")
+                raw[key] = value
+        elif type(record) is SecurityRecord:
             if record.event not in {"http_auth_rejected", "http_origin_rejected"}:
                 raise ValueError("invalid security event")
+        elif record.event != "service_started":
+            raise ValueError("invalid service event")
         return raw
+
+    def _serialize(self, safe: dict[str, object]) -> tuple[bytes, str]:
+        """Canonical UTF-8 bytes also supply surrogate-safe console text."""
+        data = (json.dumps(
+            safe, ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+        ) + "\n").encode("utf-8", errors="backslashreplace")
+        return data, data.decode("utf-8")
 
     def _append_sync(self, record: AuditRecord) -> None:
         with self._io_lock:
-            # Finishes for calls already admitted remain best effort after a trip.
-            finishing = (
-                isinstance(record, OperationRecord) and record.event == "finished"
-            )
-            if self._closed or (not self._healthy and not finishing):
+            finishing = type(record) is OperationRecord and record.event == "finished"
+            if (self._closed or self._console_uncertain
+                    or (not self._healthy and not finishing)):
                 raise AuditUnavailable
             try:
-                safe = self._sanitize(record)
-                line = (json.dumps(
-                    safe, ensure_ascii=False, allow_nan=False, separators=(",", ":"),
-                ) + "\n").encode("utf-8", errors="backslashreplace")
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                if self.path.exists():
-                    with self.path.open("rb") as current:
-                        current.seek(0, os.SEEK_END)
-                        size = current.tell()
-                        if size:
-                            current.seek(-1, os.SEEK_END)
-                            if current.read(1) != b"\n":
-                                raise OSError("incomplete audit tail")
-                else:
-                    size = 0
-                if size and size + len(line) > self.max_bytes:
-                    self._rotate()
-                with self.path.open("ab") as output:
-                    if output.write(line) != len(line):
-                        raise OSError("short audit write")
-                    output.flush()
+                if self.destination not in ("file", "console", "both"):
+                    raise ValueError("invalid audit destination")
+                data, text = self._serialize(self._sanitize(record))
+                # Reject known encoding/closed-stream failures before file delivery.
+                if self.destination in ("console", "both"):
+                    self._check_console(text)
+                if self.destination in ("file", "both"):
+                    self._write_file(data)
+                if self.destination in ("console", "both"):
+                    self._write_console(text)
             except Exception:
                 self._trip()
                 raise AuditUnavailable from None
+
+    def _check_console(self, line: str) -> None:
+        """Validate the borrowed stream and strictly preflight its encoding."""
+        stream = self._console
+        if (stream is None or getattr(stream, "closed", False)
+                or not callable(getattr(stream, "write", None))
+                or not callable(getattr(stream, "flush", None))):
+            raise ValueError("unavailable console")
+        writable = getattr(stream, "writable", None)
+        if writable is not None and not writable():
+            raise ValueError("unwritable console")
+        encoding = getattr(stream, "encoding", None)
+        if encoding is not None:
+            line.encode(encoding, errors="strict")
+
+    def _write_console(self, line: str) -> None:
+        """One checked write followed by flush; an uncertain tail is terminal."""
+        try:
+            written = self._console.write(line)
+            if type(written) is not int or written != len(line):
+                raise OSError("short audit write")
+            self._console.flush()
+        except Exception:
+            self._console_uncertain = True
+            raise
+
+    def _write_file(self, line: bytes) -> None:
+        """Append a complete byte-counted record, rotate only between records."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.exists():
+            with self.path.open("rb") as current:
+                current.seek(0, os.SEEK_END)
+                size = current.tell()
+                if size:
+                    current.seek(-1, os.SEEK_END)
+                    if current.read(1) != b"\n":
+                        raise OSError("incomplete audit tail")
+        else:
+            size = 0
+        if size and size + len(line) > self.max_bytes:
+            self._rotate()
+        with self.path.open("ab") as output:
+            if output.write(line) != len(line):
+                raise OSError("short audit write")
+            output.flush()
 
     def _rotate(self) -> None:
         """Rotate only between complete UTF-8 records."""
@@ -183,4 +261,4 @@ class JsonlAuditSink:
     def _trip(self) -> None:
         if self._healthy:
             self._healthy = False
-            print(_WARNING, file=sys.stderr)
+            safe_diagnostic(_WARNING)

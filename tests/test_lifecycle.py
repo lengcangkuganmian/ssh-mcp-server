@@ -48,8 +48,8 @@ def test_audit_startup_io_failure_rejects_before_listener(load, monkeypatch, cap
     sinks = []
     original_sink = app.JsonlAuditSink
     class ObservedSink(original_sink):
-        def __init__(self, *args):
-            super().__init__(*args)
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
             sinks.append(self)
     monkeypatch.setattr(app, "JsonlAuditSink", ObservedSink)
     monkeypatch.setattr(app, "_Server", lambda *args: pytest.fail("listener constructed"))
@@ -154,8 +154,8 @@ def test_bind_failure_closes_manager_and_audit(load, monkeypatch):
     sinks = []
     original = app.JsonlAuditSink
     class ObservedSink(original):
-        def __init__(self, *args):
-            super().__init__(*args)
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
             sinks.append(self)
     monkeypatch.setattr(app, "JsonlAuditSink", ObservedSink)
     async def scenario():
@@ -291,8 +291,8 @@ def test_L1_key_import_failure_closes_audit_then_unlocks_state(load, keys, monke
     sinks = []
     original = app.JsonlAuditSink
     class ObservedSink(original):
-        def __init__(self, *args):
-            super().__init__(*args)
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
             sinks.append(self)
     def fail(*args, **kwargs):
         raise OSError("DIAGNOSTIC_SENTINEL")
@@ -325,7 +325,7 @@ def test_L2_E2_reverse_cleanup_keeps_safe_logging_until_state_unlock(load, monke
             assert logging.getLogger().handlers != root_handlers
     class Sink:
         available = True
-        def __init__(self, *args):
+        def __init__(self, *args, **kwargs):
             pass
         async def start(self):
             events.append("audit.start")
@@ -379,3 +379,191 @@ def test_F1_async_runtime_forbids_ssh_and_loop_bypasses():
         with pytest.raises(AssertionError):
             await loop.create_server(asyncio.Protocol, "127.0.0.1", 0)
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("destination,endpoint", [
+    ("file", "file"), ("console", "console"), ("both", "file"), ("both", "console"),
+])
+@pytest.mark.parametrize("phase", ["write", "flush"])
+def test_L1_selected_startup_failure_closes_sink_unlocks_state(
+        load, monkeypatch, destination, endpoint, phase):
+    import io
+    import sys
+    from ssh_mcp_server.known_hosts import HostKeyStore
+    from test_audit_console import Stream
+    snapshot = load({"groups": [], "logging": {"destination": destination}})
+    stream = Stream()
+    monkeypatch.setattr(sys, "stdout", stream)
+    diagnostic = io.StringIO()
+    diagnostic.close()
+    monkeypatch.setattr(sys, "stderr", diagnostic)
+    sinks = []
+    original = app.JsonlAuditSink
+    class Observed(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            sinks.append(self)
+    monkeypatch.setattr(app, "JsonlAuditSink", Observed)
+    def failure(*args):
+        raise OSError("PRIVATE_DIAGNOSTIC")
+    if endpoint == "console":
+        stream.fault = OSError("PRIVATE_DIAGNOSTIC") if phase == "write" else "flush"
+    else:
+        # File write/flush faults are already exercised at actual file handles
+        # above; here the real coordinator/lifecycle checks every selected end.
+        monkeypatch.setattr(Observed, "_write_file", failure)
+    monkeypatch.setattr(app, "_Server", lambda *args: pytest.fail("listener constructed"))
+    async def scenario():
+        with pytest.raises(StartupError) as error:
+            await app.serve(snapshot)
+        assert error.value.code == "AUDIT_STARTUP_FAILED"
+        assert sinks[0]._closed and not sinks[0].available
+        assert not stream.closed
+        store = HostKeyStore(snapshot.state.known_hosts)
+        try:
+            await store.start()
+        finally:
+            await store.aclose()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("destination", ["file", "console", "both"])
+@pytest.mark.parametrize("target", ["state", "lock", "backup"])
+def test_C1_L1_path_collision_only_selected_files(load, monkeypatch, destination, target):
+    import io
+    import sys
+    snapshot = load({"groups": [], "logging": {"destination": destination}})
+    state = snapshot.state.known_hosts
+    if target == "backup":
+        snapshot = replace(snapshot, state=replace(snapshot.state,
+            known_hosts=snapshot.logging.path.with_name(snapshot.logging.path.name + ".1")))
+    else:
+        snapshot = replace(snapshot, logging=replace(snapshot.logging,
+            path=state if target == "state" else state.with_name(state.name + ".lock")))
+    stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", stream)
+    class Server:
+        started = True
+        def __init__(self, config, runner):
+            self.runner = runner
+        async def serve(self):
+            assert self.runner.sink.available
+    monkeypatch.setattr(app, "_Server", Server)
+    async def scenario():
+        if destination == "console":
+            await app.serve(snapshot)
+            assert '"service_started"' in stream.getvalue() and not stream.closed
+        else:
+            with pytest.raises(StartupError) as error:
+                await app.serve(snapshot)
+            assert error.value.code == "HOST_KEY_STATE_STARTUP_FAILED"
+    asyncio.run(scenario())
+
+
+def test_L1_file_does_not_depend_on_stdout(load, monkeypatch):
+    import sys
+    monkeypatch.setattr(sys, "stdout", None)
+    class Server:
+        started = True
+        def __init__(self, config, runner):
+            assert runner.sink.available
+        async def serve(self):
+            pass
+    monkeypatch.setattr(app, "_Server", Server)
+    asyncio.run(app.serve(load({"groups": []})))
+
+
+@pytest.mark.http_integration
+@pytest.mark.parametrize("destination", ["console", "both"])
+@pytest.mark.parametrize("phase", ["write", "flush"])
+def test_L1_shutdown_waits_slow_console_before_unlock(http_service, monkeypatch, destination, phase):
+    import json
+    import sys
+    import threading
+    from ssh_mcp_server.known_hosts import HostKeyStore
+    from ssh_mcp_server.operations import OperationOutcome
+    from test_audit_console import Stream
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+        class Slow(Stream):
+            block = False
+            def barrier(self):
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(5):
+                    raise TimeoutError("watchdog")
+            def write(self, text):
+                if self.block and phase == "write":
+                    self.barrier()
+                return super().write(text)
+            def flush(self):
+                if self.block and phase == "flush":
+                    self.barrier()
+                return super().flush()
+        stream = Slow()
+        monkeypatch.setattr(sys, "stdout", stream)
+        async with http_service(config={"groups": [], "logging": {"destination": destination}}) as runtime:
+            async def invoke(ctx):
+                stream.block = True  # block finished, after started and real result
+                return OperationOutcome(data="actual")
+            task = asyncio.create_task(runtime.runner.run("test", "synthetic", {}, invoke))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                runtime.server.should_exit = True
+                # The existing shutdown budget expires while write/flush waits.
+                await asyncio.sleep(0.35)
+                assert not runtime.task.done() and not runtime.sink._closed
+                store = HostKeyStore(runtime.snapshot.state.known_hosts)
+                with pytest.raises(StartupError, match="HOST_KEY_STATE_LOCKED"):
+                    await store.start()
+            finally:
+                release.set()
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
+                await asyncio.wait_for(asyncio.shield(runtime.task), 3)
+            assert not runtime.runner._active and runtime.sink._closed and not stream.closed
+            assert json.loads(stream.getvalue().splitlines()[-1])["event"] == "finished"
+            store = HostKeyStore(runtime.snapshot.state.known_hosts)
+            try:
+                await store.start()
+            finally:
+                await store.aclose()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("destination", ["console", "both"])
+def test_H1_logging_payload_never_enters_stdout_and_handlers_restore(tmp_path, monkeypatch, capsys, destination):
+    import io
+    import json
+    import sys
+    from ssh_mcp_server.audit import JsonlAuditSink, Redactor
+    root = logging.getLogger()
+    child = logging.getLogger("task009.existing.child")
+    handler = logging.StreamHandler()
+    child.addHandler(handler)
+    previous = (root.handlers[:], root.level, child.handlers[:], child.level, child.propagate)
+    stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", stream)
+    async def scenario():
+        with app._safe_logging():
+            sink = JsonlAuditSink(tmp_path / "audit.jsonl", 100000, 1, Redactor((), ()),
+                                  destination=destination)
+            try:
+                await sink.start()
+                logging.warning("SECRET_MESSAGE %s", "SECRET_ARG", extra={"key": "SECRET_EXTRA"})
+                try:
+                    raise ValueError("SECRET_EXCEPTION")
+                except ValueError:
+                    child.exception("SECRET_MESSAGE %s", "SECRET_ARG", extra={"key": "SECRET_EXTRA"})
+            finally:
+                await sink.aclose()
+    try:
+        asyncio.run(scenario())
+        assert previous == (root.handlers[:], root.level, child.handlers[:], child.level, child.propagate)
+        rows = [json.loads(line) for line in stream.getvalue().splitlines()]
+        assert len(rows) == 1 and rows[0]["event"] == "service_started"
+        diagnostics = capsys.readouterr().err
+        assert diagnostics == "服务运行期间发生内部事件。\n" * 2
+        assert "SECRET" not in diagnostics and "SECRET" not in stream.getvalue()
+    finally:
+        child.removeHandler(handler)
+        handler.close()

@@ -209,12 +209,13 @@ class FilterInput(InputModel):
 
 
 class LoggingInput(InputModel):
-    """Future file rotation settings and redaction regex sources."""
+    """Audit destinations, file rotation settings and redaction sources."""
 
     path: Nonblank = "./runtime/operations.jsonl"
     max_bytes: PositiveInt = 10485760
     backup_count: Annotated[int, Field(ge=0)] = 5
     redact_patterns: list[str] = Field(default_factory=list)
+    destination: Literal["file", "console", "both"] = "file"
 
 
 class ConfigInput(InputModel):
@@ -369,6 +370,8 @@ def _explicit(
             value = _secret(value, environment, (*location, name))
             if value is not None:
                 secrets.add(value)
+        elif name == "private_key" and value:
+            secrets.add(value)
         result[name] = value
     return result
 
@@ -468,7 +471,19 @@ def load_config(
             }
             values.update(defaults)
             values.update(_explicit(node, environment, location, secrets))
-            nodes.append(_node(node.name, group.name, values, base, location))
+            resolved = _node(node.name, group.name, values, base, location)
+            nodes.append(resolved)
+            if resolved.private_key is not None:
+                secrets.update((str(resolved.private_key), resolved.private_key.as_posix()))
+            if resolved.private_key_bytes is not None:
+                try:
+                    text = resolved.private_key_bytes.decode("utf-8", errors="strict")
+                except UnicodeError:
+                    pass
+                else:
+                    secrets.add(text)
+                    secrets.update(line for line in text.splitlines()
+                                   if line and not line.startswith("-----"))
     _patterns(config.filter.blacklist, ("filter", "blacklist"))
     _patterns(config.filter.whitelist, ("filter", "whitelist"))
     _patterns(config.logging.redact_patterns, ("logging", "redact_patterns"))
@@ -486,9 +501,13 @@ def load_config(
             tuple(config.filter.whitelist),
         ),
         logging=LoggingConfig(
-            resolve_path(config.logging.path, base, ("logging", "path")),
+            resolve_path(
+                config.logging.path, base, ("logging", "path"),
+                follow_symlinks=config.logging.destination != "console",
+            ),
             config.logging.max_bytes, config.logging.backup_count,
             tuple(config.logging.redact_patterns),
+            destination=config.logging.destination,
         ),
         nodes=tuple(nodes), bearer_token=token,
         known_secrets=tuple(sorted(secrets, key=lambda s: (-len(s), s))),

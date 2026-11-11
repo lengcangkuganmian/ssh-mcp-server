@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable
 from enum import StrEnum
+import sys
 from typing import Literal, get_args
 
 
@@ -76,7 +77,7 @@ _FIELDS = frozenset(
     "max_concurrent_operations max_operations_per_node mode blacklist "
     "whitelist path max_bytes backup_count redact_patterns name defaults "
     "nodes username password private_key passphrase tags description "
-    "os_type encoding value env config env_file token".split()
+    "os_type encoding value env config env_file token destination".split()
 )
 PUBLIC_CODES = frozenset(get_args(ErrorCode))
 
@@ -116,3 +117,12 @@ class OperationError(Exception):
 def public_message(code: str) -> str:
     """Look up a fixed public message, defaulting safely."""
     return _MESSAGES.get(code, _MESSAGES["INTERNAL_ERROR"])
+
+
+def safe_diagnostic(text: str) -> None:
+    """Best-effort stderr output for fixed or restricted diagnostics only."""
+    try:
+        sys.stderr.write(text + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass

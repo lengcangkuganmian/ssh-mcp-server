@@ -63,6 +63,7 @@ class LoggingConfig:
     max_bytes: int
     backup_count: int
     redact_patterns: tuple[str, ...]
+    destination: Literal["file", "console", "both"] = "file"
 
 
 @dataclass(frozen=True, slots=True, repr=False)

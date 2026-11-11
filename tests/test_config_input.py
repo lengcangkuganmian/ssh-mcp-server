@@ -261,3 +261,31 @@ def test_forbidden_domain_fields(document, load, path, key):
     target[key] = "TEST_ONLY_SECRET"
     with pytest.raises(StartupError):
         load(document)
+
+
+@pytest.mark.parametrize("value", [None, "", "FILE", "other", 1, True, [], {}])
+def test_C1_destination_rejected_with_safe_location(load, value):
+    with pytest.raises(StartupError) as error:
+        load({"groups": [], "logging": {"destination": value}})
+    assert error.value.code == "CONFIG_SCHEMA_INVALID"
+    assert error.value.location == ("logging", "destination")
+
+
+@pytest.mark.parametrize("logging,expected", [
+    (None, "file"), ({}, "file"), ({"path": "old.jsonl"}, "file"),
+    ({"destination": "file"}, "file"),
+    ({"destination": "console"}, "console"),
+    ({"destination": "both"}, "both"),
+])
+def test_C1_destination_defaults_and_modes(load, logging, expected):
+    data = {"groups": []}
+    if logging is not None:
+        data["logging"] = logging
+    assert load(data).logging.destination == expected
+
+
+@pytest.mark.parametrize("field,value", [("path", ""), ("max_bytes", 0),
+                                        ("backup_count", -1), ("redact_patterns", [1])])
+def test_C1_console_still_validates_unused_file_settings(load, field, value):
+    with pytest.raises(StartupError):
+        load({"groups": [], "logging": {"destination": "console", field: value}})

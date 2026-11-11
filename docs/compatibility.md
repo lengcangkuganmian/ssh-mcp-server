@@ -61,3 +61,35 @@ TASK-005/006 设计索引已直接核验：`TASKS.md:131` 与 `TASKS.md:151` 分
 4. 管理员在专用根创建链接，检查源根/嵌套跳过和目标根/父/叶拒绝，确认链接目标未改变；分别记录 symlink 与 junction/reparse 属性，无法识别或无权限逐项标待核验。
 5. 可重建的专用 SSH 实例先信任 K1，再在同端点切换 K2 并重连，确认拒绝及旧 pin 不变。停服、独立核验身份、备份状态并仅删除对应 pin，重启重新 TOFU；不可用则待核验。
 6. 清理专用远端根与本地下载，记录无法清理项。每条记录包含目标测试别名、OS/SSH/shell/编码/路径、输入概述、预期、实际、证据编号和限制；不提交 endpoint、用户名、秘密或原始敏感输出。
+
+## TASK-009 stdout 审计实施验证（2026-11-10）
+
+本次为设计提交 `97f3764` 后、`task/TASK-009` 未提交工作区的开发自查；独立 test-runner 尚需复验。实际环境为 Windows 11 10.0.26300 AMD64、CPython 3.14.8（MSC v.1944），使用现有 `.venv` 锁定依赖，未联网、安装 WSL/镜像或连接外部节点。父进程默认 stdout 为 gbk；测试中的 PIPE 子进程显式设 UTF-8 strict 或 ASCII strict/replace，私有控制台测试自行打开 UTF-8 `CONOUT$`，不重配父进程或用户终端。
+
+| 证据 | 实际运行与边界 |
+| --- | --- |
+| C1、A1–A4、F1–F2 | 三模式配置、默认 file 和轮转回归；统一投影/一次序列化、60 个并发大事件同序；纯 console 禁用 mkdir/open/stat/文件写入和轮转的 spy；运行时生成私钥的路径/文本/正文与继承覆盖秘密；解析 JSON 后检查脱敏。可控 text 流覆盖 None/关闭/不可写、短写、OSError/BrokenPipeError/UnicodeEncodeError/ValueError、flush、ASCII replace 预检和双端部分抵达。它们是故障注入替身，不冒充真实管道。 |
+| L1、H1、G1 | 官方 SDK 经实际回环 HTTP 查询和四工具→隔离 AsyncSSH 的三目的地、双协议、两认证矩阵；验证真实调用参数和输出不受日志脱敏改写。包括 401/403 不读正文、stderr 损坏不改结果、启动失败不构造监听器、状态锁释放、root/已有 child logger 的 message/args/exc_info/extra 丢弃及 handlers 恢复。SSH 端是测试 fixture，不是实际 Linux/Windows 目标。 |
+| Windows PIPE：flush/Unicode | `test_P1_pipe_utf8_flush_before_exit` 在正常块缓冲（非 -u、line_buffering=false）Popen 子进程等待 stdin 期间读到完整 service_started，随后读到中文/emoji 事件；console/both 两例均通过，helper 退出码 0。 |
+| Windows PIPE：真实断开 | `test_P1_real_pipe_disconnect_gates_operation` 在 service_started 或 started 握手后关闭唯一 stdout 读端，再允许 started/finished；console/both 四例均通过。started 调用数 0；finished 调用数 1，保留真实数据与 audit_warning，后续拒绝。both 中已写文件行保留。 |
+| Windows PIPE：编码与背压 | `test_P1_real_pipe_encoding_fails_without_replacement` 的 ascii:strict/ascii:replace 均在中文投递前拒绝，文件和 stdout 仅有 startup；大于 4 MiB 的真实 PIPE 记录开始消费后结算；`test_P1_real_pipe_concurrent_long_rows` 对 50 次操作/100 行持续消费、逐行 JSON 和唯一 ID/双端顺序检查。均通过，helper 退出码 0。 |
+| Windows 私有真实控制台 | `test_P1_private_windows_console_unicode_and_closed_handle` 使用 CREATE_NEW_CONSOLE，打开自有 CONOUT$，GetConsoleScreenBufferInfo/ReadConsoleOutputCharacterW 实际读回中文 JSON 字符；关闭该测试流后下一操作拒绝。实际通过，非 skip，helper 退出码 0；没有操作用户当前控制台。测试未模拟宿主被 OS 直接终止。 |
+| Linux PIPE/PTY | **未执行，待 Linux runner 验证。** 当前没有已确认可用的 Linux 环境；沿用设计阶段 WSL 查询退出 1、Docker 不可用的能力记录，本次未尝试安装或连接。通用 Popen 测试可在 Linux 运行；两个 `sys.platform.startswith("linux")` 的 pty.openpty 测试分别覆盖 UTF-8/CRLF 和关闭 master 后实际写入拒绝，在本机明确 skip，未用 monkeypatch 伪造 Linux。 |
+
+子进程 helper 直接使用生产 JsonlAuditSink/OperationRunner，只有 stdin 控制和临时状态文件属于测试。故意断管用例在 asyncio.run/真实 I/O/aclose 结算并写出测试报告后，用测试专用 os._exit(0) 避免解释器对已损坏借用 stdout 再次 flush；此退出码证明 helper 协议完成，不能推断实际 CLI 解释器退出时的二次 flush 行为。子进程均有 finally kill/wait/关闭管道/读线程 join、25 秒 watchdog；线程故障注入均有有限屏障及 finally 释放，未留下产品后台审计任务。
+
+已执行命令（在仓库目录；`.venv` 直接调用避免同步或网络）：
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests/test_config_input.py tests/test_config_resolution.py tests/test_cli.py tests/test_audit.py tests/test_audit_console.py tests/test_audit_console_process.py tests/test_operations.py tests/test_lifecycle.py tests/test_http_security.py tests/test_http_integration.py tests/test_gateway_integration.py -q -rs --basetemp "$env:PI_SCRATCH_DIR\task009-targeted" --junitxml="$env:PI_SCRATCH_DIR\task009-targeted.xml"
+.\.venv\Scripts\python.exe -m pytest tests/test_audit_console.py tests/test_audit_console_process.py tests/test_operations.py tests/test_lifecycle.py -q -rs -o junit_family=xunit1 --basetemp "$env:PI_SCRATCH_DIR\task009-extended" --junitxml="$env:PI_SCRATCH_DIR\task009-extended.xml"
+uv build --offline
+```
+
+第一条为补充测试前的定向结果：退出 0，**667 passed、2 skipped，33.88 秒**；6 个 warnings 来自既有 CLI record_property 与 xunit2 不兼容，后续使用 xunit1。补充 flush 异常、真实并发 PIPE、logger 和 started 取消测试后的第二条：退出 0，**161 passed、2 skipped，8.25 秒**，无 warnings；两项 skip 均为 Linux PTY。离线构建退出 0，生成 0.1.0 wheel 与 sdist。证据位于本会话 scratch 的 `task009-targeted.xml`、`task009-extended.xml`，不写入项目。
+
+Linux 获得已授权 Python 3.14/锁定依赖环境后，先执行 `python -m pytest tests/test_audit.py tests/test_audit_console.py tests/test_audit_console_process.py -q -rs`，记录实际 OS、Python、encoding、PIPE/PTY 类型、退出码及 skips；配置/HTTP/传输全量 suite 的历史 Windows 本地路径约束须另行识别，不能由新增审计测试通过宣称整个服务 Linux 兼容。本次没有 Linux 实测，跨平台实际终端验收仍有证据缺口。
+
+投递保证限于接口报告完整 write/flush，文件还需 close；没有 fsync 或下游 ACK。both 固定 file→console，实际写入失败可能部分抵达且不回滚/重试/降级；console write/flush 污染尾部后在途 finished 也拒绝。仅编码预检失败不会污染流。stdout 借用且不关闭，stderr 故障不覆盖业务结果。有限慢 write/flush 释放后，取消、runner、sink、状态锁按序收敛；永久不消费的满管道/内核 I/O 不能由线程取消强制结束，shutdown_grace_s 不是进程硬退出保证，需外部进程管理器终止。宿主杀死进程、下游收到后丢弃或终端实际未显示不在可检测保证内。
+
+最终全量回归命令为 `.\.venv\Scripts\python.exe -m pytest -q -rs -o junit_family=xunit1 --junitxml="$env:PI_SCRATCH_DIR\task009-full.xml" --basetemp="$env:PI_SCRATCH_DIR\task009-full-temp"`。由 scratch 中的有界后台启动器执行（180 秒 watchdog，未触发）：**退出 0，1195 passed、3 skipped，53.73 秒，无 warnings**。三项 skip 为两个 Linux PTY 节点和既有 `test_known_hosts.py:1014` POSIX flock/权限测试。最终证据为 scratch 的 `task009-full.log`、`task009-full.xml`、`task009-full-result.json`；没有把开发自查当作独立复验或 Linux 实测。

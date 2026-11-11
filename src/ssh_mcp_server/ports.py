@@ -6,7 +6,7 @@ from ssh_mcp_server.models import AuditRecord, OperationContext
 
 
 class AuditSink(Protocol):
-    """Durable append boundary shared by operation handlers."""
+    """Selected outputs must accept and flush each event before admission."""
 
     @property
     def available(self) -> bool:
@@ -14,11 +14,11 @@ class AuditSink(Protocol):
         ...
 
     async def append(self, record: AuditRecord) -> None:
-        """Append and flush one fixed-shape event."""
+        """Project and serialize once, then flush every selected output."""
         ...
 
     async def aclose(self) -> None:
-        """Close after in-flight writes settle."""
+        """Settle in-flight I/O without closing borrowed stdout."""
         ...
 
 

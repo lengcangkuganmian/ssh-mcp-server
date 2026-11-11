@@ -458,9 +458,7 @@ def test_encrypted_key_with_environment_passphrase(
     snapshot = load(document, environment)
     assert snapshot.nodes[0].passphrase == FAKE_PASSPHRASE
     assert snapshot.nodes[0].private_key_bytes == keys[1].read_bytes()
-    assert all(
-        "PRIVATE KEY" not in secret for secret in snapshot.known_secrets
-    )
+    assert snapshot.nodes[0].private_key_bytes.decode("utf-8") in snapshot.known_secrets
 
 
 def test_config_unreadable_and_directory(
@@ -501,3 +499,35 @@ def test_windows_unc_path_shape_without_remote_io(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "resolve", lambda self: self)
     unc = r"\\example.invalid\TEST_ONLY_SHARE\state"
     assert resolve_path(unc, tmp_path, ("state", "known_hosts")) == Path(unc)
+
+
+def test_C1_console_path_never_resolves_unused_audit_path(load, monkeypatch, tmp_path):
+    original = Path.resolve
+    def resolve(self, *args, **kwargs):
+        assert "unused-audit" not in self.parts
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "resolve", resolve)
+    snapshot = load({"groups": [], "logging": {
+        "destination": "console", "path": "unused-audit/../audit.jsonl"}})
+    assert snapshot.logging.path == tmp_path / "unused-audit/../audit.jsonl"
+    assert not (tmp_path / "unused-audit").exists()
+
+
+def test_A2_private_key_literals_collected_without_reread(document, load, keys, monkeypatch):
+    key = keys[0]
+    document["groups"][0]["defaults"]["private_key"] = "overridden-key-path"
+    document["groups"][0]["nodes"][0]["private_key"] = "./" + key.name
+    original = Path.read_bytes
+    reads = []
+    def read(self):
+        if self == key:
+            reads.append(self)
+        return original(self)
+    monkeypatch.setattr(Path, "read_bytes", read)
+    snapshot = load(document)
+    assert reads == [key]
+    text = snapshot.nodes[0].private_key_bytes.decode("utf-8")
+    for secret in ("overridden-key-path", "./" + key.name, str(key), key.as_posix(), text):
+        assert secret in snapshot.known_secrets
+    assert all(line in snapshot.known_secrets for line in text.splitlines()
+               if line and not line.startswith("-----"))

@@ -88,15 +88,17 @@ class CommandState:
 class CommandService:
     def __init__(self, catalog: Catalog, sessions: SessionProvider, limits: Limits,
                  policy: CompiledCommandPolicy, runner: OperationRunner) -> None:
-        self.catalog, self.sessions, self.limits = catalog, sessions, limits
+        self.sessions, self.limits = sessions, limits
         self.policy, self.runner = policy, runner
 
     async def execute(self, name: str, command: str, context: OperationContext,
                       state: CommandState) -> OperationOutcome[CommandData]:
-        node = self.catalog.require_node(name)
+        if context.binding is None:
+            raise OperationError("INTERNAL_ERROR")
+        node = context.binding.require_node(name)
         if not self.policy.allows(command):
             raise OperationError("COMMAND_REJECTED")
-        lease = await self.sessions.acquire(name, context)
+        lease = await self.sessions.acquire(context.binding, context)
         state.initialize(node.encoding)
         channel = None
         readers = []

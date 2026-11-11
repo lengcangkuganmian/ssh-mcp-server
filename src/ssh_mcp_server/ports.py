@@ -2,7 +2,7 @@
 
 from typing import Protocol
 
-from ssh_mcp_server.models import AuditRecord, OperationContext
+from ssh_mcp_server.models import AuditRecord, OperationContext, OperationBinding
 
 
 class AuditSink(Protocol):
@@ -51,9 +51,9 @@ class SessionLease(Protocol):
 
 
 class SessionProvider(Protocol):
-    """Acquire by configured node name with the operation's original budget."""
+    """Redeem an admitted revision with the operation's original budget."""
 
-    async def acquire(self, name: str, context: OperationContext) -> SessionLease: ...
+    async def acquire(self, binding: OperationBinding, context: OperationContext) -> SessionLease: ...
 
     def begin_stopping(self, deadline: float | None = None) -> None: ...
 

@@ -5,7 +5,11 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import time
-from typing import Awaitable, Callable, Generic, TypeVar
+from typing import Awaitable, Callable, Generic, TypeVar, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .inventory import InventoryRegistry
+    from .reload import InventoryReloader
 from uuid import uuid4
 
 import anyio
@@ -59,9 +63,12 @@ async def _settle(task: asyncio.Task[T]) -> tuple[T, bool]:
 class OperationRunner:
     """Own operation admission, cleanup, completion and shutdown registration."""
 
-    def __init__(self, sink: AuditSink, *, sessions: SessionProvider | None = None) -> None:
+    def __init__(self, sink: AuditSink, *, sessions: SessionProvider | None = None,
+                 registry: "InventoryRegistry | None" = None,
+                 reloader: "InventoryReloader | None" = None) -> None:
         self.sink = sink
         self.sessions = sessions
+        self.registry, self.reloader = registry, reloader
         self.shutdown_deadline: float | None = None
         self._stopping = False
         self._active: set[asyncio.Task[object]] = set()
@@ -71,6 +78,10 @@ class OperationRunner:
         self._stopping = True
         if self.shutdown_deadline is None and deadline is not None:
             self.shutdown_deadline = deadline
+        if self.registry is not None:
+            self.registry.begin_stopping()
+        if self.reloader is not None:
+            self.reloader.begin_stopping(self.shutdown_deadline)
         if self.sessions is not None:
             self.sessions.begin_stopping(self.shutdown_deadline)
 
@@ -105,6 +116,14 @@ class OperationRunner:
             self._active.add(current)
         cancelled = False
         try:
+            if self.registry is not None:
+                try:
+                    async with asyncio.timeout_at(context.deadline_monotonic):
+                        context.binding = await self.registry.admit(node_name)
+                except TimeoutError:
+                    return self._result(False, operation_id, None, "OPERATION_TIMEOUT")
+                except OperationError as error:
+                    return self._result(False, operation_id, None, error.code)
             try:
                 _, cancelled = await _settle(asyncio.create_task(
                     self.sink.append(self._record(context, "started", inputs=inputs)),
@@ -170,12 +189,21 @@ class OperationRunner:
                 raise asyncio.CancelledError
             return result.model_copy(update={"audit_warning": warning})
         finally:
-            if current is not None:
-                self._active.discard(current)
+            try:
+                if context.binding is not None and self.registry is not None:
+                    _, release_cancelled = await _settle(asyncio.create_task(
+                        self.registry.release(context.binding)))
+                    if release_cancelled:
+                        raise asyncio.CancelledError
+            finally:
+                if current is not None:
+                    self._active.discard(current)
 
     async def aclose(self, deadline: float) -> None:
         """Drain registered calls, then cancel and await their finalizers."""
-        self.begin_stopping()
+        self.begin_stopping(deadline)
+        if self.reloader is not None:
+            await self.reloader.aclose(self.shutdown_deadline)
         current = asyncio.current_task()
         active = tuple(
             task for task in self._active

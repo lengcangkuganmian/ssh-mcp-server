@@ -5,9 +5,12 @@ from collections.abc import Mapping
 import io
 import ipaddress
 import json
+import hashlib
+import os
 import math
 from pathlib import Path, PureWindowsPath
 import re
+from types import MappingProxyType
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
@@ -21,7 +24,7 @@ from pydantic import (
 from .errors import StartupError
 from .models import (
     ConfigSnapshot, FilterPolicy, HTTPConfig, Limits, LoggingConfig,
-    ResolvedNode, StateConfig,
+    ResolvedNode, StateConfig, InventorySource, InventoryBootstrap, InventoryCandidate,
 )
 
 
@@ -226,6 +229,21 @@ class ConfigInput(InputModel):
     limits: LimitsInput = Field(default_factory=LimitsInput)
     filter: FilterInput = Field(default_factory=FilterInput)
     logging: LoggingInput = Field(default_factory=LoggingInput)
+    groups: list[Group] | None = None
+    inventory_file: Nonblank | None = None
+
+    @model_validator(mode="after")
+    def inventory_source(self) -> "ConfigInput":
+        """Select exactly one source; explicit null is never omission."""
+        present = self.model_fields_set & {"groups", "inventory_file"}
+        if len(present) != 1 or getattr(self, next(iter(present))) is None:
+            raise ValueError("one inventory source required")
+        return self
+
+
+class InventoryInput(InputModel):
+    """Only groups are accepted in the split inventory."""
+
     groups: list[Group]
 
 
@@ -239,8 +257,10 @@ def resolve_path(
         windows = PureWindowsPath(text)
         if (
             not text or "\x00" in text
-            or (windows.drive and not windows.is_absolute())
-            or (windows.root and not windows.drive)
+            or (os.name == "nt" and (
+                (windows.drive and not windows.is_absolute())
+                or (windows.root and not windows.drive)))
+            or (os.name != "nt" and windows.drive)
         ):
             raise ValueError("ambiguous path")
         path = Path(text)
@@ -319,9 +339,8 @@ def _finite_float(value: str) -> float:
     return result
 
 
-def _read_input(path: Path) -> ConfigInput:
-    """Decode strict JSON and convert validation errors to safe locations."""
-    raw = _read_file(path, "CONFIG_READ_FAILED")
+def _decode_input(raw: bytes) -> Any:
+    """Decode strict JSON once, preserving duplicate-key rejection."""
     try:
         data = json.loads(
             raw.decode("utf-8"), object_pairs_hook=_pairs,
@@ -329,8 +348,13 @@ def _read_input(path: Path) -> ConfigInput:
         )
     except (UnicodeError, ValueError, RecursionError):
         raise StartupError("CONFIG_JSON_INVALID") from None
+    return data
+
+
+def _validate_input(model: type[InputModel], data: Any) -> Any:
+    """Convert strict validation failures to restricted field locations."""
     try:
-        return ConfigInput.model_validate(data)
+        return model.model_validate(data)
     except ValidationError as error:
         first = error.errors(
             include_input=False, include_context=False, include_url=False,
@@ -431,22 +455,26 @@ def _node(
     )
 
 
-def load_config(
-    config_path: Path, environ: Mapping[str, str],
-) -> ConfigSnapshot:
-    """Return a complete immutable snapshot without starting a service."""
-    environment = _environment(environ)
-    token = environment.get("SSH_MCP_BEARER_TOKEN")
-    if token is None or not token.strip():
-        raise StartupError("TOKEN_MISSING", ("token",))
-    path = resolve_path(config_path, Path.cwd(), ("config",))
-    config = _read_input(path)
-    base = path.parent
-    secrets = {token}
+def parse_inventory(
+    raw: bytes, source: InventorySource, environment: Mapping[str, str],
+) -> InventoryCandidate:
+    """Validate the complete candidate against a startup-fixed environment."""
+    data = _decode_input(raw)
+    if source.mode == "legacy":
+        allowed = {"http", "state", "limits", "filter", "logging", "groups"}
+        if type(data) is not dict or set(data) - allowed:
+            raise StartupError("CONFIG_SCHEMA_INVALID")
+        data = {"groups": data["groups"]} if "groups" in data else {}
+    config = _validate_input(InventoryInput, data)
+    environment = _environment(environment)
+    base = source.base_dir
+    secrets: set[str] = set()
     nodes = []
+    group_names = []
     groups_seen: set[str] = set()
     nodes_seen: set[str] = set()
     for gi, group in enumerate(config.groups):
+        group_names.append(group.name)
         group_location = ("groups", gi)
         if group.name in groups_seen:
             raise StartupError(
@@ -484,6 +512,34 @@ def load_config(
                     secrets.add(text)
                     secrets.update(line for line in text.splitlines()
                                    if line and not line.startswith("-----"))
+    return InventoryCandidate(
+        tuple(nodes), tuple(group_names),
+        tuple(sorted(secrets, key=lambda s: (-len(s), s))),
+    )
+
+
+def load_config(
+    config_path: Path, environ: Mapping[str, str],
+) -> ConfigSnapshot:
+    """Return a startup envelope and an independent inventory bootstrap."""
+    environment = MappingProxyType(_environment(environ))
+    token = environment.get("SSH_MCP_BEARER_TOKEN")
+    if token is None or not token.strip():
+        raise StartupError("TOKEN_MISSING", ("token",))
+    path = resolve_path(config_path, Path.cwd(), ("config",))
+    raw = _read_file(path, "CONFIG_READ_FAILED")
+    config = _validate_input(ConfigInput, _decode_input(raw))
+    base = path.parent
+    if config.inventory_file is not None:
+        inventory_path = resolve_path(
+            config.inventory_file, base, ("inventory_file",), follow_symlinks=False,
+        )
+        source = InventorySource(inventory_path, inventory_path.parent, "split")
+        raw = _read_file(inventory_path, "CONFIG_READ_FAILED", ("inventory_file",))
+    else:
+        source = InventorySource(path, base, "legacy")
+    candidate = parse_inventory(raw, source, environment)
+    secrets = set(candidate.known_secrets) | {token}
     _patterns(config.filter.blacklist, ("filter", "blacklist"))
     _patterns(config.filter.whitelist, ("filter", "whitelist"))
     _patterns(config.logging.redact_patterns, ("logging", "redact_patterns"))
@@ -509,6 +565,10 @@ def load_config(
             tuple(config.logging.redact_patterns),
             destination=config.logging.destination,
         ),
-        nodes=tuple(nodes), bearer_token=token,
+        nodes=candidate.nodes, bearer_token=token,
         known_secrets=tuple(sorted(secrets, key=lambda s: (-len(s), s))),
+        inventory_bootstrap=InventoryBootstrap(
+            source, environment, candidate.group_names, candidate.known_secrets,
+            hashlib.sha256(raw).digest(),
+        ),
     )

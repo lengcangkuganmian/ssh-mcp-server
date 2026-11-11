@@ -210,7 +210,8 @@ class McpAdapter:
                 filters = ListNodesInput.model_validate({} if args is None else args)
             except ValidationError:
                 raise OperationError("INVALID_ARGUMENT") from None
-            result = self.catalog.list_nodes(filters)
+            catalog = context.binding.generation.catalog if context.binding is not None else self.catalog
+            result = catalog.list_nodes(filters)
             if not isinstance(result, ListNodesData):
                 raise TypeError
             return OperationOutcome(data=result)

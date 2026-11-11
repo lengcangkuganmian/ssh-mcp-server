@@ -16,7 +16,9 @@ from .catalog import Catalog
 from .config import load_config, load_environment
 from .errors import StartupError, safe_diagnostic
 from .mcp_server import McpAdapter
-from .models import ConfigSnapshot
+from .models import ConfigSnapshot, InventoryCandidate
+from .inventory import InventoryRegistry
+from .reload import InventoryReloader
 from .operations import OperationRunner, _settle
 from .known_hosts import HostKeyStore
 from .ssh import SessionManager
@@ -31,7 +33,7 @@ def prepare(
 ) -> ConfigSnapshot:
     """Merge selected environment and return a validated snapshot."""
     environment = load_environment(
-        env_file, explicit=env_file_explicit, environ=environ,
+        env_file, explicit=env_file_explicit, environ=dict(environ),
     )
     return load_config(config_path, environment)
 
@@ -132,6 +134,7 @@ async def serve(snapshot: ConfigSnapshot) -> None:
     sessions: SessionManager | None = None
     runner: OperationRunner | None = None
     server: _Server | None = None
+    reloader: InventoryReloader | None = None
     with _safe_logging():
         try:
             _check_state_paths(snapshot)
@@ -148,8 +151,18 @@ async def serve(snapshot: ConfigSnapshot) -> None:
                 raise StartupError("AUDIT_STARTUP_FAILED") from None
             catalog = Catalog(snapshot.nodes)
             sessions = SessionManager(catalog, store, snapshot.limits)
-            runner = OperationRunner(sink, sessions=sessions)
             await sessions.start()
+            bootstrap = snapshot.inventory_bootstrap
+            initial = InventoryCandidate(
+                snapshot.nodes,
+                bootstrap.group_names if bootstrap else tuple(dict.fromkeys(n.group for n in snapshot.nodes)),
+                bootstrap.known_secrets if bootstrap else snapshot.known_secrets,
+            )
+            registry = InventoryRegistry(initial, sessions, sink)
+            reloader = InventoryReloader(bootstrap, registry) if bootstrap else None
+            runner = OperationRunner(sink, sessions=sessions, registry=registry, reloader=reloader)
+            if reloader is not None:
+                await reloader.start()
             adapter = McpAdapter(snapshot, catalog, runner)
             config = uvicorn.Config(
                 adapter.asgi(snapshot, sink),
@@ -178,6 +191,8 @@ async def serve(snapshot: ConfigSnapshot) -> None:
                         await server.shutdown()
                 finally:
                     try:
+                        if reloader is not None:
+                            await reloader.aclose(deadline)
                         if runner is not None:
                             await runner.aclose(deadline)
                     finally:

@@ -296,6 +296,8 @@ def test_source_parent_rejected_before_any_target_action(tmp_path, monkeypatch, 
         sink = Sink()
         runner = OperationRunner(sink)
         service = transfer.TransferService(SimpleNamespace(require_node=lambda name: None), Sessions(), runner)
+        from inventory_support import StaticRegistry
+        runner.registry = StaticRegistry(SimpleNamespace(require_node=lambda name: None))
         state = transfer.TransferState(direction, protocol)
         remote = '/linked/' + ('deep/' if ancestor == 'higher' else '') + leaf
         req = SimpleNamespace(name='node', local_path=str(source), remote_path=remote,

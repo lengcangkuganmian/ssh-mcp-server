@@ -1,17 +1,19 @@
 """Configured AsyncSSH connections, shared flights, leases and bounded cleanup."""
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import time
 from typing import Coroutine, Any
+from types import MappingProxyType
 
 import asyncssh
 
 from .catalog import Catalog
 from .errors import OperationError, StartupError
 from .known_hosts import Endpoint, HostKeyStore, canonical_public_key
-from .models import Limits, ListNodesInput, OperationContext, ResolvedNode
+from .models import (Limits, OperationContext, ResolvedNode, InventoryCandidate,
+                     InventoryGeneration, OperationBinding)
 from .operations import _settle
 
 
@@ -95,7 +97,7 @@ class _Flight:
     handle: _Handle | None = None
 
 
-@dataclass(repr=False)
+@dataclass(eq=False, repr=False)
 class _Entry:
     node: ResolvedNode
     endpoint: Endpoint
@@ -104,6 +106,30 @@ class _Entry:
     flight: _Flight | None = None
     handle: _Handle | None = None
     retiring: asyncio.Task | None = None
+    revision: int = 0
+    admissions: int = 0
+    draining: bool = False
+    handles: set[_Handle] = field(default_factory=set)
+
+
+@dataclass(frozen=True, repr=False)
+class PreparedInventory:
+    nodes: tuple[tuple[ResolvedNode, Endpoint, Any], ...]
+
+
+@dataclass(frozen=True, repr=False)
+class PoolInstallPlan:
+    entries: dict[str, _Entry]
+    all_entries: dict[int, _Entry]
+    quotas: dict[str, asyncio.BoundedSemaphore]
+    revisions: Any
+    next_revision: int
+
+
+def _connection_identity(node: ResolvedNode) -> tuple:
+    """Compare effective private values without producing/logging signatures."""
+    return (node.host, node.port, node.username, node.password, node.private_key,
+            node.private_key_bytes, node.passphrase, node.encoding)
 
 
 def validate_scp_path(path: str) -> None:
@@ -229,6 +255,10 @@ class SessionManager:
         self._lock = asyncio.Lock()
         self._global = asyncio.BoundedSemaphore(limits.max_concurrent_operations)
         self._entries: dict[str, _Entry] = {}
+        self._all_entries: dict[int, _Entry] = {}
+        self._quotas: dict[str, asyncio.BoundedSemaphore] = {}
+        self._next_revision = 1
+        self._bindings: dict[OperationBinding, tuple[_Entry | None, str | None]] = {}
         self._handles: set[_Handle] = set()
         self._leases: set[AsyncSSHSessionLease] = set()
         self._tasks: set[asyncio.Task] = set()
@@ -250,31 +280,103 @@ class SessionManager:
         task.add_done_callback(done)
         return task
 
+    async def prepare_inventory(self, candidate: InventoryCandidate) -> PreparedInventory:
+        """Perform finite endpoint/key work off-loop, retaining thread ownership."""
+        def prepare() -> PreparedInventory:
+            nodes = []
+            for node in candidate.nodes:
+                try:
+                    endpoint = Endpoint.from_node(node)
+                except Exception:
+                    raise StartupError("CREDENTIALS_INVALID") from None
+                try:
+                    key = (asyncssh.import_private_key(node.private_key_bytes, node.passphrase)
+                           if node.private_key_bytes is not None else None)
+                except Exception:
+                    raise StartupError("KEY_LOAD_FAILED") from None
+                nodes.append((node, endpoint, key))
+            return PreparedInventory(tuple(nodes))
+        result, cancelled = await _settle(asyncio.create_task(asyncio.to_thread(prepare)))
+        if cancelled:
+            raise asyncio.CancelledError
+        return result
+
+    def plan_inventory(self, prepared: PreparedInventory) -> PoolInstallPlan:
+        """Allocate a complete install plan under _lock, without visible mutation."""
+        entries, all_entries, quotas = {}, dict(self._all_entries), dict(self._quotas)
+        next_revision = self._next_revision
+        for node, endpoint, key in prepared.nodes:
+            entry = self._entries.get(node.name)
+            if entry is None or _connection_identity(entry.node) != _connection_identity(node):
+                quota = quotas.get(node.name)
+                if quota is None:
+                    quota = quotas[node.name] = asyncio.BoundedSemaphore(
+                        self._limits.max_operations_per_node)
+                entry = _Entry(node, endpoint, quota, key, revision=next_revision)
+                next_revision += 1
+                all_entries[entry.revision] = entry
+            entries[node.name] = entry
+        return PoolInstallPlan(entries, all_entries, quotas, MappingProxyType(
+            {name: entry.revision for name, entry in entries.items()}), next_revision)
+
+    def install_inventory(self, plan: PoolInstallPlan) -> None:
+        """Install preallocated state synchronously at the publication boundary."""
+        for name, entry in self._entries.items():
+            if plan.entries.get(name) is not entry:
+                entry.draining = True
+        self._entries, self._all_entries = plan.entries, plan.all_entries
+        self._quotas, self._next_revision = plan.quotas, plan.next_revision
+
+    @property
+    def revisions(self):
+        return MappingProxyType({name: entry.revision for name, entry in self._entries.items()})
+
+    def hold_binding(self, generation: InventoryGeneration, name: str | None) -> OperationBinding:
+        """Reserve a revision before any audit/business await; caller holds _lock."""
+        revision = generation.revisions.get(name)
+        entry = self._all_entries.get(revision)
+        node = generation.catalog.require_node(name) if revision is not None else None
+        binding = OperationBinding(generation, node, revision)
+        self._bindings[binding] = (entry, name)
+        if entry is not None:
+            entry.admissions += 1
+        return binding
+
+    async def release_binding(self, binding: OperationBinding) -> None:
+        """Idempotently release admission after all business/audit finalizers."""
+        async with self._lock:
+            owned = self._bindings.pop(binding, None)
+            if owned is not None and owned[0] is not None:
+                owned[0].admissions -= 1
+                self._drain_entry(owned[0])
+
+    def _drain_entry(self, entry: _Entry) -> None:
+        """Called only under _lock; never interrupt a reserved old operation."""
+        if not entry.draining or entry.admissions or entry.flight is not None:
+            return
+        for handle in tuple(entry.handles):
+            if handle.lease_count or handle.pending_claims:
+                return
+        if entry.handle is not None:
+            self._retire(entry, entry.handle, block=True)
+        if not entry.handles and entry.retiring is None:
+            self._all_entries.pop(entry.revision, None)
+            if not any(e.node.name == entry.node.name for e in self._all_entries.values()):
+                self._quotas.pop(entry.node.name, None)
+
+    def drain_inventory(self) -> None:
+        """Schedule owned idle retirement after a complete synchronous commit."""
+        for entry in tuple(self._all_entries.values()):
+            self._drain_entry(entry)
+
     async def start(self) -> None:
         """Normalize endpoints and import only the frozen configuration bytes."""
         if self._started:
             return
-        for public in self._catalog.list_nodes(ListNodesInput()).nodes:
-            node = self._catalog.require_node(public.name)
-            try:
-                endpoint = Endpoint.from_node(node)
-            except Exception:
-                raise StartupError("CREDENTIALS_INVALID") from None
-            entry = _Entry(node, endpoint, asyncio.BoundedSemaphore(
-                self._limits.max_operations_per_node,
-            ))
-            if node.private_key_bytes is not None:
-                task = asyncio.create_task(asyncio.to_thread(
-                    asyncssh.import_private_key, node.private_key_bytes, node.passphrase,
-                ))
-                try:
-                    entry.key, cancelled = await _settle(task)
-                except Exception:
-                    raise StartupError("KEY_LOAD_FAILED") from None
-                if cancelled:
-                    raise asyncio.CancelledError
-            self._entries[node.name] = entry
-        self._started = True
+        prepared = await self.prepare_inventory(InventoryCandidate(self._catalog._nodes, (), ()))
+        async with self._lock:
+            self.install_inventory(self.plan_inventory(prepared))
+            self._started = True
         self._reaper = self._track(self._reap())
 
     def begin_stopping(self, deadline: float | None = None) -> None:
@@ -283,17 +385,20 @@ class SessionManager:
         if self.shutdown_deadline is None and deadline is not None:
             self.shutdown_deadline = deadline
 
-    async def acquire(self, name: str, context: OperationContext) -> AsyncSSHSessionLease:
-        """Acquire Node then global tokens and atomically register a live lease."""
+    async def acquire(self, binding: OperationBinding, context: OperationContext) -> AsyncSSHSessionLease:
+        """Redeem the original reservation; never resolve a mutable current name."""
         if self._stopping:
             raise OperationError("SERVICE_STOPPING")
-        self._catalog.require_node(name)
+        owned = self._bindings.get(binding)
         deadline = context.deadline_monotonic
-        if (not self._started or context.terminal or context.node_name != name
+        if (not self._started or context.terminal or owned is None
+                or context.binding is not binding or owned[1] != context.node_name
                 or deadline is None or not math.isfinite(deadline)):
             raise OperationError("INTERNAL_ERROR")
+        if owned[0] is None:
+            raise OperationError("NODE_NOT_FOUND")
         _check_deadline(deadline)
-        entry = self._entries[name]
+        entry = owned[0]
         node_token = global_token = False
         flight: _Flight | None = None
         lease: AsyncSSHSessionLease | None = None
@@ -404,11 +509,13 @@ class SessionManager:
                     handle = flight.handle
                     if handle is not None and handle.lease_count == 0:
                         cleanup = self._retire(entry, handle, block=True, abort=True)
+            self._drain_entry(entry)
         if cleanup is not None:
             await _joined(cleanup)
             async with self._lock:
                 if entry.flight is flight:
                     entry.flight = None
+                self._drain_entry(entry)
 
     async def _build(self, entry: _Entry, flight: _Flight) -> _Handle:
         observer = None
@@ -460,6 +567,7 @@ class SessionManager:
                             raise OperationError("SSH_CONNECT_FAILED")
                         handle = _Handle(connection, observer, pending_claims=flight.waiters)
                         self._handles.add(handle)
+                        entry.handles.add(handle)
                         flight.handle = entry.handle = handle
                         published = True
                         return handle
@@ -482,6 +590,7 @@ class SessionManager:
                 async with self._lock:
                     if entry.flight is flight and not flight.abandoned:
                         entry.flight = None
+                    self._drain_entry(entry)
 
     async def _release(self, lease: AsyncSSHSessionLease, *, abandon: bool = False) -> None:
         closing = None
@@ -498,6 +607,7 @@ class SessionManager:
                     closing = self._retire(lease._entry, handle, block=True, abort=True)
             self._global.release()
             lease._entry.quota.release()
+            self._drain_entry(lease._entry)
         if closing is not None:
             await _joined(closing)
 
@@ -516,6 +626,8 @@ class SessionManager:
                     self._handles.discard(handle)
                     if entry.retiring is asyncio.current_task():
                         entry.retiring = None
+                    entry.handles.discard(handle)
+                    self._drain_entry(entry)
         handle.close_task = self._track(close())
         if block:
             entry.retiring = handle.close_task
@@ -552,9 +664,10 @@ class SessionManager:
         async with self._lock:
             if self._closing:
                 return
-            for entry in self._entries.values():
+            for entry in tuple(self._all_entries.values()):
                 handle = entry.handle
                 if (handle is not None and entry.flight is None
+                        and not (entry.draining and entry.admissions)
                         and handle.lease_count == 0 and handle.pending_claims == 0
                         and handle.idle_since is not None
                         and now - handle.idle_since >= self._limits.idle_connection_s):
@@ -581,7 +694,7 @@ class SessionManager:
         if self._reaper is not None:
             self._reaper.cancel()
         async with self._lock:
-            for entry in self._entries.values():
+            for entry in tuple(self._all_entries.values()):
                 if (entry.flight is not None and not entry.flight.task.done()
                         and not entry.flight.abandoned):
                     entry.flight.abandoned = True
@@ -597,7 +710,7 @@ class SessionManager:
             if pending:
                 for handle in tuple(self._handles):
                     handle.connection.abort()
-                for entry in self._entries.values():
+                for entry in tuple(self._all_entries.values()):
                     flight = entry.flight
                     if flight and flight.observer and flight.observer.connection:
                         flight.observer.connection.abort()
@@ -606,5 +719,10 @@ class SessionManager:
         for lease in tuple(self._leases):
             await self._release(lease)
         self._handles.clear()
-        for entry in self._entries.values():
+        for entry in self._all_entries.values():
             entry.flight = entry.handle = entry.retiring = None
+            entry.handles.clear()
+            entry.admissions = 0
+        self._bindings.clear()
+        self._all_entries.clear()
+        self._quotas.clear()

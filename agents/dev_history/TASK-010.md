@@ -30,3 +30,27 @@
 - 主 agent 将任务状态更新为开发中；fixer 按设计实施代码、测试、示例和用户文档。
 - 允许任务内定向自测、全量回归和 uv build --offline；测试日志、临时根和中间脚本置于会话 scratch，不提交、不修改流程文件或总体设计。
 - 实施后独立 test-runner 执行验证，再进行一次只读审查；只修复具体在范围内缺陷，不循环扩展审查。
+
+## 2026-11-11 — 实施自测完成，独立验证开始
+
+- 执行者：fixer-gccode-61sol-high；未提交，未修改流程文件。新增 inventory.py、reload.py、inventory_watch.py、双文件 inventory 示例及六个测试/支持文件；配置、模型、pool、runner、commands/transfer/MCP、audit、app 等按设计接线，README/compatibility 已更新。
+- 完整候选共享严格解析；generation/admission 原子绑定、revision entries 与跨代同名 quota、旧目标清理、新旧秘密并集及 audit barrier、原生事件/重扫/重建/退出均已实施。
+- 内部调整：保留 _entries[name] 当前映射、另有 _all_entries[revision]；秘密扩展状态在 audit barrier 内构造；Windows stat/fstat ctime 分别前后比较以适配 CPython3.14 真实差异。均不改变设计语义。
+- fixer 最终自测：1351 项，1344 passed、7 skipped、0 failed，66.93s、无 warnings，退出0；保留基线1198项，新增153项。uv build --offline、git diff --check 均退出0；两个产物包含三个新增模块。
+- Windows NTFS 真实目录事件、原子替换、父目录移走/重建和独立子进程30轮 start/close、空闲/写入停止通过；正常 handles/event 清空、热身后句柄数无增长、无新增等待线程、pending保留表为空。
+- 跳过：原Linux PTY两项、POSIX flock一项；新增POSIX配置路径一项、Linux原生事件/资源子进程/controller恢复三项。Linux无实测，不将标准2双平台可靠性记为通过，按标准7记录降级。
+- 未测：真实ACL撤销、kernel overflow、网络共享、外部SSH；取消永久不完成仅替身验证边界。合法中间JSON/秘密并集增长/永久IO限制保留。
+- 一次定向PIPE helper异常退出1，未复现；随后12 passed/2 skipped及最终全量通过，根因未明，保留风险，不隐藏或改skip。
+- 自测证据：scratch/task010-full-final.log/.err/.xml、task010-build.log；主agent未运行业务测试。
+- 独立test-runner已启动全量、离线构建、diff检查及双产物隔离安装smoke；待独立结果后提交实施并进行一次代码审查。
+
+## 2026-11-11 — 独立全量验证完成，实施提交
+
+- 独立test-runner：1351项，1344 passed、0 failed/errors、7 skipped、无报告warning，pytest68.42s、外层69.71s，退出0；180s watchdog未触发。
+- scratch导出基线仅收集核对：1198旧节点全部保留，新增153；旧307个测试函数均保留。旧断言有必要接口适配，不将节点保留等同断言未改。
+- uv build --offline与git diff --check均退出0；两个产物包含新模块，sdist重建wheel与原wheel SHA256一致。
+- Windows真实原生事件、禁用周期兜底窗口中的实际触发、父目录重建、独立子进程30轮正常取消/资源回收通过；PIPE helper本轮12 passed/2 skipped，既往间歇异常未重现但不宣称根因消除。
+- artifact verifier强制offline时wheel-sync失败：隔离HOME的缓存中缺annotated-types==0.8.0；安装后入口/HTTP尚未执行，不能记smoke通过。安排显式复用本机已有uv缓存再验证，保持离线，不改项目或依赖。
+- 七标准逐项已由test-runner提供实际节点映射；Linux真实POSIX/inotify/资源/恢复仍无证据，标准2仅Windows已验证，按标准7明确降级。ACL/kernel overflow仅注入不是真实验证。
+- 独立证据：scratch/task010-independent-full.xml/.stdout.log/.stderr.log/.result.json、node-retention.json、package-members.json、build/diff日志及smoke.result.json。
+- 进入一次只读代码审查，重点发布原子性、binding释放、pool代际/清理、监视取消与降级；不重启广泛审查循环。

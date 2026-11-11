@@ -332,6 +332,7 @@ def test_L2_E2_reverse_cleanup_keeps_safe_logging_until_state_unlock(load, monke
         async def aclose(self):
             events.append("audit.close")
     class Sessions:
+        revisions = {}
         def __init__(self, *args):
             pass
         async def start(self):

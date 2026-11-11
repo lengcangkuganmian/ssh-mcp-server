@@ -17,6 +17,7 @@ from ssh_mcp_server.errors import OperationError
 from ssh_mcp_server.known_hosts import Endpoint, HostKeyStore, canonical_public_key
 from ssh_mcp_server.models import OperationContext
 from ssh_mcp_server.ssh import SessionManager
+from inventory_support import install_test_bindings
 
 pytestmark = pytest.mark.ssh_integration
 
@@ -46,6 +47,7 @@ async def manager_for(snapshot, path=None):
     await store.start()
     try:
         await manager.start()
+        install_test_bindings(manager)
         yield manager, store
     finally:
         await manager.aclose(time.monotonic() + 0.2)
@@ -383,7 +385,8 @@ def test_E1_real_runner_auth_failure_has_safe_result_audit_and_logs(ssh_service,
     async def scenario():
         from ssh_mcp_server.app import _safe_logging
         from ssh_mcp_server.audit import JsonlAuditSink, Redactor
-        from ssh_mcp_server.operations import OperationRunner, OperationOutcome
+        from ssh_mcp_server.operations import OperationOutcome
+        from inventory_support import BindingRunner as OperationRunner
         import logging
         async with ssh_service() as server:
             snapshot = configuration(load, server.port, password="TEST_ONLY_BAD_PASSWORD")
@@ -454,7 +457,7 @@ def test_L2_cancel_during_real_commit_keeps_transaction_and_cleanup_owned(ssh_se
 
 def test_command_real_exec_raw_eof_dual_stream_and_reuse(ssh_service, load):
     from ssh_mcp_server.commands import CommandService, CommandState
-    from ssh_mcp_server.operations import OperationRunner
+    from inventory_support import BindingRunner as OperationRunner
     from ssh_mcp_server.policy import CompiledCommandPolicy
     from test_commands import Sink
 
@@ -532,7 +535,7 @@ def test_command_real_http_to_ssh_and_audit(ssh_service, http_service):
 @pytest.mark.parametrize("mode", ["limit", "timeout", "cancel", "read_error", "disconnect"])
 def test_command_real_failure_reuse_or_rebuild(ssh_service, load, monkeypatch, mode):
     from ssh_mcp_server.commands import CommandService, CommandState
-    from ssh_mcp_server.operations import OperationRunner
+    from inventory_support import BindingRunner as OperationRunner
     from ssh_mcp_server.policy import CompiledCommandPolicy
     from test_commands import Sink
 

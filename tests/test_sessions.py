@@ -17,7 +17,8 @@ from ssh_mcp_server.catalog import Catalog
 from ssh_mcp_server.errors import OperationError
 from ssh_mcp_server.known_hosts import Endpoint, HostKeyPin, canonical_public_key
 from ssh_mcp_server.models import OperationContext
-from ssh_mcp_server.operations import OperationRunner, OperationOutcome
+from ssh_mcp_server.operations import OperationOutcome
+from inventory_support import BindingRunner as OperationRunner, install_test_bindings
 
 pytestmark = pytest.mark.async_runtime
 
@@ -131,6 +132,7 @@ async def setup(load, monkeypatch, *, names=("node",), aliases=False, global_slo
     monkeypatch.setattr(asyncssh, "connect", connector)
     manager = ssh.SessionManager(Catalog(snapshot.nodes), store, limits)
     await manager.start()
+    install_test_bindings(manager)
     try:
         yield SimpleNamespace(manager=manager, store=store, connector=connector, snapshot=snapshot)
     finally:
@@ -492,7 +494,7 @@ def test_context_contract_precedence_and_unknown_name(load, monkeypatch):
     async def scenario():
         async with setup(load, monkeypatch) as s:
             with pytest.raises(OperationError, match="NODE_NOT_FOUND"):
-                await s.manager.acquire("missing", context())
+                await s.manager.acquire("missing", context("missing"))
             for ctx in [context("other"), replace(context(), terminal=True),
                         replace(context(), deadline_monotonic=None)]:
                 with pytest.raises(OperationError, match="INTERNAL_ERROR"):

@@ -23,43 +23,5 @@
     "backup_count": 5,
     "redact_patterns": []
   },
-  "groups": [
-    {
-      "name": "example-linux",
-      "defaults": {
-        "host": "linux.example.invalid",
-        "port": 22,
-        "username": "EXAMPLE_USER",
-        "private_key": "./secrets/EXAMPLE_KEY",
-        "passphrase": {"env": "EXAMPLE_KEY_PASSPHRASE"},
-        "tags": ["example", "linux"],
-        "description": "REPLACE_ME_DESCRIPTION",
-        "os_type": "linux",
-        "encoding": "utf-8"
-      },
-      "nodes": [
-        {"name": "example-key-node"},
-        {
-          "name": "example-password-node",
-          "host": "password.example.invalid",
-          "private_key": null,
-          "passphrase": null,
-          "password": {"env": "EXAMPLE_NODE_PASSWORD"},
-          "tags": [],
-          "description": ""
-        }
-      ]
-    },
-    {
-      "name": "example-windows",
-      "defaults": {
-        "host": "windows.example.invalid",
-        "username": "EXAMPLE_USER",
-        "password": {"value": "REPLACE_ME_EXAMPLE_PASSWORD"},
-        "os_type": "windows",
-        "encoding": "gbk"
-      },
-      "nodes": [{"name": "example-windows-node"}]
-    }
-  ]
+  "inventory_file": "./config.inventory.json"
 }

@@ -6,7 +6,11 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Generic, Literal, TypeVar
+from collections.abc import Mapping
+from typing import Generic, Literal, TypeVar, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .catalog import Catalog
 from uuid import UUID
 
 from pydantic import (
@@ -86,6 +90,62 @@ class ResolvedNode:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class InventorySource:
+    """Startup-fixed lexical source and private-key path base."""
+
+    path: Path
+    base_dir: Path
+    mode: Literal["split", "legacy"]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class InventoryBootstrap:
+    """Independent environment snapshot and digest of the parsed bytes."""
+
+    source: InventorySource
+    environment: Mapping[str, str]
+    group_names: tuple[str, ...]
+    known_secrets: tuple[str, ...]
+    source_digest: bytes
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class InventoryCandidate:
+    """Fully validated inventory, without mutable input models."""
+
+    nodes: tuple[ResolvedNode, ...]
+    group_names: tuple[str, ...]
+    known_secrets: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class InventoryGeneration:
+    """One immutable ordered catalog and its opaque connection revisions."""
+
+    number: int
+    catalog: "Catalog"
+    revisions: Mapping[str, int]
+    group_names: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class OperationBinding:
+    """Identity token; release/ownership state belongs to SessionManager."""
+
+    generation: InventoryGeneration
+    node: ResolvedNode | None
+    revision: int | None
+
+    def require_node(self, name: str) -> ResolvedNode:
+        """Resolve only within the admitted generation, including not-found."""
+        from .errors import OperationError
+        node = self.generation.catalog.require_node(name)
+        if self.node is not node:
+            raise OperationError("INTERNAL_ERROR")
+        return node
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class ConfigSnapshot:
     """Atomic startup result."""
 
@@ -97,6 +157,7 @@ class ConfigSnapshot:
     nodes: tuple[ResolvedNode, ...]
     bearer_token: str = field(repr=False)
     known_secrets: tuple[str, ...] = field(repr=False)
+    inventory_bootstrap: InventoryBootstrap | None = field(default=None, repr=False)
 
 
 class StrictModel(BaseModel):
@@ -317,6 +378,7 @@ class OperationContext:
     operation: str
     cleanup: AsyncExitStack
     terminal: bool = False
+    binding: OperationBinding | None = field(default=None, repr=False)
 
     def remaining_s(self, now: float | None = None) -> float | None:
         """Return remaining budget, or None for an unbounded operation."""
@@ -365,4 +427,19 @@ class SecurityRecord:
     recorded_at: str
 
 
-AuditRecord = OperationRecord | ServiceRecord | SecurityRecord
+@dataclass(frozen=True, slots=True)
+class ReloadRecord:
+    """Inventory diagnostics contain counts and safe categories only."""
+
+    recorded_at: str
+    result: Literal["published", "rejected", "watch_degraded", "watch_recovered"]
+    old_generation: int
+    new_generation: int
+    node_count: int
+    group_count: int
+    error_code: str | None = None
+    location: tuple[str | int, ...] = ()
+    event: Literal["inventory_reload"] = "inventory_reload"
+
+
+AuditRecord = OperationRecord | ServiceRecord | SecurityRecord | ReloadRecord

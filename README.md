@@ -9,12 +9,13 @@
 ```powershell
 uv sync --locked --python 3.14
 Copy-Item .\config.example.json .\config.json
+Copy-Item .\config.inventory.example.json .\config.inventory.json
 Copy-Item .\.env.example .\.env
 ```
 
 编辑 `.env`，将 `SSH_MCP_BEARER_TOKEN` 替换为自己生成的非空服务 Token。Token 只能包含 ASCII 字母、数字、`.`、`_`、`~`、`+`、`/`、`-`，末尾可带 `=`；不要包含空白。
 
-编辑 `config.json`：替换或删除示例中的占位节点后才能启动。只想先验证 MCP 接入时，可将整个文件改为下面的空节点目录；这仍需要 Token：
+编辑 `config.inventory.json`：替换或删除占位节点后才能启动。只想先验证 MCP 接入时，将 inventory 文件改为下面的空目录，保留 service 文件 `config.json` 中的 `inventory_file`；这仍需要 Token：
 
 ```json
 {"groups": []}
@@ -26,13 +27,13 @@ Copy-Item .\.env.example .\.env
 uv run --locked ssh-mcp-server --config .\config.json
 ```
 
-默认地址为 `http://127.0.0.1:8765/mcp`；保持窗口运行，按 Ctrl+C 停止。启动和节点查询不会主动连接 SSH 目标。配置、凭据或 Token 变更后需重启服务。
+默认地址为 `http://127.0.0.1:8765/mcp`；保持窗口运行，按 Ctrl+C 停止。启动和节点查询不会主动连接 SSH 目标。Node/Group inventory 可自动更新；service、Token、`.env` 和进程环境变更须重启。Windows 原生监视的验证范围及 Linux 未验证降级见下文和兼容性记录，不能据此宣称双平台自动监视已满足。
 
 ## 修改配置
 
-`config.example.json` 是结构示例，不是可直接使用的目标：主机、账号、密码都是占位值，`./secrets/EXAMPLE_KEY` 也不存在。替换或删除相关节点及其继承的默认配置；保留不存在的私钥路径会导致启动失败。实际试用需要可访问的 SSH 主机和有效凭据。
+`config.example.json` 是固定 service 样例；`config.inventory.example.json` 是仅包含 `groups` 的 inventory 样例。节点的主机、账号、密码都是占位值，`./secrets/EXAMPLE_KEY` 不存在；替换或删除相关节点及继承 defaults，否则启动会失败。实际操作需要可访问的 SSH 目标和有效凭据。
 
-例如，可将 `config.json` 替换为一个密码认证节点（主机和账号必须替换）：
+例如，可将 `config.inventory.json` 替换为一个密码认证节点（主机和账号必须替换）：
 
 ```json
 {
@@ -51,16 +52,17 @@ uv run --locked ssh-mcp-server --config .\config.json
 }
 ```
 
-在 `.env` 中将 `EXAMPLE_NODE_PASSWORD` 替换为该节点的真实 SSH 密码，Token 与节点密码是不同的秘密。原示例也通过 `.env` 中的 `EXAMPLE_KEY_PASSPHRASE` 引用私钥口令，并包含一个直接写在 JSON 中的占位密码；请替换或删除这些示例值，避免将真实秘密写进受版本控制的文件。使用私钥时，`private_key` 必须指向可读取的真实私钥，若加密则需提供对应 `passphrase`。相对私钥路径以配置文件所在目录为基准。
+在 `.env` 中将 `EXAMPLE_NODE_PASSWORD` 替换为该节点的真实 SSH 密码，Token 与节点密码是不同的秘密。原示例通过 `EXAMPLE_KEY_PASSPHRASE` 引用私钥口令，并包含 JSON 占位密码；替换或删除这些值，不要将真实秘密提交到仓库。私钥必须可读取且可用对应口令解密；相对私钥路径以 **inventory 文件目录**为基准（legacy 为旧单文件目录）。新环境引用必须已存在于启动快照，否则拒绝候选。
 
 按实际目标选择 `encoding`；`os_type` 只是元数据，不选择远端 shell。配置采用 UTF-8 JSON，字段严格校验；节点名称须全局唯一。进程环境变量优先于 `.env`，即使进程中的值为空也会覆盖文件中的值。
 
 ### 全局配置参考
 
-JSON 根对象必须包含 `groups`，其他节可省略并使用以下默认值；不接受未知字段或显式 `null` 节。配置文件须为无 BOM 的 UTF-8 JSON。
+service 根对象必须恰选 `inventory_file` 或旧格式 `groups`，同时存在或都没有均拒绝；其余 service 节可省略并使用下列默认值。不接受未知字段或显式 `null` 节；两个文件均须为无 BOM 的严格 UTF-8 JSON。split inventory 根对象**仅接受 `groups`**，不能放服务节、顶层 defaults 或独立 nodes。允许空组和 `groups: []`。
 
 | 节 | 字段及默认值 | 说明 |
 | --- | --- | --- |
+| `inventory_file` | 无默认值，如 `"./config.inventory.json"` | 推荐 split 来源；相对于 service 文件目录，启动固定路径 |
 | `http` | `host: "127.0.0.1"`、`port: 8765`、`allowed_origins: []` | 监听地址、端口和允许的 Origin |
 | `state` | `known_hosts: "./runtime/known_hosts"` | TOFU 主机公钥状态路径 |
 | `limits` | `connect_timeout_s: 15`、`command_timeout_s: 60`、`transfer_timeout_s: 300` | 连接、命令和传输时限，单位秒 |
@@ -105,11 +107,11 @@ JSON 根对象必须包含 `groups`，其他节可省略并使用以下默认值
 }
 ```
 
-在 `.env` 中设置实际的 `EXAMPLE_KEY_PASSPHRASE`。密码和口令的秘密对象必须恰好选择一种来源：`{"env":"EXAMPLE_NODE_PASSWORD"}` 从环境读取，或 `{"value":"YOUR_LOCAL_SECRET"}` 使用配置中的字面值；不要将实际秘密提交到仓库。引用变量必须存在且非空，即使该声明被节点覆盖也须有效。服务 Token 只能来自环境或 `.env`，不能写入 JSON。私钥在启动时读取并验证，不会交互询问口令。
+在 `.env` 中设置实际的 `EXAMPLE_KEY_PASSPHRASE`。秘密对象须恰选 `{"env":"EXAMPLE_NODE_PASSWORD"}` 或 `{"value":"YOUR_LOCAL_SECRET"}`；引用必须在启动快照存在且非空，即使声明被节点覆盖也须有效。Token 只能来自启动环境/`.env`，不写入 JSON。私钥在启动和有效候选验证时读取、导入，之后建连只用冻结 bytes，不会交互询问口令。
 
 ### 路径和命令策略
 
-`--config` 默认 `./config.json`，`--env-file` 默认 `./.env`，两者的相对路径均相对于**启动时的工作目录**，不会向父目录搜索。默认 `.env` 缺失时可只使用进程环境；显式指定的环境文件缺失会报错。`private_key`、`state.known_hosts` 和 `logging.path` 的相对路径则以 JSON 配置文件所在目录为基准。状态目录必须可创建和写入，包含 file 的模式还要求日志目录可写；默认运行状态保存在配置目录下的 `runtime/`。
+`--config` 默认 `./config.json`、`--env-file` 默认 `./.env`，相对路径均以**启动 CWD**为基准，不向父目录搜索；默认 `.env` 可缺失，显式指定则不可缺失。`inventory_file`、`state.known_hosts`、`logging.path` 相对于 **service 文件目录**；私钥相对于 **inventory 文件目录**。路径不扩展 `~`、环境占位符或 glob；split 路径启动后固定为绝对词法入口，每次重新打开而非缓存 inode/文件句柄。legacy 首次 resolve 后监视实际文件，改 symlink 别名指向须重启。console 不访问未选用的日志路径。状态目录须可创建/写入，file/both 还要求日志目录可写；默认状态在 service 目录的 `runtime/`。此任务不扩展传输 `local_path` 的 Windows 绝对路径契约。
 
 `filter` 的 `mode` 为 `blacklist` 或 `whitelist`。黑名单用正则 `search` 匹配完整命令中的任意位置，命中即拒绝；白名单用 `fullmatch` 匹配整个命令，至少命中一条才允许。空黑名单允许所有命令，空白名单拒绝所有命令。两组表达式都会在启动时检查，示例为配置根对象中的一个节：
 
@@ -118,6 +120,21 @@ JSON 根对象必须包含 `groups`，其他节可省略并使用以下默认值
 ```
 
 这段示例只允许完整命令 `pwd` 或 `whoami`，不是安全沙箱；实际规则必须适配远端 shell 和自身安全策略。
+
+### Inventory 自动更新、迁移与降级边界
+
+- Windows 使用父目录 `ReadDirectoryChangesW`（OVERLAPPED 非阻塞通知）；Linux 实现非阻塞 inotify。通知只表示目标可能变化，唯一 worker 重新读目标；0.2 秒去抖（最长 1 秒）、相隔至少 0.5 秒的相等 bytes、完整离线校验后原子发布不可变 generation。每 2 秒内容重扫兜底，mtime/大小相同也比较内容；无效 JSON、重复键、非法继承/认证/encoding/私钥或暂时缺失不部分应用，继续旧代。
+- 注册监视后立即重扫，防止启动间隙丢变更；父目录身份改变时暂停发布、最多 10 秒有限重建，成功后重新稳定采样。后端不能初始化、任务异常或恢复失败时，记录固定 `WATCH_UNAVAILABLE` / `WATCH_DEGRADED` 并**静态保留最后有效版本，修复后重启**，不以永久纯轮询掩盖原生失败；没有 CLI、信号、IPC、HTTP/MCP 手动 reload 入口。
+- 在健康本地文件系统及有限 IO 下，事件触发目标为稳定内容后约 2 秒加校验时间，丢通知兜底约 4 秒加校验时间；不是硬实时 SLA。推荐同目录临时文件写完并关闭，再原子 replace 目标。两个相等且合法的中间 JSON 无法保证不是最终版本，不承诺编辑事务。网络共享、恶意父级链接替换及永久内核 IO 不在保证内。
+- 新入场操作只用完整旧/新代；入场发生在 started 审计前，等待审计、传输锁、额度或连接的旧操作仍使用旧目标/凭据/编码。metadata 变更复用健康连接；连接字段变更/删除排空旧 revision，跨代同名共享额度。坏连接的传输清理仅重连原目标，无法清理时 best-effort/partial，不访问同名新目标，不重放 payload、commit 或命令。
+- 服务字段（HTTP、Token/Origin、limits/filter、state/known_hosts、logging）只启动加载。split 运行期从不重开 service；legacy 必须读同一物理 JSON，但只校验/应用 groups，已知服务节即使类型改坏也不生效或重置默认；严格 JSON、重复键及未知根字段仍拒绝，新增 inventory_file/切换模式须重启。
+- `.env` 与进程环境在启动时独立复制、保持既有大写键匹配和进程空值覆盖语义；后续文件监视不采纳环境变化。已接受的同字节内容不会再次导入私钥；仅改 key 文件或 touch inventory 不轮换 key，请修改 inventory 到新引用/内容。此前 key/read 失败的未接受候选约每 5 秒重试；确定性非法内容按内容去重，同类重复诊断至多每 60 秒一条。
+- 成功候选的新秘密在发布前经整条审计记录 barrier 加入脱敏；Bearer 和所有历代秘密保留至退出，被覆盖声明、key 路径及可解码 key 正文也保留。不能追溯脱敏发布前已写记录，也不能预知未来未成功配置的秘密。秘密并集随轮换增长，受控重启可回收；不要将日志脱敏误认为命令真实输出会改写。reload 不读写/删除 trust pins，后续真实握手仍按端点执行既有 TOFU。
+- 退出先封闭 admission/发布门、取消原生通知并观察完成、join worker，再结算操作/SSH/审计和 trust 锁。Windows `CancelIoEx` 仅是请求；若共享 deadline 内仍未完成，明确 `WATCH_SHUTDOWN_INCOMPLETE`，保留内核仍引用的 buffer/OVERLAPPED/handles 至进程退出，**不是无泄漏成功**。有限本地/审计线程 IO 须接管 join，可能超过 grace；永久 IO 仍需外部进程管理器结束。
+
+**兼容迁移（停服进行一次）：**备份旧 JSON；只将 `groups` 移到 `config.inventory.json`，在原文件添加 `"inventory_file":"./config.inventory.json"` 并删除 groups，然后重启。inventory 移目录时重写相对私钥路径，保持目标不变；state/logging 仍留 service。**不要为迁移复制、移动、删除 known_hosts 或其锁。** 旧单文件可直接继续使用，无自动迁移器。
+
+**标准 7：当前只提供本次实际验证的 Windows 本地原生监视保证；Linux inotify/核心尚无真实 Linux runner 证据，Linux 运维保证仅为修改后重启生效，不宣称双平台自动热重载已满足。** 实现存在不等于可靠性已验证；原生权限、网络文件系统、真实内核 overflow 等未测项见 [兼容性记录](docs/compatibility.md)。
 
 ## 接入 MCP
 
@@ -177,7 +194,7 @@ result = await session.call_tool("list_nodes", {})   # 显式空筛选对象
 ### 首次试用验证
 
 1. 按快速开始使用空 `groups` 启动，在另一个窗口运行上面的示例客户端，确认 `ok` 为 `true` 且 `data.nodes` 为空。
-2. 停止服务，配置真实节点及凭据后重启。用 MCP 客户端无参数或 `{}` 调用 `list_nodes`，检查 `ok=true`，从 `data.nodes` 选择一个返回的 `name` 替换下例的 `my-node`；空列表时先检查配置，不执行操作。此时仍未验证 SSH 连接。
+2. 配置真实 inventory 节点；已验证的 Windows 本地原生监视会自动采纳（修改启动环境/服务字段仍重启，未验证平台按重启保证）。用 MCP 客户端无参数或 `{}` 调用 `list_nodes`，检查 `ok=true`，从返回列表选择 `name` 替换下例的 `my-node`；空列表先检查配置，不执行操作。此时仍未验证 SSH 连接。
 3. 在授权的测试目标调用 `execute_command`，例如 `{"name":"my-node","command":"pwd"}`，确认 `ok`、退出码和输出；Windows 或其他 shell 请改用其无害命令。
 4. 在服务主机上创建独立的临时目录和测试文件，生成可直接用于 MCP 客户端的参数。将 `$remote` 的 `/tmp` 替换成目标上已存在、可写且授权的测试目录，远端路径映射须按目标确认：
 
@@ -212,7 +229,7 @@ Get-FileHash -Algorithm SHA256 $source, $download | Format-Table Path, Hash
 
 示例节：`"logging": {"destination":"console"}`。console 下 path/max_bytes/backup_count 仍严格校验，但不检查未使用文件的可写性；`state.known_hosts` 和独占锁仍是独立必需资源，仍可能创建状态目录和锁文件。轮转仅用于 file/both，单条超大事件整体写入，`backup_count: 0` 不保留备份。
 
-审计 stdout 只含固定的 `service_started`、操作 `started`/`finished`、`http_auth_rejected`/`http_origin_rejected` 事件；运行诊断走 stderr，第三方日志仅保留固定安全提示。不要合并 `2>&1`，否则不再是纯审计 JSONL。命令 stdout/stderr 和文件内容不进入审计。各目的地共用字段白名单、启动期已知 Token/密码/passphrase/私钥路径和 UTF-8 私钥文本及正文行脱敏，以及 `redact_patterns`；无法识别任意未知秘密片段或编码、转义等变形，公开节点元数据仍应由管理员保证安全。
+审计 stdout 只含固定的 `service_started`、操作 `started`/`finished`、`http_auth_rejected`/`http_origin_rejected` 和 `inventory_reload` 事件；后者只含 published/rejected/watch_degraded/watch_recovered、generation 编号、节点/组计数与安全错误类别/位置，不含 inventory 路径、host、digest 或凭据。运行诊断走 stderr，第三方日志仅保留固定安全提示。不要合并 `2>&1`，否则不再是纯审计 JSONL。命令 stdout/stderr 和文件内容不进入审计。各目的地共用字段白名单、启动及成功历代 inventory 已知秘密的单调并集与固定 `redact_patterns`；无法识别任意未知秘密片段或编码/转义变形，公开元数据仍应由管理员保证安全。
 
 建议使用 UTF-8 终端和 UTF-8 重定向。PowerShell 启动示例（先在配置选择 console/both）：
 

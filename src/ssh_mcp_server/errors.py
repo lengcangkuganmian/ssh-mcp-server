@@ -44,6 +44,10 @@ _MESSAGES = {
     "KEY_LOAD_FAILED": "私钥文件或解密凭据无效。",
     "ENCODING_INVALID": "必须使用有效的文本编码。",
     "REGEX_INVALID": "正则表达式无效。",
+    "INVENTORY_UNSTABLE": "配置内容尚未稳定。",
+    "WATCH_UNAVAILABLE": "目录监视不可用；修复后重启。",
+    "WATCH_DEGRADED": "目录监视已停用；修复后重启。",
+    "WATCH_SHUTDOWN_INCOMPLETE": "目录通知取消未完成；需结束进程回收。",
     "STARTUP_INTERNAL": "内部启动失败。",
     "INVALID_ARGUMENT": "工具参数无效。",
     "NODE_NOT_FOUND": "指定节点不存在。",
@@ -77,7 +81,7 @@ _FIELDS = frozenset(
     "max_concurrent_operations max_operations_per_node mode blacklist "
     "whitelist path max_bytes backup_count redact_patterns name defaults "
     "nodes username password private_key passphrase tags description "
-    "os_type encoding value env config env_file token destination".split()
+    "os_type encoding value env config env_file token destination inventory_file".split()
 )
 PUBLIC_CODES = frozenset(get_args(ErrorCode))
 

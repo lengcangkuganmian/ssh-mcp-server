@@ -1,17 +1,24 @@
 """Immutable public catalog projection and exact filtering."""
 
+from dataclasses import dataclass
+from types import MappingProxyType
+from collections.abc import Mapping
 from ssh_mcp_server.errors import OperationError
 from ssh_mcp_server.models import (
     ListNodesData, ListNodesInput, PublicNode, ResolvedNode,
 )
 
 
+@dataclass(frozen=True, slots=True, init=False, repr=False)
 class Catalog:
     """Keep configuration order while isolating connection-only fields."""
 
+    _nodes: tuple[ResolvedNode, ...]
+    _by_name: Mapping[str, ResolvedNode]
+
     def __init__(self, nodes: tuple[ResolvedNode, ...]) -> None:
-        self._nodes = nodes
-        self._by_name = {node.name: node for node in nodes}
+        object.__setattr__(self, "_nodes", tuple(nodes))
+        object.__setattr__(self, "_by_name", MappingProxyType({node.name: node for node in nodes}))
 
     def list_nodes(self, query: ListNodesInput) -> ListNodesData:
         """Return the ordered intersection of exact filters and ALL tags."""

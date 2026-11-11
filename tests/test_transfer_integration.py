@@ -7,7 +7,7 @@ import asyncssh
 import pytest
 
 from ssh_mcp_server.catalog import Catalog
-from ssh_mcp_server.operations import OperationRunner
+from inventory_support import BindingRunner as OperationRunner
 from ssh_mcp_server.transfer import TransferService, TransferState
 from test_operations import Sink
 from test_ssh_integration import configuration, manager_for

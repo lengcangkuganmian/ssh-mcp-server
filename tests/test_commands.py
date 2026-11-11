@@ -6,7 +6,8 @@ from dataclasses import replace
 import pytest
 
 from ssh_mcp_server.catalog import Catalog
-from ssh_mcp_server.commands import CommandService, CommandState
+from ssh_mcp_server.commands import CommandState
+from inventory_support import BoundCommandService as CommandService
 from ssh_mcp_server.errors import StartupError
 from ssh_mcp_server.models import FilterPolicy
 from ssh_mcp_server.operations import OperationRunner

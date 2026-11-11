@@ -1,6 +1,7 @@
 """One safe JSONL projection, serialized delivery and fail-closed health."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 import json
 import os
@@ -14,7 +15,7 @@ import anyio
 
 from ssh_mcp_server.errors import PUBLIC_CODES, safe_diagnostic
 from ssh_mcp_server.models import (
-    AuditRecord, OperationRecord, SecurityRecord, ServiceRecord,
+    AuditRecord, OperationRecord, SecurityRecord, ServiceRecord, ReloadRecord,
 )
 
 _INPUT_KEYS = frozenset({
@@ -38,6 +39,15 @@ class Redactor:
             key=lambda value: (-len(value), value),
         ))
         self._patterns = tuple(re.compile(pattern) for pattern in patterns)
+
+    def prepare_extension(self, secrets: tuple[str, ...]) -> tuple[str, ...]:
+        """Build a monotonic state before entering the publication barrier."""
+        return tuple(sorted(set(self._secrets) | {s for s in secrets if s},
+                            key=lambda value: (-len(value), value)))
+
+    def install_extension(self, state: tuple[str, ...]) -> None:
+        """Install only under the sink's complete-record publication barrier."""
+        self._secrets = state
 
     def redact(self, text: str) -> str:
         """Never expose generated markers to subsequent replacement rules."""
@@ -121,6 +131,12 @@ class JsonlAuditSink:
                 raise asyncio.CancelledError
             await anyio.lowlevel.checkpoint_if_cancelled()
 
+    @asynccontextmanager
+    async def redaction_barrier(self):
+        """Serialize publication with whole-record projection and delivery."""
+        async with self._async_lock:
+            yield
+
     async def aclose(self) -> None:
         """Wait for writes; never close or flush borrowed stdout on shutdown."""
         async with self._async_lock:
@@ -128,7 +144,7 @@ class JsonlAuditSink:
 
     def _sanitize(self, record: AuditRecord) -> dict[str, object]:
         """Construct an explicit projection; never copy arbitrary dataclass data."""
-        if type(record) not in (OperationRecord, ServiceRecord, SecurityRecord):
+        if type(record) not in (OperationRecord, ServiceRecord, SecurityRecord, ReloadRecord):
             raise ValueError("invalid audit record")
         if type(record.recorded_at) is not str:
             raise ValueError("invalid audit timestamp")
@@ -164,6 +180,19 @@ class JsonlAuditSink:
                 if value is not None and type(value) is not bool:
                     raise ValueError("invalid audit flag")
                 raw[key] = value
+        elif type(record) is ReloadRecord:
+            from .errors import StartupError
+            if (record.event != "inventory_reload" or record.result not in {
+                    "published", "rejected", "watch_degraded", "watch_recovered"}):
+                raise ValueError("invalid reload event")
+            for key in ("old_generation", "new_generation", "node_count", "group_count"):
+                value = getattr(record, key)
+                if type(value) is not int or value < 0:
+                    raise ValueError("invalid reload count")
+                raw[key] = value
+            error = StartupError(record.error_code, record.location) if record.error_code else None
+            raw.update(result=record.result, error_code=error.code if error else None,
+                       location=list(error.location) if error else [])
         elif type(record) is SecurityRecord:
             if record.event not in {"http_auth_rejected", "http_origin_rejected"}:
                 raise ValueError("invalid security event")

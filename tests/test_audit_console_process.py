@@ -146,11 +146,18 @@ def await_status(directory, name, process, timeout=12):
     deadline = time.monotonic() + timeout
     path = directory / (name + ".json")
     while time.monotonic() < deadline:
-        if path.exists():
-            return json.loads(path.read_text(encoding="utf-8"))
-        skip = directory / "skip.json"
-        if skip.exists():
-            pytest.skip(json.loads(skip.read_text(encoding="utf-8"))["reason"])
+        try:
+            if path.exists():
+                return json.loads(path.read_text(encoding="utf-8"))
+            skip = directory / "skip.json"
+            if skip.exists():
+                pytest.skip(json.loads(skip.read_text(encoding="utf-8"))["reason"])
+        except (OSError, json.JSONDecodeError):
+            # Windows can briefly deny reads while the helper publishes status.
+            # Keep the original finite watchdog and do not mistake a partial
+            # status record for a product audit failure.
+            time.sleep(0.01)
+            continue
         if process.poll() is not None:
             pytest.fail(f"helper exited {process.returncode} before {name}")
         time.sleep(0.01)

@@ -93,3 +93,48 @@ Linux 获得已授权 Python 3.14/锁定依赖环境后，先执行 `python -m p
 投递保证限于接口报告完整 write/flush，文件还需 close；没有 fsync 或下游 ACK。both 固定 file→console，实际写入失败可能部分抵达且不回滚/重试/降级；console write/flush 污染尾部后在途 finished 也拒绝。仅编码预检失败不会污染流。stdout 借用且不关闭，stderr 故障不覆盖业务结果。有限慢 write/flush 释放后，取消、runner、sink、状态锁按序收敛；永久不消费的满管道/内核 I/O 不能由线程取消强制结束，shutdown_grace_s 不是进程硬退出保证，需外部进程管理器终止。宿主杀死进程、下游收到后丢弃或终端实际未显示不在可检测保证内。
 
 最终全量回归命令为 `.\.venv\Scripts\python.exe -m pytest -q -rs -o junit_family=xunit1 --junitxml="$env:PI_SCRATCH_DIR\task009-full.xml" --basetemp="$env:PI_SCRATCH_DIR\task009-full-temp"`。由 scratch 中的有界后台启动器执行（180 秒 watchdog，未触发）：**退出 0，1195 passed、3 skipped，53.73 秒，无 warnings**。三项 skip 为两个 Linux PTY 节点和既有 `test_known_hosts.py:1014` POSIX flock/权限测试。最终证据为 scratch 的 `task009-full.log`、`task009-full.xml`、`task009-full-result.json`；没有把开发自查当作独立复验或 Linux 实测。
+
+## TASK-010 inventory 实施验证（2026-11-11）
+
+本次为 `task/TASK-010`、设计提交 `958cde9` 后的**未提交实施工作区自测**，不是独立 test-runner 验收。实际为 Windows 11 10.0.26300 x64、CPython 3.14.8 / MSC v.1944；仓库 D: 与测试 scratch C: 均为 NTFS。沿用现有 `.venv` 与锁定依赖，没有联网、安装依赖/WSL/Docker 或访问外部主机。真实 HTTP/SSH 均限制在测试 fixture 授权的 loopback 端点，不代表真实 Linux/Windows SSH 服务器。
+
+### 逐平台证据与标准 7
+
+| 平台/项目 | 本次实际后端、证据及结论 |
+| --- | --- |
+| Windows 核心 | `test_inventory_reload.py`、`test_inventory_sessions.py`：严格 split/legacy 候选、环境独立快照、不可变 generation、started 前绑定、全出口释放、metadata 复用、八类连接字段换 revision、同名跨代额度、旧 reservation/flight、精确 retire/reaper 和 25 代资源收敛。全量 suite 同时保留原 1198 项（未删测试）。 |
+| Windows 原生目录事件 | **实际 OVERLAPPED ReadDirectoryChangesW**：`test_W3_real_native_events_identity_and_idle_cancel[win32]` 用中文 basename 实际创建/写/rename-old/new/os.replace/delete，逐次直接 poll 收到 DIRTY；没有候选 worker 或内容轮询参与这一 adapter 证据。`test_W3_real_native_trigger_without_periodic_and_parent_rebuild[win32]` 在已知启动采样之后把 periodic 间隔调至 10000 秒，实际 replace 后 1.9 秒内发布，验证真实通知而非周期兜底。 |
+| Windows 兜底/重建 | 上述真实控制器用例把父目录移走、同路径重新创建，确认旧 handle 不再可信，重新注册、最终 C 内容发布且旧 adapter 正常关闭。`test_W1_stable_content_hints_and_rescan` 的丢 hint、去抖/风暴、相同 mtime/大小、replace、prepare 间隙，以及 overflow/身份丢失、重建超时/任务故障均为**明确的控制器替身/注入**证据，不称作内核真实 overflow。 |
+| Windows 取消/资源 | **实际独立 Python 子进程** `test_W4_real_subprocess_repeated_idle_shutdown_resources[win32]`：30 轮 start/close（空闲未决 IO 与同轮写入/stop 交替）、无需额外通知即正常退出码 0；每轮 adapter HANDLE/event 清空，热身后 `GetProcessHandleCount` 不增长，无新增 native 等待线程、pending 保留表为空，仅主 asyncio task。父测试有 20 秒 watchdog 与 finally kill/wait/管道关闭；通过路径未用强杀充当正常关闭。 |
+| Linux 核心 | **未执行真实 Linux 测试**；只有 Windows 上的平台无关解析/核心证据。原生 POSIX 绝对路径测试在本机独立 skip，不用修改 sys.platform 冒充 POSIX。 |
+| Linux inotify 事件/取消 | **未执行**；真实 Linux adapter 与子进程节点独立 skip。仅 inotify batch 解码、EAGAIN/EINTR/错误等边界使用明确替身；不能由这些替身推导 inotify 注册、fd 资源或实际取消可靠性。 |
+| Linux 兜底/重建 | **未执行真实 Linux 控制器测试**；对应 native controller/rebuild 节点独立 skip。没有 Linux 发行版/WSL/Docker，不自行安装或连接。 |
+
+因此仅交付已验证的 Windows 本地 NTFS 原生监视与核心；**标准 2 的 Windows/Linux 双平台可靠自动监视不能标记为全部满足**。Linux 运维保证暂为修改后重启生效；实现代码存在与实际验证不足分别记录。任何平台后端不可用、目录恢复失败或任务异常，运行时禁止继续自动发布、保留最后有效 generation，记录 WATCH_UNAVAILABLE/WATCH_DEGRADED，修复后重启。未知平台同样静态降级；没有新增手动控制面，也不退为纯轮询后声称成功。
+
+### 其余标准的本次证据
+
+| 标准 | 实际证据 |
+| --- | --- |
+| 1 配置/迁移/服务边界 | 两个 example 实际复制加载及继承回归；`C1/C2` 的互斥来源、路径三基准、空组/严格候选和独立环境；`H1[split,legacy]` 保持同一真实 HTTP/SDK 会话，split service 被写成非法 bytes 仍不重开，legacy 已知服务节改为错误类型仍不采纳，.env 改动不进入下一代认证。README 明确 known_hosts 不参与迁移。 |
+| 3 完整候选/失败安全 | 复用原 strict/extra=forbid/重复键/秘密/密钥导入/encoding 解析器，新增两模式非法输入矩阵；Endpoint 错误在 pool 离线 prepare 拒绝；半写/缺失/key 后恢复由 worker 测试证明旧代不变。候选失败不建连、改 trust 或安装秘密。 |
+| 4 原子 generation/入场 | G1 在 started 屏障中换代，旧操作仍是旧 host；未知节点不会因后来新增而突然存在；immutable catalog/index/revisions 拒绝原地写；H1 并行长命令留在 A，新命令到 B，同一 SDK session 和固定 service 对象身份不变。 |
+| 5 资源与旧清理 | P1/P2 的 quota=1 跨代排队、旧 reservation 兑现、独立 flight、迟到 invalidate 不清新映射、reaper 及幂等 shutdown；T1 双协议上传 error/cancel × 替换/删除：A 创建暂存后发布 B，A 连接失效，清理只重连 A，B 同名暂存诱饵 bytes 保留且 B 从未接入，无 payload/commit 重放、双额度归还。双协议下载 error/cancel 保留 A payload、仅清本次本地暂存、不触及 B。 |
+| 6 脱敏/信任 | 三审计目的地单调秘密并集、旧/新秘密、固定 ReloadRecord 投影；线程 append 屏障后 epoch guard 失效时零发布/零秘密扩展。真实 T1/H1 在 publish 前后比较 known_hosts bytes，未发生真实新端点连接之前完全相同；后续 B 握手新增 pin 仍为原 TOFU 契约，不是 reload 改 trust。 |
+| 生命周期 | 真实 adapter 在 McpAdapter/HTTP 构造失败前已启动，finally 关闭；worker 有限线程屏障证明 shutdown 等其结束、没有迟到发布；队列中尚未执行的本地工作被 stop 封存。未知后端/首个注册失败/身份失败、worker/pump 异常及有限重建使用替身，Windows 极端永不完成取消只用替身证明 false 与强引用保留，**不称为无泄漏成功**。 |
+
+### 命令、精确结果与缺口
+
+最终执行（均有外层 240 秒 watchdog，未触发；pytest basetemp/JUnit/stdout/stderr 全在当次 `$env:PI_SCRATCH_DIR`）：
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q -rs -o junit_family=xunit1 --junitxml "$env:PI_SCRATCH_DIR\task010-full-final.xml" --basetemp "$env:PI_SCRATCH_DIR\task010-full-final-tmp"
+uv build --offline
+git diff --check
+```
+
+全量 **退出 0，1344 passed、7 skipped、0 failed，66.93 秒，无 warnings**；总计 1351 项，相对原 1198 项增加 153 项，旧测试未删除。7 skips 为两个既有 Linux PTY、既有 POSIX flock/权限、新 POSIX 配置路径、Linux 真实 native events、Linux 真实取消/资源子进程及 Linux 真实 controller/rebuild。全量日志 `task010-full-final.log`、`task010-full-final.err`、JUnit `task010-full-final.xml`。离线构建 **退出 0**，生成 0.1.0 wheel/sdist，日志 `task010-build.log`；已直接检查两个包均含 inventory.py/reload.py/inventory_watch.py。沿用原 uv_build 打包范围，example 文件仍是源码仓库交付，不在 wheel/sdist；本次没有更改打包范围或重做隔离安装 smoke。`git diff --check` 退出 0。`config.inventory.json` 被既有 ignore 规则覆盖，`config.inventory.example.json` 不被忽略。
+
+先前自测暴露 Windows CPython 3.14 的 path.stat 与 fstat 的 ctime 含义不同：稳定采样已改为同 API 内前后比较 ctime，跨 API 比较身份/模式/大小/mtime；不削弱双 bytes 稳定样本。首次全量的两个适配失败（split 样例与 frozen Catalog 的故障注入）已修复。审计子进程状态文件曾出现短暂 PermissionError，有限状态读取现可重试；另一次定向运行出现既有 PIPE helper 在等待输入时异常退出 1、未复现，独立重跑为 12 passed/2 skips，最终全量全过。此项保留为测试环境间歇风险，不将单次重跑包装成已查明根因。
+
+仍未验证：Linux 所有原生/资源/恢复路径、真实权限撤销/ACL、真实内核 overflow、网络共享、宿主强杀/永久内核 IO，以及外部 SSH 目标。正常 NTFS 取消已实测，不代表 CancelIoEx 永远立即完成；异常不收敛明确 WATCH_SHUTDOWN_INCOMPLETE 并保留内核内存至进程退出。合法中间 JSON 无事务保证；秘密单调并集会增长，有限慢本地/审计 IO 可延长最终结算，硬退出仍需外部进程管理。独立 code-review/test-runner 及用户验收尚未执行。

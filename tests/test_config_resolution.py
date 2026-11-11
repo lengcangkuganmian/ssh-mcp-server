@@ -393,7 +393,8 @@ def test_example_schema_and_temporary_replacements(
         (ROOT / "config.example.json").read_text(encoding="utf-8"),
     )
     ConfigInput.model_validate(data)
-    for group in data["groups"]:
+    inventory = json.loads((ROOT / "config.inventory.example.json").read_text(encoding="utf-8"))
+    for group in inventory["groups"]:
         for entry in [group.get("defaults", {}), *group["nodes"]]:
             if entry.get("private_key"):
                 entry["private_key"] = str(keys[0])
@@ -401,6 +402,7 @@ def test_example_schema_and_temporary_replacements(
                 source = entry.get(field)
                 if source and "env" in source:
                     environment[source["env"]] = "TEST_ONLY_REPLACEMENT"
+    write_config(inventory, "config.inventory.json")
     assert load_config(write_config(data), environment).nodes
     env_copy = tmp_path / ".env"
     env_copy.write_bytes((ROOT / ".env.example").read_bytes())

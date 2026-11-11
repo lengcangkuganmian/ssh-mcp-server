@@ -252,7 +252,7 @@ async def _scp_receive(lease, remote, file, expected):
 
 class TransferService:
     def __init__(self, catalog, sessions, runner):
-        self.catalog, self.sessions, self.runner = catalog, sessions, runner
+        self.sessions, self.runner = sessions, runner
         self.lock = asyncio.Lock()
 
     def _budget(self):
@@ -340,7 +340,7 @@ class TransferService:
                         await lease.aclose()
                         cleanup_context = replace(context, deadline_monotonic=deadline,
                                                   cleanup=stack, terminal=False)
-                        cleanup_lease = await self.sessions.acquire(context.node_name, cleanup_context)
+                        cleanup_lease = await self.sessions.acquire(context.binding, cleanup_context)
                         client = cleanup_sftp = await cleanup_lease.open_sftp()
                     for item in remote:
                         path = item['remote']
@@ -367,7 +367,9 @@ class TransferService:
                 raise OperationError('LOCAL_IO_FAILED' if not remote else 'REMOTE_IO_FAILED')
 
     async def execute(self, request, context, state):
-        self.catalog.require_node(request.name)
+        if context.binding is None:
+            raise OperationError('INTERNAL_ERROR')
+        context.binding.require_node(request.name)
         try:
             if request.protocol == 'scp':
                 validate_scp_path(request.remote_path)
@@ -380,7 +382,7 @@ class TransferService:
                     if state.direction == 'upload':
                         await io.call(lambda: _local_parents(request.local_path))
                     await io.checkpoint()
-                    lease = await self.sessions.acquire(request.name, context)
+                    lease = await self.sessions.acquire(context.binding, context)
                     sftp = await lease.open_sftp()
                     if state.direction == 'download':
                         await _remote_parents(sftp, remote_path)

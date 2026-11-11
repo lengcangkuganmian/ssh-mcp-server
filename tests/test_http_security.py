@@ -110,7 +110,7 @@ def test_sdk_non_tool_guard_and_conversion_failures_are_fixed(load, monkeypatch)
         sink = Sink()
         adapter = McpAdapter(load({"groups": []}), Catalog(()), OperationRunner(sink))
         # A malformed business projection must not be exposed by SDK defaults.
-        monkeypatch.setattr(adapter.catalog, "list_nodes", lambda query: {"host": "DIAGNOSTIC_SENTINEL"})
+        monkeypatch.setattr(Catalog, "list_nodes", lambda self, query: {"host": "DIAGNOSTIC_SENTINEL"})
         result = await adapter._call_tool(types.CallToolRequest(params=types.CallToolRequestParams(name="list_nodes")))
         payload = result.root.structuredContent
         assert payload["error"]["code"] == "INTERNAL_ERROR"

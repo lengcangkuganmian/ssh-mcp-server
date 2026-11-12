@@ -1,578 +1,490 @@
-# ssh-mcp-server v0.1.0 整体程序设计
+# ssh-mcp-server 整体程序设计
 
-设计日期：2026-11-03。状态：整体设计草案，供用户随整体设计与任务拆分统一审阅确认。无 Web UI；未由需求指定的参数均为“建议默认值”。
+初始设计：2026-11-03；前次扩展：2026-11-10；本次修订：2026-11-12。
+
+**修订状态：已于 2026-11-12 确认，待实施。** 用户已确认本次整体设计修订、实现细节及 TASK-011~013 拆分，并授权录入需求和提交文档。目标行为由后续任务实施、验证和验收；当前版本仍为 `0.1.0`，主分支为 `master`。无 UI。
+
+生效顺序：本次目标设计取代旧文件传输、按 name 隐式执行、每节点单连接租约池与旧操作 semaphore 规则；历史 ADR 和 TASK-001~010 只保留沿革，不与目标规则并列生效。目标行为须经第 12 节任务实施、验证和验收后才成为运行事实。
 
 ## 1. 背景与目标
 
-- 第一目标是集中维护 SSH 连接配置与目标列表，Agent 仅以 Node 的 name 操作配置目标。
-- 首版提供 HTTP MCP：查询目标、同步执行命令，以及同机 Windows 路径与目标路径间的文件上传、下载。
-- 单管理员维护静态 JSON；单 Bearer Token 持有者可访问全部 Node，服务不提供节点增删改工具。
-- 最新确认优先：MCP Server 与 AI Agent 同在 Windows 主机并共享工作目录；服务端只要求 Windows。
-- `PROJECT_RULES.md:30` 的服务端 Windows/Linux 兼容描述为旧要求；SSH 目标仍覆盖 Linux、Windows。
-- 版本固定为 0.1.0；沿用 Python 3.14、uv、项目 `.venv`、Pydantic、JSON 和控制台入口。
-- 不包含后台命令任务、任务查询/终止、客户端 CLI、stdio 桥接、HTTP 文件传输端点或动态配置刷新。
-- 不新增目标 shell 选择或检测；命令交由 SSH 服务配置的默认 shell 解释。
-- 不把命令过滤称为安全沙箱，也不声称能阻止任意命令主动查询目标主机信息。
+### 1.1 当前实现与修订目标
 
-现状依据：`src/ssh_mcp_server/__init__.py:1` 只有打印占位；`README.md` 为空。
-`pyproject.toml:1` 已声明 0.1.0、Python >=3.14、控制台入口和 uv_build，无业务依赖。
-`.gitignore:1` 尚未覆盖实际凭据配置、`.env`、密钥、运行状态及操作日志，后续任务补齐。
-本设计不修改上述文件；不重复调研参考项目，也不把参考项目缺陷当成产品需求。
+| 关注点 | 2026-11-12 代码现状（本次只读核对） | 本次目标 |
+| --- | --- | --- |
+| MCP HTTP | `mcp_server.py:116` 使用 `json_response=True, stateless=False` | 保留 JSON、Bearer、Origin，改为无状态 Streamable HTTP |
+| 工具 | `mcp_server.py:98` 起注册 list_nodes、execute_command(name, command)、upload、download | 仅 list_nodes、connect_node、execute_command(session_id, command)、close_session |
+| SSH 复用 | `ssh.py:250` 起按 Node/revision 管理共享连接、flight 和短期 lease | 每个逻辑 ID 固定归属一条物理连接；每节点可有多条连接 |
+| 旧额度 | `ssh.py:256,313,408` 使用全局 16／每节点 4 semaphore 并等待 | 移除两类操作 semaphore；同 ID 单任务立即拒忙，不同 ID 可并发 |
+| 旧空闲 | `config.py:193` 的 idle_connection_s 默认 300 | 每逻辑 ID 默认 1800 秒；最后 ID 删除即关连接 |
+| exec 清理 | `ssh.py:157` 打开异常会 invalidate 物理连接；`commands.py:137` 也有连接级兜底 | 单操作拥有 opener/通道/reader，取消和 force close 不误关同连接其他 ID |
+| 已有扩展 | inventory/reload/native watcher、file/console/both 审计均已有实现 | 保留，接入新的 ID、容量和 revision 原子性 |
+
+上述路径均相对 `src/ssh_mcp_server/`。这些是代码读取结论，不是本次运行验证。本次修订前 TASKS.md 最大编号为 TASK-010，001~010 均标记已完成；本次新增 011~013 为待开发，不修改历史任务条目、任务设计或开发历史。旧整体设计中“仅占位代码、README 为空、所有配置需重启”等初始描述不再适用。
+
+### 1.2 目标与范围
+
+- 管理员维护 Node/Group 和凭据；客户端先发现 name，再申请逻辑连接，后续只凭 `session_id` 执行或关闭。
+- MCP client → server 无状态；server → node 保有 SSH 连接和逻辑 ID 的内存状态。二者生命周期独立。
+- 每次 connect_node 都产生新且不可预测的 ID；健康连接可复用，已失效 ID 不自动换绑或恢复。
+- 每条命令独立 SSH exec、默认 shell、无 PTY、关闭 stdin；不同命令不保留 cd/env。
+- 删除 upload/download 及其运行实现、专用模型/配置/依赖/测试和公开用法，不保留隐藏入口或传输降级。
+- 保留配置隔离、TOFU、过滤、输出边界、审计、Node/Group 原生文件监视热重载。
+- 单管理员、单 Bearer Token 访问全部节点；不增加 OAuth、principal、节点权限、持续 shell、交互输入、输出轮询、后台任务管理或新的管理工具。
+- 继续以 Windows 本地服务为交付基线、Linux/Windows 为 SSH 目标；既有 Linux watcher 实现和验证边界见 13.4，不扩大平台兼容承诺。
+
+`PROJECT_RULES.md:13` 的文件传输及按 name 直接操作目标表述已与本次需求不一致；该文件本次不改，由用户维护。版本变更与发布另走发布流程。
 
 ## 2. 质量属性
 
 | 属性 | 可验证要求 |
 | --- | --- |
-| 配置确定性 | 同一 JSON 与环境快照产生相同 ResolvedNode；无效配置、重名、缺失引用均拒绝启动 |
-| 连接信息隔离 | 工具 schema 不接受连接覆盖字段；全部公开投影和网关错误不含配置 host/port/username/凭据 |
-| HTTP 安全 | MCP 每个 HTTP 请求均检查 Bearer；缺失 Token 不监听；有 Origin 时必须通过精确白名单 |
-| 主机身份 | 首次信任持久化后才发布可复用连接；已记录端点的主机密钥不匹配必拒绝 |
-| 资源边界 | 命令并行消费 stdout/stderr；累计字节和操作时长有界；失败释放本次资源 |
-| 文件正确性 | 两种协议真实区分；普通文件逐字节一致；链接、已有文件、目录部分完成有明确结果 |
-| 可审计性 | 工具调用有时间、Node name、操作、脱敏输入、耗时和结果；不默认保存输出或文件内容 |
-| 可维护性 | PEP8、类型标注、简洁用法 docstring；服务可用替身测试，不要求测试连接真实生产节点 |
-| 兼容证据 | Windows 本地执行自动化；Linux/Windows 目标分别留证；缺少真实目标时标记待实机核验 |
+| 协议独立 | 正常 MCP POST 不依赖、生成或续租 Mcp-Session-Id；换 HTTP 连接/客户端实例不删除 SSH ID |
+| 资源上限 | 任一 Node name 的全部 revision 中，未完成关闭的物理连接及建连预留总数不超过配置值 |
+| 分配上限 | 每连接的已归属 ID 与未完成分配预留总数不超过配置值；closing 资源不提前释放额度 |
+| 执行并发 | 同 ID 的两个竞争请求最多一个入场，另一个不排队；同节点不同 ID 不受旧 4／全局 16 门槛限制 |
+| 精确归属 | ID、Operation、通道和清理均指向冻结的连接/revision；reload、迟到回调不可改向新目标 |
+| 空闲确定性 | 到期即不可再入场，即使回收 worker 尚未运行；运行/清理中的任务不被 idle 回收 |
+| 错误契约 | 收到合法 tools/call 的业务失败均为 HTTP 200 CallToolResult，isError=true，结构信封完整 |
+| 安全与审计 | 公开白名单和稳定安全错误；started 成功前无远端副作用；秘密不进入任一审计目的地 |
+| 有界命令 | stdout/stderr 并行消费，合计最多 max_output_bytes；deadline、取消和部分结果有明确边界 |
+| 验证诚实 | 隔离 HTTP/SSH fixture、替身、实际 Windows/Linux 目标和 Pi-Desktop 分别记录，不相互冒充 |
 
-建议默认值集中如下，均由 JSON 管理，工具调用不覆盖这些限制：
-
-| 配置字段 | 建议默认值 | 含义 |
-| --- | --- | --- |
-| http.host / http.port | `127.0.0.1` / `8765` | 同机监听地址与端口 |
-| http.allowed_origins | `[]` | 不接受任何带 Origin 的请求，管理员可列出精确 Origin |
-| limits.connect_timeout_s | `15` | 单次 SSH 建连与认证总上限 |
-| limits.command_timeout_s | `60` | 命令调用从进入服务到结束的总时限，包含排队和建连 |
-| limits.transfer_timeout_s | `300` | 整次文件操作总时限，包含排队、检查和传输 |
-| limits.max_output_bytes | `1048576` | stdout 与 stderr 合计原始字节上限，恰好达到仍可成功 |
-| limits.max_concurrent_operations | `16` | 命令与传输共享的全局并发额度 |
-| limits.max_operations_per_node | `4` | 同一 Node 共享连接上的同时操作额度 |
-| limits.idle_connection_s | `300` | 无在途操作的连接达到空闲期后回收 |
-| limits.shutdown_grace_s | `5` | 退出时等待在途操作与本地清理的时间 |
-| logging.max_bytes / backup_count | `10485760` / `5` | UTF-8 JSON Lines 文件轮转，10 MiB 与 5 个备份 |
-
-端口为 1–65535，时限、容量和并发数为正数，backup_count 为非负整数；不引入压测或吞吐指标。
-默认输出解码为 UTF-8、错误字节替换；Node 可配置 encoding 适配实际 Windows 目标编码，不改变 shell。
+“不排队”指不等待其他任务结束或容量释放；短时状态锁与必要审计写入不构成业务队列，不承诺零毫秒响应。并发、期限和状态用确定性屏障及单调假时钟验证，不以睡眠 30 分钟作为主要测试方式。
 
 ## 3. 系统上下文
 
 ```mermaid
 flowchart LR
-    Admin[管理员] -->|静态 JSON / 环境变量 / 重启| Service[Windows Python MCP 进程]
-    Agent[同机 AI Agent] -->|HTTP MCP + Bearer| Service
-    Agent -->|共享 Windows 工作目录| Local[本机文件系统]
-    Service -->|本地读写| Local
-    Service -->|SSH exec / SFTP / 原生 SCP| Target[Linux 或 Windows SSH 目标]
-    Service -->|本地持久化| State[known_hosts / 操作日志]
+    Admin[管理员] -->|固定 service JSON / 启动环境| Service[单进程 Python MCP 服务]
+    Admin -->|原子替换 inventory JSON| Watch[原生父目录监视与候选校验]
+    Watch -->|generation 原子发布| Service
+    Client[MCP 客户端] -->|无状态 Streamable HTTP + Bearer| Service
+    Service -->|独立 exec / SSH keepalive| Node[Linux 或 Windows SSH 目标]
+    Service -->|单写与审计| State[known_hosts / file 或 console 审计]
 ```
 
-- HTTP 只承载 MCP 请求/结果；文件字节在服务的本地文件系统与 SSH 通道间流动。
-- `local_path` 是这台 Windows 主机上 Agent 工作目录中的绝对路径，不是远端客户端文件路径。
-- 服务使用启动账户的本地文件权限；目标操作使用配置账户的权限，不创建额外授权体系。
-- 目标管理员提供 SSH 服务；SFTP 需要相应子系统，SCP 需要默认 shell 能启动兼容的远端 scp 程序。
-- 公共目录仅暴露白名单元数据；凭据解析和连接细节永不进入公开 Node 数据。
-- 管理员可从操作日志查看 Node 与错误类别；日志不是完整远端终端会话存档。
+HTTP 仅承载 MCP 请求与结果。删除专用文件传输能力后不再要求共享客户端工作目录。Node 连接配置仅在服务内部使用；凭据权限仍是配置 SSH 账户的权限。过滤不是 shell 沙箱，任意被允许的命令本身可能读写文件、访问网络或输出主机信息，本次不新增命令语义沙箱。
+
+Pi-Desktop 是用户客户端，但本次没有其具体版本、源码或实际运行证据。只承诺服务端和正式测试客户端验证过的协议行为，不承诺所有第三方客户端的重连、重试或 schema 校验策略。
 
 ## 4. 容器与模块划分
 
-仅一个部署进程、一个 asyncio 事件循环、一个 HTTP worker；不使用数据库、消息队列或独立服务。
-保留 `ssh_mcp_server:main` 入口，`__init__.py` 只转交 `cli.py`，业务代码放在现有包内。
+保留模块化单体：一个 Python 3.14 进程、一个 asyncio 事件循环、一个 HTTP worker、现有 CLI 入口，无数据库和消息队列。
 
-| 建议文件（相对 src/ssh_mcp_server/） | 职责 |
+| 文件（相对 src/ssh_mcp_server/） | 目标职责与改动 |
 | --- | --- |
-| cli.py / app.py | 命令行、启动装配、SDK 生命周期、退出清理；不承载领域规则 |
-| config.py | JSON/Pydantic 校验、字段继承、环境引用和路径解析；生成只读配置快照 |
-| models.py / errors.py | 领域类型、公开 DTO、稳定错误类别；不导入 SDK 或 AsyncSSH |
-| catalog.py | name 精确查找、group/tags 筛选和 PublicNode 白名单投影 |
-| policy.py | 启动编译 FilterPolicy；只判定完整原始命令字符串 |
-| operations.py | 工具用例协调、额度/截止时间、OperationRecord 和统一结果 |
-| ports.py | SSH 会话租用、执行、传输、主机密钥存储、审计的最小内部边界 |
-| mcp_server.py | 官方 SDK 工具注册、HTTP Bearer/Origin 检查、DTO 与 MCP 结果映射 |
-| ssh.py | AsyncSSH 连接复用、建连去重、认证和命令通道、底层异常分类 |
-| known_hosts.py | TOFU 校验、端点锁、状态文件锁和原子持久化 |
-| transfer.py | 公共传输规则；独立 SftpTransfer、ScpTransfer 实现和本地文件访问 |
-| audit.py | 脱敏、JSON Lines、轮转、写入失败处理；不接收完整秘密配置 |
+| cli.py / app.py | 保留配置、装配、SDK 和服务退出生命周期；装配新的会话用例 |
+| config.py / models.py / errors.py | 严格配置与迁移诊断、逻辑 ID/连接/Operation 类型和公开 DTO/错误 |
+| catalog.py / policy.py | 保留 PublicNode 显式投影、精确查询和原始命令过滤 |
+| sessions.py（新增） | LogicalSession、NodePool、容量预留、状态机、执行入场、关闭、idle 和 disconnect 归属；不导入 MCP SDK |
+| ssh.py | AsyncSSH 建连、TOFU、keepalive、单操作 exec 通道适配；取代旧 name→单 handle/lease 及操作 semaphore |
+| ports.py | 连接工厂、健康状态与单操作通道的最小边界；移除 open_sftp/open_scp 和旧共享配额 lease 接口 |
+| commands.py | 由已入场的 SessionOperation 执行原始 command，保留双流字节上限和默认 shell |
+| operations.py | 通用 OperationContext、started/finished、结果与进程级任务收敛；移除 TransferCounts |
+| mcp_server.py | 四工具描述/schema/显式业务参数校验、信封映射、stateless manager 与 HTTP 安全 |
+| inventory.py / reload.py / inventory_watch.py | 保留完整候选、原子 publication、原生目录事件；与 sessions 共享状态线性化边界 |
+| known_hosts.py / audit.py | 保留单写 TOFU、各审计目的地和脱敏门禁；补会话关联投影 |
+| transfer.py / local_io.py | 整体删除；无替代文件传输适配器 |
 
-依赖方向：HTTP 适配器 → operations/catalog → 核心类型与 ports；SSH、文件、日志适配器实现 ports。
-只在 `app.py` 装配实际适配器；不引入通用插件系统、服务定位器或为每个类机械新增接口。
-共享实例：不可变 Catalog、编译后的 FilterPolicy、AuditSink、HostKeyStore、SessionManager 和并发额度。
-每次工具调用创建独立 OperationContext；stdout 缓冲、传输计数、通道和截止时间不可跨调用共享。
-SDK 生命周期统一拥有这些共享资源；MCP 会话标识不作为身份、凭据或 SSH 连接池的分区键。
+依赖方向为 MCP 适配 → 领域用例 → 核心类型/ports；AsyncSSH、状态文件、审计输出实现边界。`sessions.py` 负责规则，`ssh.py` 负责第三方库，避免把 MCP 请求或 transport session 存进领域对象。共享状态由同一个会话协调锁保护；没有网络或文件 I/O 的同步状态提交才可在锁内执行。
 
-## 5. 领域模型
+## 5. 统一领域模型
 
-| 术语 | 精确定义与约束 |
+| 唯一术语 | 定义与关系 |
 | --- | --- |
-| Node | 管理员配置的可操作目标；name 在整个配置内唯一，不代表地址 |
-| Group | 单层配置分组，name 唯一；一个 Node 恰属于一个 Group |
-| Defaults | 某 Group 内可继承字段；仅作用于该组的 Node，不跨组传播 |
-| SecretSpec | 密码/passphrase 的来源：JSON value 或环境变量 env，二者恰好一个 |
-| ResolvedNode | 继承、校验、秘密引用解析完成后的内部只读连接配置，禁止整体序列化到外部 |
-| PublicNode | 仅 name、group、tags、description、可选 os_type 的白名单 DTO |
-| FilterPolicy | 全局 mode、blacklist、whitelist 及已编译正则；只用于用户命令工具 |
-| HostKeyPin | 以配置 host 与 port 组成端点身份的受信任主机公钥记录，不以 Node name 为身份 |
-| SessionLease | 某 Node 共享连接的一次使用权；持有期间不得被空闲回收 |
-| OperationContext | operation_id、开始时间、单调时钟截止点、Node name、操作和本次清理状态 |
-| OperationRecord | 一次工具调用的脱敏审计记录，包含终态，不包含默认命令输出/文件内容 |
-| TransferRequest | 方向、本地绝对路径、远端路径、protocol、recursive、overwrite |
-| ToolResult | 统一公开成功/失败信封，data 为工具专用 DTO，error 为稳定脱敏错误 |
+| Node / Group / Defaults | 唯一 name 的配置目标、单层分组和组内字段继承；不同 Node 别名不合并连接池 |
+| ResolvedNode / PublicNode | 前者含内部连接配置与冻结凭据；后者仅 name/group/tags/description/可选 os_type |
+| InventoryGeneration | 一次不可变全量目录发布；含 Node→NodeRevision 映射 |
+| NodeRevision | 同一 Node name 的连接身份版本；身份未变时 generation 更新也可保留 revision |
+| NodePool | 按 Node name 的资源账本，覆盖当前及所有排空/关闭中的旧 revision；删除后仍有资源则保留账本 |
+| PhysicalConnection | 一条已预留/连接中/健康/排空/关闭中的 SSH transport，固定 Node name 与 revision |
+| ConnectionReservation | 尚未完成 connect 的物理名额或 ID 槽位预留；有所有者且取消后必须结算 |
+| LogicalSession | 对外 session_id、Node name、固定 revision/PhysicalConnection、状态和 idle 起点；不代表持续 shell |
+| SessionOperation | 某 ID 唯一执行任务，拥有取消标志、opener、通道、reader、清理与 terminal future |
+| OperationContext / OperationRecord | 每次工具调用的随机 operation_id、单调 deadline 和审计记录；operation_id 不能代替 session_id |
+| HostKeyPin / ToolResult | 端点主机信任记录／既有统一工具结果信封 |
 
-name、Group name、tags 建议默认值：非空、首尾无空白、长度不超过 128 字符，区分大小写，允许中文。
-不做模糊匹配、大小写折叠或静默 trim；重名按保存字符串判定，避免“看似精确但替换了目标”。
-Node 不暴露可连接的地址；PublicNode 不能通过排除部分字段的方式从 ResolvedNode 整体 dump 得到。
-os_type 是可选元数据，只允许 `linux`/`windows`；不参与 shell、命令改写或 SCP 引号规则选择。
+**对外统一使用 `session_id`**，不使用 ssh_session_id 别名。它是本服务的 SSH 逻辑连接句柄，与 HTTP Header `Mcp-Session-Id` 无关；schema、模型、工具说明、日志投影和样例不得混用这两种名称。
 
-### 5.1 继承与秘密
+### 5.1 ID、状态与不可变归属
 
-1. 按 Group 独立合并：产品内建默认 → 本组 Defaults → Node 显式字段；禁止跨 Group 共享可变默认对象。
-2. 继承按字段处理，依据“字段是否出现”，不用真假值判断；列表 tags 整体替换，`[]` 可清空继承标签。
-3. 可继承字段为 host、port、username、password、private_key、passphrase、tags、description、os_type、encoding。
-4. name 不可继承；group 由容器决定。最终 host、username 必须非空，port 缺省为 22。
-5. password、private_key、passphrase、os_type 可显式 null 清空继承值；其他字段显式 null 为无效配置。
-6. SecretSpec 使用 `{"value":"占位值"}` 或 `{"env":"VARIABLE_NAME"}`；引用缺失/空值及两个来源并存均拒绝启动。
-7. 最终至少有 password 或 private_key；passphrase 只在存在 private_key 时有效，错误组合拒绝启动。
-8. 两种凭据同时配置时建议先私钥后密码；仅尝试显式配置的方法，不隐式采用本机 SSH agent、默认密钥或用户 SSH config。
-9. private_key 是 Windows 本地文件路径；相对配置文件所在目录解析，启动时检查可读取与密钥/passphrase 可加载。
-10. encoding 启动时校验编码名称；description 默认为空字符串，tags 默认为空列表，encoding 默认为 utf-8。
+- ID 用 `secrets.token_urlsafe(32)` 生成，至少 256 位随机源；冲突时重新生成，不使用 name、时间戳、递增数或 MCP request ID。
+- LogicalSession 状态为 `IDLE → BUSY → IDLE`，以及不可逆的 `CLOSING → 删除`。revision 退役和断线可先从可入场索引移除，所有权记录留至资源结算完成。
+- BUSY 包括已原子预留执行资格、opener 尚未返回、读取和本次资源清理；最终收敛前不接受下一条命令。
+- CLOSING 不接受新执行，不因清理失败恢复成 IDLE；后台收敛仍持有 ID 槽位及物理账本。
+- 不持久化 ID，服务重启全部失效；已删 ID 不复用，不保存无限增长的墓碑表。过期、未知、已关和旧 revision ID 统一报 SESSION_UNAVAILABLE。
+- session_id 只是不可预测句柄，不是身份隔离。单 Token 的不同 AI 上下文没有强制 principal 隔离，不宣传 ID 为真正用户授权边界。
 
-Pydantic 的 SecretStr/隐藏 repr 只是辅助；配置加载异常也必须避免携带 input_value、实际值或完整模型 repr。
-JSON 重复对象键、额外未知字段、重复 tags、重复 Node/Group name 均建议作为无效配置拒绝，减少拼写误配。
+### 5.2 连接身份、继承与秘密
 
-## 6. 数据与接口约定
+保留既有精确 name/group/tags（区分大小写、不静默 trim、长度 1~128）与显式 PublicNode 构造。组内按字段继承，列表整体替换、`[]` 可清空；显式 null 清除 password/private_key/passphrase/os_type；name 不继承，defaults 不跨组。
 
-### 6.1 静态 JSON 示例
+连接身份沿用内部有效值比较：host、port、username、password、private_key 路径与冻结 bytes、passphrase、encoding。任一变化分配新 revision；tags、description、os_type、组名和排序属于 metadata，身份相同则可保留连接与 ID。比较值不序列化、输出或写日志。
 
-以下是建议配置形状，所有值均为示例占位；实际配置、密钥和 `.env` 禁止入 Git。
+SecretSpec 继续为 value/env 恰一来源；密码/私钥至少一种，passphrase 必须有私钥；同时配置时先私钥再密码，仅使用显式身份，禁用本机默认 key、SSH agent 和用户 SSH config。环境只用启动快照；私钥 bytes、encoding、重复键、未知字段、重名、无效正则均严格验证。Pydantic 异常只公开安全字段位置与类别。
+
+## 6. 数据、工具与配置契约
+
+### 6.1 四工具
+
+全部工具 `additionalProperties=false`，禁止连接覆盖。以下 required 为公开调用要求；服务端的业务校验方式见 6.3。session_id 为不归一化的严格字符串，schema 长度 1~128；force 必须是真正 bool，不能接受 0/1 或字符串。command 只要求非空，不增加固定字符拒绝规则。
+
+| 工具 | 输入 | 成功 data |
+| --- | --- | --- |
+| list_nodes | `name?: str, group?: str, tags?: list[str]` | `{"nodes":[PublicNode]}` |
+| connect_node | `name: str` | `{"session_id":str,"name":str,"idle_timeout_s":number}` |
+| execute_command | `session_id: str, command: str` | 既有 CommandData |
+| close_session | `session_id: str, force: bool=false` | `{"session_id":str,"closed":true}` |
+
+connect_node 每次申请新 ID，不以“节点已连接”为由返回旧 ID；仅在归属健康、认证与 TOFU 持久化完成后成功。健康表示当前未收到断线、transport 未关闭且身份有效，不保证未来网络可达。connect 不开 shell 或持久 exec 通道。
+
+execute_command 不接受 name，不保留 `execute_command(name, command)` 兼容分支；未传 ID 即失败，不查节点、不隐式申请连接、不换绑。command 非空但不 trim 或改写。CommandData 保留 stdout、stderr、exit_code（int/null）、duration_ms、timed_out、output_limited、remote_process_may_continue，后者保持保守语义。
+
+close_session 只关闭一个逻辑 ID。正常 close 的无效 ID 稳定报错；force 不保证远端进程终止。没有任务列表、输入/输出轮询、终端、组管理或其他会话管理工具。upload/download 不列出，也不能按名称直调旧运行实现。
+
+工具 description／server instructions 明确推荐流程：list_nodes → connect_node(name) → 保存 session_id → execute_command → close_session；说明独立 exec、不保留 cd/env、同 ID 忙碌、1800 秒 idle、失效后重新 connect，以及未知远端结果不可自动重放。
+
+### 6.2 结果和公开业务错误
+
+保留信封与 TextContent/structuredContent 的同一 JSON：
+
+```json
+{"ok":false,"operation_id":"随机 UUID","data":null,"error":{"code":"SESSION_UNAVAILABLE","message":"逻辑连接不可用；请调用 connect_node(name) 申请新 session_id。"},"audit_warning":false}
+```
+
+| code | 触发与安全恢复说明 |
+| --- | --- |
+| SESSION_ID_REQUIRED | execute/close 缺少 ID；“必须提供 connect_node(name) 返回的 session_id；请先申请逻辑连接。” |
+| SESSION_UNAVAILABLE | 未知、格式错误的字符串、到期、已关、断线或退役 ID；重新 connect，不自动重放旧命令 |
+| SESSION_BUSY | 同 ID 正在执行；稍后使用该 ID，或另行申请 ID；不排队 |
+| SESSION_CLOSING | 该 ID 正在收敛；不再执行；force close 可加入已有关闭 future |
+| SESSION_CLOSE_FAILED | 关闭在有界等待内未完成；该 ID 不再接收执行，清理仍由服务持有；不承诺远端进程停止 |
+| NODE_CAPACITY_EXCEEDED | 没有可分配槽位且不能预留新物理连接；等待现有资源释放或由管理员调整配置，不排队 |
+| NODE_NOT_FOUND / NODE_CHANGED | 当前节点不存在／connect 完成前连接 revision 已变；重新发现或 connect |
+| INVALID_ARGUMENT | 类型、空 command、额外字段等；ID 类型错误的说明也要求使用 connect 返回的 session_id |
+| COMMAND_REJECTED | 原始命令被策略拒绝，不回显命令或规则 |
+| SSH_CONNECT_FAILED / SSH_AUTH_FAILED | 建连、认证失败；不附 host/port/username 或底层异常 |
+| HOST_KEY_CHANGED / HOST_KEY_STORE_FAILED | 信任变化或无法可靠保存；由管理员处理，不自动接受新 key |
+| EXECUTION_FAILED | 通道打开/读写失败、远端通道限制或无退出状态；不自动重放，健康 transport 不因此整条关闭 |
+| REMOTE_EXIT_NONZERO | exit_code 非零，保留真实有界输出及退出码 |
+| OPERATION_TIMEOUT / OUTPUT_LIMIT_EXCEEDED / OPERATION_CANCELLED | 超时、输出超限、服务主动取消；可带已收集输出，未知 exit_code 为 null |
+| AUDIT_UNAVAILABLE / SERVICE_STOPPING / INTERNAL_ERROR | 沿用审计门禁、退出中与固定安全异常 |
+
+公开错误仍由 errors.py 的固定消息映射产生，含恢复指引，不插入用户输入或第三方异常。删除仅文件传输使用的错误类别及计数字段；保留通用命令、SSH、TOFU 和配置错误。已知业务异常以及工具结果组装失败的兜底也必须构造此信封，不能由 guard 改抛 McpError 绕成 JSON-RPC error。
+
+所有上述业务失败：正常 HTTP **200**、JSON-RPC `result` 内为 MCP `CallToolResult`、`isError=true`、`ok=false`；data 可为已知部分结果，audit_warning 独立反映审计完成失败。不能用 HTTP 404/409/429 表达失效 ID、忙碌或容量不足。
+
+鉴权、Origin、HTTP 路由/媒体类型/请求体/方法、协议版本、畸形 JSON-RPC 和 tools/call 外层非法参数仍走标准协议/HTTP 错误；不把整个 HTTP 栈强制改成 200。请求已断开时不能保证客户端收到任何结果，但仍须完成资源及审计收敛。
+
+### 6.3 必填 ID 与 SDK 校验边界
+
+本地安装 `mcp-1.30.0.dist-info/METADATA:3` 为 1.30.0。现有适配器直接注册 `request_handlers[CallToolRequest]`（mcp_server.py:112），自行校验工具 arguments；继续采用这一入口和安全 guard，在 OperationRunner 的业务结果路径捕获 Pydantic ValidationError。
+
+公开 inputSchema 仍将 session_id/command 标为 required，不能为绕过 SDK 而把业务必填值伪装成可选。execute/close 收到可解析的 arguments 对象或省略 arguments 时，按顺序校验：未出现 session_id 为 SESSION_ID_REQUIRED；非字符串（含 null）为 INVALID_ARGUMENT 并提示使用 connect 返回的 ID；字符串形状无效为 SESSION_UNAVAILABLE；随后严格校验 command/force/额外字段，再查找 ID 状态。旧 name-only 调用首先得到 SESSION_ID_REQUIRED，有 ID 却额外传 name 得到 INVALID_ARGUMENT；均不触发远端操作。
+
+不得改用默认 `Server.call_tool(validate_input=True)` 前置校验：本地 SDK lowlevel/server.py:498~590 会先生成自己的错误结果，不能保证本服务 structuredContent、脱敏和审计契约；其他 SDK/注册方式也可能在进入工具前产生 JSON-RPC 参数错误。若后续改为装饰器，必须 `validate_input=False`，仍显式做本服务校验。arguments 不是对象或缺失 tools/call.name 属于 SDK 协议类型边界，不为此重写 JSON-RPC。客户端自身可能拒绝不符合 schema 的请求，不承诺能替第三方客户端生成结果。
+
+### 6.4 目标配置默认值
+
+| 字段 | 默认值 | 处理 |
+| --- | --- | --- |
+| http.host / http.port / http.allowed_origins | `127.0.0.1` / `8765` / `[]` | 保留精确安全语义 |
+| limits.connect_timeout_s | `15` | 保留，connect 从入场、审计、TOFU 锁等待至建连/认证/发布的期限 |
+| limits.command_timeout_s | `60` | 保留，execute 入场至执行终态的总 deadline；不再包含等待其他任务或隐式建连 |
+| limits.max_output_bytes | `1048576` | 保留，双流合计原始字节 |
+| limits.shutdown_grace_s | `5` | 保留，退出总宽限；同时作为显式关闭资源等待的预算上界 |
+| limits.max_sessions_per_connection | `10` | 新增，每物理连接逻辑 ID 分配槽位 |
+| limits.max_connections_per_node | `5` | 新增，每 Node name 跨 revision 的物理名额 |
+| limits.session_idle_timeout_s | `1800` | 新增，每 ID 独立无任务 idle；取代旧连接空闲规则 |
+| limits.ssh_keepalive_interval_s | `15` | 新增，仅 SSH transport 保活，与 connect_timeout_s 无关 |
+| logging.destination / max_bytes / backup_count | `file` / `10485760` / `5` | 保留 file/console/both、轮转和脱敏 |
+
+容量为严格正整数；时限和 keepalive 为有限正数，拒绝 bool、NaN、Infinity、零和负数；端口 1~65535，backup_count 非负。工具不覆盖这些配置，运行时不热改 limits。AsyncSSH keepalive_count_max 明确使用现有库默认 3，不新增独立配置；这不是精确 45 秒断线 SLA。
+
+默认 50 个 ID 是 10×5 且仅在无预留/旧代排空/关闭资源时可达到的派生容量，不增加每节点固定 50-ID 字段。10 是服务分配规则；OpenSSH MaxSessions 约束同一连接实际同时打开的 session 通道，远端较低时 execute 可业务失败，不改变本地 ID 数、不静默降级或自动重试。
+
+### 6.5 配置例子与旧字段处理
+
+以下仅为未来实现后的公开样例形状，不表示当前代码已支持：
 
 ```json
 {
-  "http": {
-    "host": "127.0.0.1", "port": 8765, "allowed_origins": []
-  },
-  "state": {"known_hosts": "./runtime/known_hosts"},
+  "http": {"host":"127.0.0.1","port":8765,"allowed_origins":[]},
+  "state": {"known_hosts":"./runtime/known_hosts"},
   "limits": {
-    "connect_timeout_s": 15, "command_timeout_s": 60,
-    "transfer_timeout_s": 300, "max_output_bytes": 1048576,
-    "max_concurrent_operations": 16, "max_operations_per_node": 4,
-    "idle_connection_s": 300, "shutdown_grace_s": 5
+    "connect_timeout_s":15,"command_timeout_s":60,
+    "max_output_bytes":1048576,"shutdown_grace_s":5,
+    "max_sessions_per_connection":10,"max_connections_per_node":5,
+    "session_idle_timeout_s":1800,"ssh_keepalive_interval_s":15
   },
-  "filter": {"mode": "blacklist", "blacklist": [], "whitelist": []},
-  "logging": {
-    "path": "./runtime/operations.jsonl",
-    "max_bytes": 10485760, "backup_count": 5,
-    "redact_patterns": ["(?i)password=[^\\s]+"]
-  },
-  "groups": [
-    {
-      "name": "ops",
-      "defaults": {
-        "port": 22, "username": "EXAMPLE_USER",
-        "private_key": "./secrets/EXAMPLE_KEY",
-        "passphrase": {"env": "OPS_KEY_PASSPHRASE"},
-        "tags": ["ops"], "encoding": "utf-8"
-      },
-      "nodes": [
-        {
-          "name": "linux-demo", "host": "linux.example.invalid",
-          "description": "Linux 示例", "os_type": "linux"
-        },
-        {
-          "name": "windows-demo", "host": "windows.example.invalid",
-          "private_key": null, "passphrase": null,
-          "password": {"env": "WINDOWS_SSH_PASSWORD"},
-          "tags": ["windows", "test"], "os_type": "windows"
-        }
-      ]
-    }
-  ]
+  "filter": {"mode":"blacklist","blacklist":[],"whitelist":[]},
+  "logging": {"destination":"file","path":"./runtime/operations.jsonl","max_bytes":10485760,"backup_count":5,"redact_patterns":[]},
+  "inventory_file":"./config.inventory.json"
 }
 ```
 
-JSON 为 UTF-8；配置、known_hosts、日志路径相对配置文件目录解析；上传/下载 local_path 必须已是绝对路径。
-建议 CLI：`uv run ssh-mcp-server --config .\config.json`；`--config` 默认 `./config.json`。
-建议 `--env-file` 默认启动工作目录 `.env`，默认文件不存在可忽略；显式指定文件不存在时报错。
-环境变量优先于 `.env`，两者加载后形成进程内快照；固定 Token 变量为 `SSH_MCP_BEARER_TOKEN`，无 JSON Token 字段。
-`.env.example` 只列变量名和明显占位值；样例 JSON 使用 `.example.json` 命名，实际配置默认 `config.json`。
+inventory 仍为 `{"groups":[{"name":"ops","defaults":{"port":22,"username":"EXAMPLE_USER","password":{"env":"EXAMPLE_NODE_PASSWORD"}},"nodes":[{"name":"demo","host":"demo.example.invalid","tags":[]}]}]}`。实际配置与 .env、密钥不入 Git。
 
-### 6.2 MCP 工具最小契约
+| 旧字段/契约 | 目标处理与迁移 |
+| --- | --- |
+| limits.transfer_timeout_s | TASK-011 删除，出现即拒绝启动，安全错误 CONFIG_FIELD_REMOVED 指明删除该键 |
+| limits.idle_connection_s | TASK-012 删除；不是直接改名，连接 idle 与逻辑 ID idle 不等价，必须显式改为 session_idle_timeout_s 或删除以使用 1800 |
+| limits.max_concurrent_operations | TASK-012 删除；不映射到物理连接数，不保留全局 16，也不加另一道全局任务门槛 |
+| limits.max_operations_per_node | TASK-012 删除；不映射到 max_connections_per_node，不保留每节点 4 任务门槛 |
+| 新字段全部省略 | 使用上表新默认值；README 明示这是新模型默认，不继承旧默认 300/16/4 |
+| execute_command 的 name 参数 | 停止支持；先 connect_node，随后只传 ID 和 command；没有兼容别名 |
+| 上传/下载参数和专用配置 | 工具及运行入口删除；本来未声明的字段继续按未知字段拒绝，不静默忽略 |
+| service / inventory / Node / Group / SecretSpec / logging | 保留现有字段、继承、来源互斥和路径规则 |
 
-所有 schema 禁止额外参数；尤其禁止 host、port、username、password、private_key 等连接覆盖参数。
+CONFIG_FIELD_REMOVED 仅显示已知字段名与固定迁移说明，不能回显原值。旧新字段并存同样报错，不自动改配置、不默默忽略。没有历史 ID 数据库迁移；停止旧进程并使用新 schema 启动后重新 connect。
 
-| 工具 | 输入 | data 最小结构 |
+兼容来源仍为 `inventory_file` 与内联 `groups` 恰一，显式 null 无效。service 路径相对 service 文件、split 私钥相对 inventory 文件、legacy 私钥相对其文件目录；.env 规则不变。legacy reload 只应用 groups；若文件中出现本次已退役键，额外做静态键名检测并拒绝候选，避免它们被“固定服务配置不重载”悄悄掩盖；不重新应用其他 service 字段。
+
+## 7. 技术选型与证据范围
+
+| 选择 | 理由、备选与代价 |
+| --- | --- |
+| Python 3.14、uv、Pydantic、现有 uv_build | 延续已安装技术栈；无新增框架和数据库，变更需现有 Windows 基线验证 |
+| 官方 MCP SDK 1.30 low-level manager | 本地 streamable_http_manager.py:209 起 stateless 分支使用 mcp_session_id=None、json_response 配置及逐请求 server.run(stateless=True)；仅切 stateless=True，不要求升级 SDK/协议 |
+| AsyncSSH 2.24.1 | 沿用锁定 SSH/认证/TOFU；保留 asyncssh[bcrypt]，bcrypt 用于加密私钥，不能因删除传输而删除 |
+| 领域会话协调器 + 最小 SSH port | 规则集中、可替身验证；代价是替换旧 lease/pool，不同时维护两套有效执行通路 |
+| 每操作 create_session/session_factory | 本地 AsyncSSH connection.py:4250、channel.py:1149~1155 表明 session.connection_made 先于 exec 确认；可及早取得单操作 channel，避免连接级取消兜底 |
+| 原生父目录 watcher | 保留已确认 ADR-11，不以纯内容轮询替换；平台故障和未验证能力如实降级 |
+
+本地 AsyncSSH `create_process` 在返回前可能已开通道、发送 exec；直接取消它不等于可靠关闭该通道。使用公共 `create_session` 和 `SSHClientProcess` 子类捕获 `connection_made` 的 channel，或等价公共 session 回调；不修改安装库、不全局 monkeypatch 私有实现。具体取消边界必须随 TASK-012 用隔离协议 fixture 取证。
+
+当前 pyproject.toml 没有独立 SFTP/SCP 包依赖；删除专用依赖按实际依赖引用核对，不把 AsyncSSH 或认证依赖误删。MCP HTTP 每请求 transport 的取消也不能承担领域资源所有权。
+
+## 8. 生命周期、并发与横切关注点
+
+### 8.1 无状态 HTTP、启动与退出
+
+保留非空 Token 启动检查、逐 HTTP 请求 Bearer 常量时间比较、Origin 精确白名单、Host/DNS rebinding 安全、`/mcp` 固定路径与错误脱敏；鉴权 401、Origin 403 等保持标准响应。JSON 响应、manager.run() lifespan、单 worker 不变，仅设置 `stateless=True`；不配置 HTTP session idle、不新增 event store/续传状态。
+
+正常 POST 不需要或返回 Mcp-Session-Id；HTTP GET/DELETE、通知等按 SDK 无状态能力处理，不承诺整个协议只返回 200。对历史任意 Mcp-Session-Id 不建立领域映射或删除 ID。使用合法初始化、后续请求与跨 HTTP 客户端实例测试，不假设第三方客户端愿意发送 schema 不完整请求。
+
+退出顺序：关入场和 reload → 停原生 watcher/worker → 宽限内等命令 → 取消并结算每 ID Operation → 删除 ID/释放预留 → 关闭空归属物理连接与未发布半连接 → 审计 → known_hosts 单写锁。进程级取消和 SDK transport 结束均不能跳过本次任务的清理与 finished。宽限后终止属于停服边界，不被描述为远端进程已杀死。
+
+### 8.2 原子分配与跨 revision 容量
+
+一个会话状态锁同时保护当前 revision、NodePool 账本、连接状态、ID 索引、分配预留、BUSY/CLOSING 和回收线性化点。所有网络/审计等待在锁外，避免热节点阻塞其他节点。
+
+connect_node 的步骤：
+
+1. 校验输入并创建 OperationContext；在锁内解析当前 Node/revision。先从当前 revision 健康、非排空/关闭连接中选择有槽位者（按稳定创建顺序填满），原子预留一个 ID 槽位。
+2. 若没有可用健康连接，可加入同 revision 尚在建连且有预留空位的 flight；每调用独立预留。否则仅在 NodePool 物理账本低于 max_connections_per_node 时新建一项物理预留。为已预留建连等待结果不属于等待容量的业务队列。
+3. 无可预留名额立即报 NODE_CAPACITY_EXCEEDED，不等待其他 ID 或旧连接关闭。`CONNECTING + READY + DRAINING + CLOSING` 均计入物理上限；一条连接的已归属 ID（含 closing）与逻辑预留相加计入 10。
+4. started 成功后才开始或加入已预留的建连；同一物理预留的 flight 共享认证结果，各调用只拥有自己的槽位。失败/取消只撤销本调用；最后预留撤销时取消并收敛半连接，仍计物理名额直到结束。
+5. 认证、TOFU 持久化成功后锁内复查健康、当前 revision、预留与服务状态，生成新 ID 并原子转换为归属；在成功提交时开始其 idle。建连中发生身份变更/删除，不发布旧 ID，报 NODE_CHANGED 并结算原预留。
+6. TOFU、认证失败、deadline、publication 失败、最后等待者取消及迟到完成均只有一个所有者结算；不重复释放，不提前扣减 closing 物理账本。
+
+flight 在首个已通过 started 的调用实际启动时固定建连 deadline，不晚于该调用总 deadline；后加入者使用自己的更早截止点，不能延长 flight 或因自己超时取消其他预留。成功发布 ID 后若 HTTP 结果丢失，ID 仍按正常 idle 回收，不因重连换绑或重用；提交前的取消撤销预留并观察迟到连接。
+
+NodePool 以 name 为容量边界，跨旧新 revision 共计最多 5；节点删除并以同名重加也共享尚未归零的账本。旧 revision 正在排空时新 connect 可能暂时容量不足，即使当前可见 ID 少于 50。不同 Node name 的相同端点不强制合池；仅 TOFU 端点锁和信任存储继续共用。
+
+### 8.3 执行入场、deadline 与 idle
+
+- execute 在锁内校验 ID 未到期、归属健康、revision 可接纳且状态为 IDLE，然后原子设 BUSY 并登记唯一 SessionOperation。锁释放后才写 started、过滤和打开 exec；先获入场的调用是“在途操作”，reload 不改其冻结目标。
+- 同 ID 再执行得到 SESSION_BUSY；不同 ID 直接独立执行。删除旧 `_global`、每 Node quota 和 acquire 等待路径，既不保留 16/4，也不新增每节点任务上限。
+- 参数/策略/审计拒绝等尚未尝试 exec 的调用恢复原 idle 起点，不能靠失败请求无限续租；busy/closing/无效请求、list_nodes 和 keepalive 均不刷新 idle。
+- 成功 connect 起计；开始执行暂停 idle，通道、opener、reader 等本地资源结算且 finished 审计尝试结束后，才在最终结束点重新起计，非零退出或已收敛超时也适用。清理尚未完成仍不 idle 回收或接收下一条命令；业务失败已经返回不等于资源已释放。
+- `now >= idle_since + session_idle_timeout_s` 即失效；入场检查与 reaper 使用同一条件/锁，不能等 worker 扫到才拒绝。worker 负责有界频率的实际删除，正常调度下默认 1 秒内发起资源回收，不把调度延迟视为延长有效期。
+- A 10:00 最终结束则 10:30 到期，B 10:20 最终结束则 10:50 到期，即使二者共用 transport。某个 ID 执行中，其他 ID 仍独立到期。
+- 最后一个归属 ID 删除且没有分配预留/未发布操作所有权时立即开始物理关闭；不再额外等 idle_connection_s 或 30 分钟。新 connect 不使用已经进入 closing 的物理连接。
+
+command_timeout_s 从调用入场计时，包含审计、开通道、读输出；无隐式重连或容量排队。过 deadline 停止新的远端动作，完成必要本地清理可额外消耗有界清理等待预算；不得以截止已到为由丢弃资源所有权或宣称远端确定未执行。
+
+过滤保持既有语义：默认 blacklist，两个列表默认空；黑名单对整段原始 command 正则 search，任一命中拒绝；白名单至少一条整段 fullmatch 才放行，空白名单拒绝全部。无效正则启动失败，不隐式加入 DOTALL，不 trim、拆行、展开变量或改写管道/重定向/分号/多行命令。
+
+stdout/stderr 并行按字节消费，共享 max_output_bytes；恰好达到上限可成功，实际多出字节才判超限，保留两流各自前缀并增量解码跨块字符。默认 UTF-8、替换无效字节，Node encoding 覆盖仍有效。exit_code=0 为成功，非零为 REMOTE_EXIT_NONZERO，无状态/信号/断线为 null 及相应错误；超时/超限返回有界部分输出。终止/关闭通道不证明远端进程已停止，真实输出不按日志脱敏规则改写。
+
+### 8.4 单操作通道、取消与 force close
+
+每个 SessionOperation 在任何 await 前登记取消标志和 opener 所有权。采用 `connection.create_session(session_factory, command=原字符串, encoding=None, request_pty=False)`；session 回调登记 channel，正常完成后关闭 stdin，并复用现有有界读流/退出码逻辑。无 PTY、不自动选择或包装 bash/cmd/PowerShell，不复制上次命令的环境。
+
+SessionOperation 的业务 worker 与 MCP 请求任务分离；force 取消业务 worker，再由 OperationRunner 将可观察的终态映射为工具结果，不能直接 cancel 外层 ASGI/request task 而使 execute 丢失原定错误信封。HTTP 连接本身已断开时仍按原所有权清理，但不承诺可交付结果。
+
+必须覆盖三个取消窗口：channel-open 确认前、channel 已取得但 exec 确认前、exec 已接受但上层尚未拿到结果。opener 在必要窗口屏蔽调用者取消，由 Operation 持有并观察结果；关闭标志先设置，迟到的 connection_made 立即关闭自己的 channel，不能继续发送新 exec。已发送 exec 结果不明时不重发。
+
+close_session 的原子行为：
+
+| 状态 | force=false | force=true |
 | --- | --- | --- |
-| list_nodes | `name?: str, group?: str, tags?: list[str]` | `{"nodes": [PublicNode]}` |
-| execute_command | `name: str, command: str` | `{"stdout": str, "stderr": str, "exit_code": int或null, "duration_ms": int, "timed_out": bool, "output_limited": bool}` |
-| upload | `name, local_path, remote_path, protocol="sftp", recursive=false, overwrite=false` | TransferResult |
-| download | `name, local_path, remote_path, protocol="sftp", recursive=false, overwrite=false` | TransferResult |
+| IDLE 且有效 | 预留关闭资格，started 成功后转 CLOSING、结算并删 ID | 同左 |
+| BUSY | SESSION_BUSY，ID 不变、命令继续，idle 不重置 | 先预留并拒新执行，started 成功后转 CLOSING，再请求取消该 Operation，等待其 opener/通道/readers/清理及审计终态 |
+| CLOSING 或已有关闭资格预留 | SESSION_CLOSING | 加入已有关闭 future，不重复取消/释放 |
+| 已到期/删除/未知 | SESSION_UNAVAILABLE | SESSION_UNAVAILABLE |
 
-list_nodes 的筛选按 AND 组合；tags 为 ALL 匹配，`[]` 等于无标签限制；保持配置中的 Node 顺序。
-name 与 group 均精确匹配；查询列表无匹配返回空数组，实际操作的未知 name 返回 NODE_NOT_FOUND。
-protocol 只允许 `sftp`/`scp`；recursive=false 遇到目录返回 RECURSIVE_REQUIRED；不提供跟随链接开关。
-远端路径是非空的目标协议路径，支持空格/中文；不做 Windows 本地路径规范化、不扩展 `~` 或通配符。
-TransferResult：direction、protocol、files_transferred、directories_created、bytes_transferred、skipped_links、partial、duration_ms。
-返回最终结果，不返回进度任务 ID；operation_id 仅用于日志关联，不提供任务查询/终止接口。
+关闭资格是锁内可撤销的 close_reservation 字段，覆盖 started 的锁外等待间隙；新 execute 见此字段即 SESSION_CLOSING，reaper 不抢走仍由关闭调用持有的对象。started 失败撤销资格，保留原 ID/在途任务和原 idle 起点；成功后同锁提交不可逆 CLOSING，再取消或删除。execute 与 close 的先后由同一锁决定，忙碌 normal close 不设置资格。force 导致原 execute 在可返回时得到 OPERATION_CANCELLED 和有界部分输出；若命令已先结束则保留其真实结果，不把已完成结果改写成取消。close 成功只表示本地 ID 与所拥有资源已结算。
 
-建议统一信封：`{"ok": true, "operation_id": "随机UUID", "data": {...}, "error": null, "audit_warning": false}`；审计完成写入失败时 audit_warning 为 true。
-失败仍返回相同信封，`ok=false`、`error={"code":"...","message":"固定安全描述"}`；允许 data 携带已获取的部分结果。
-命令 exit_code=0 为成功；非零为 REMOTE_EXIT_NONZERO 且保留 stdout/stderr/exit_code；未知状态以 null 表示。
-MCP 工具失败映射为工具结果的 isError；不把业务错误伪装成 HTTP 500，也不手写 MCP JSON-RPC 编解码。
-SDK/HTTP 输入校验响应也须清除原始 input 和底层异常，不能依赖库的默认报错展示。
+清理优先 terminate/close 自己的 channel、取消并 join readers、观察 opener 和 channel.wait_closed；必要时只 abort 自己的 channel，不能沿用“任何异常都 abort 整条连接”的旧兜底。同 transport 其他 ID、通道、idle 均不受 force 关闭影响。只有实际物理断线/协议损坏才走 8.5 的整条失效路径。
 
-### 6.3 公开错误类别
+SSH 协议可能永不确认 channel-open/close。尚无可关闭句柄的 opener 不能裸取消后丢弃，也不能为了强制收敛误关其他 ID。等待到关闭预算上界时返回 SESSION_CLOSE_FAILED，保留 CLOSING 记录、槽位和受监管 finalizer；迟到句柄仍关闭，完成后才删 ID。再次 force 可等待同一 future；无新增管理工具。不谎报“成功关闭”或提前复用该槽位。最后 ID 已结算但物理 wait_closed 尚未完成时物理账本仍占位，物理关闭失败也为 SESSION_CLOSE_FAILED，不重新激活已删 ID。
 
-| 类别 | 场景与公开信息 |
-| --- | --- |
-| INVALID_ARGUMENT / NODE_NOT_FOUND | 参数不符 / 指定 name 不存在；不回显整个输入对象 |
-| COMMAND_REJECTED | FilterPolicy 拒绝；不返回规则内容或整段被拒命令 |
-| SSH_CONNECT_FAILED / SSH_AUTH_FAILED | 地址解析、连接、认证失败；只包含 Node name 和固定描述 |
-| HOST_KEY_CHANGED / HOST_KEY_STORE_FAILED | 主机公钥变化 / 无法可靠保存；不返回端点或底层异常 |
-| OPERATION_TIMEOUT / OUTPUT_LIMIT_EXCEEDED | 超过总截止时间 / 实际输出超限；命令可附截断后的真实输出 |
-| REMOTE_EXIT_NONZERO / EXECUTION_FAILED | 非零退出 / 无可用退出状态、通道异常 |
-| LOCAL_IO_FAILED / REMOTE_IO_FAILED | 读取/写入失败；不附连接串、完整远端诊断或密钥文件路径 |
-| PATH_NOT_FOUND / TARGET_EXISTS / PATH_TYPE_CONFLICT | 路径不存在、普通目标已存在、类型冲突 |
-| RECURSIVE_REQUIRED / UNSUPPORTED_FILE_TYPE | 目录需显式递归 / 非普通文件与目录 |
-| PROTOCOL_UNAVAILABLE / SCP_PATH_UNSUPPORTED | 缺子系统或 scp、无法安全表达路径；不静默换协议 |
-| AUDIT_UNAVAILABLE / SERVICE_STOPPING / INTERNAL_ERROR | 审计不可用、退出中、未分类异常；只返回固定描述 |
+HTTP 断开/请求取消只通知其 SessionOperation 做同样的局部清理，不按 HTTP 连接批量删除 ID；健康且清理完成的 ID 可回 IDLE，清理不能证明完成则转 CLOSING。MCP stateless 下跨 POST 的 notifications/cancelled 不能依赖 SDK 的临时 request map；force close 必须通过进程级 session_id→Operation 所有权实现。客户端没收到返回结果不证明命令未执行。
 
-配置错误仅向启动终端显示字段位置与类别，不显示秘密、连接值、整份 Pydantic 错误或 traceback。
-网关产生的 SSH/SFTP/SCP 异常消息及远端 scp stderr 属于内部诊断，不能当作命令真实输出直接回传。
-用户 execute_command 的 stdout/stderr 是目标真实输出，允许包含命令主动查询到的主机信息；不承诺自动阻止。
+### 8.5 SSH keepalive、断线与 TOFU
 
-## 7. 技术选型
+- 建连显式设置 `keepalive_interval=limits.ssh_keepalive_interval_s`，默认 15 秒；其作用是 SSH server→node 链路在无入站数据时发保活，不是 MCP 心跳或 connect timeout。
+- keepalive 不调用逻辑 ID 的 activity/idle 更新，不为避免到期而发送用户命令。保活失败、observer.connection_lost 或明确 is_closed 进入统一断线路径。
+- 实际断线原子停止该物理连接接收分配/执行，使所有关联 ID 不可入场；在途命令保留已知输出/退出状态或明确未知，清理仍由原所有者完成。随后删除归属并结算物理账本。
+- 已失效 ID 不重新连到同节点或其他连接；只能由用户显式 connect 获得新 ID。任何已发送命令均不自动重放；单通道被远端 MaxSessions 拒绝不是物理断线，不应连带失效其他 ID。
+- 保留 HostKeyStore 的 host+port 端点身份、真实握手验证、认证成功后原子保存、保存成功才发布连接、变化拒绝。多 Node 别名共享 TOFU 端点锁不等于共享 NodePool。
+- 保留 OS 单写者锁、同目录临时写入/flush/fsync/原子替换及损坏/写入失败拒绝；known_hosts 不受 reload 更新。首次信任风险和停服核验换 key 流程不变。
 
-| 选择 | 理由、备选和代价 |
-| --- | --- |
-| Python 3.14 + uv/.venv | 遵循现有项目；不回退解释器解决依赖问题，先验证所选依赖在 3.14 的安装/运行 |
-| 官方 Python MCP SDK + Streamable HTTP | 使用标准工具/schema/生命周期实现；不自写协议；SDK 具体稳定版本和 API 在实施 smoke 后锁定 |
-| AsyncSSH | 同一异步体系支持 SSH、SFTP、原生 SCP；替代 Paramiko + 线程包装，代价是需要异步取消与关闭测试 |
-| Pydantic | 配置与公开 DTO 各有独立类型；明确字段出现与 null；禁用默认值泄露式错误输出 |
-| python-dotenv | 只负责可选 `.env` 解析，环境变量优先；不让其他库自行搜索多个父目录的 `.env` |
-| 标准库 JSON/logging/pathlib/asyncio | 无数据库或审计平台；Windows 文件锁使用标准库平台能力，原子替换失败明确报错 |
-| pytest + 异步测试支持 | 核心替身测试、真实 HTTP 与隔离 SSH fixture；仅引入这些测试所需的开发依赖 |
-| 现有 uv_build | 保留打包约定，产出 wheel/sdist 到 dist/；不新增 Windows 可执行文件打包要求 |
+### 8.6 审计、脱敏与原子顺序
 
-官方 SDK 提供 Streamable HTTP；HTTP 规范要求校验 Origin，并建议本地 loopback 和认证。
-AsyncSSH 官方文档区分 SFTP 与原生 SCP；其 SCP 递归默认跟随源链接，不能直接当作本设计的安全递归实现。
-资料：`https://modelcontextprotocol.github.io/python-sdk/`、`https://github.com/modelcontextprotocol/python-sdk`、`https://modelcontextprotocol.io/specification/2025-11-25/basic/transports`。
-资料：`https://asyncssh.readthedocs.io/en/latest/api.html`、`https://github.com/ronf/asyncssh`。
-不固定未经运行验证的“最新版本号”；实现阶段验证兼容版本范围并生成 uv.lock，避免混用不同 SDK 主版本示例。
+所有四工具及参数/ID/忙碌/容量拒绝继续经过统一 started/finished 与固定 OperationRecord 投影。已知 ID 的 node_name 在入场时由其冻结归属解析，不重新查同名新节点。新增 `session_ref`（session_id 的 SHA-256 十六进制摘要）和 force 白名单字段；原始 session_id 不写日志，operation_id 仍关联调用。connect 成功的 finished 可带 session_ref；拒绝输入不记录完整 args。
 
-## 8. 横切关注点与生命周期
+保留原始 command 的“先秘密字面量、再正则”脱敏，不记录 Token、密码、passphrase、私钥、ResolvedNode、原始 SDK/SSH 异常、完整 stdout/stderr。删传输路径、协议、文件统计投影；file/console/both 的统一序列化和错误语义见 13.2。
 
-### 8.1 HTTP、启动与退出
+先在状态锁内进行可撤销的本地预留/BUSY 判断，锁外写 started，成功后才有远端副作用或不可逆 close；started 失败撤销预留，不发命令、不关 ID。锁外写 finished，失败保留真实结果、audit_warning=true 并禁止后续新业务调用直到重启。即使审计不可用，idle、断线、已开始的 closing 和退出清理仍要继续，不能以审计门禁阻止内部资源释放。
 
-1. 加载参数与 `.env`，检查非空 Bearer，再解析/继承/验证 JSON、秘密、密钥、编码、过滤与脱敏正则。
-2. 获取状态单写者锁，加载 known_hosts，打开操作日志；任一步失败则清理已打开资源、非零退出且不监听 HTTP。
-3. 创建共享服务并注册四个工具；建议 MCP 路径固定 `/mcp`，无额外文件、管理或健康检查 HTTP API。
-4. HTTP 最外层先检查 Authorization，常量时间比较 Token；缺失/格式错误/不匹配均统一 401，不记录原始 Header。
-5. 所有 MCP 方法和后续请求均检查认证；Origin 缺省允许，存在则精确匹配 allowed_origins，否则 403。
-6. 不启用浏览器 CORS 通配、不把 MCP session ID 当 Token、不提供 OAuth 或用户/节点权限系统。
-7. 退出先拒绝新调用，再按宽限期等待/取消在途操作；关闭通道、会话、日志与状态锁，清理后台回收任务。
+publication 的锁序沿用“审计 redaction barrier → 会话状态锁”；普通操作不得持状态锁再等待审计。新凭据在 generation 可见前纳入脱敏；旧秘密至少覆盖旧 Operation/连接清理，允许沿用现有进程期单调秘密并集。审计故障不回滚已完成的命令、关闭或 catalog 发布，更不重放副作用。
 
-### 8.2 SSH 连接与 TOFU
+## 9. 部署与迁移交付
 
-- SessionManager 按 Node name 保存一条可复用连接与一项在途建连任务；每个操作租用独立通道。
-- 同 Node 同时首次连接等待同一任务；调用者取消不取消其他等待者所需的建连；结果失败时移除任务并关闭半连接。
-- 建连失败只影响当前调用；下次调用可重新建连，不缓存失败，不自动重试已经发送的命令或文件写入。
-- 空闲计时只在无租约时生效；断开的连接立即移除；回收与租用通过同一状态锁避免关闭在用连接。
-- 全局/Node 操作额度统一获取顺序；等待包含在操作总时限内；建连时限取剩余总时限与 connect_timeout_s 的较小值。
-- HostKeyStore 使用配置 host 的稳定规范化形式与 port 作为身份，同端点的多个 Node 不重复首次信任。
-- 已存在端点只允许匹配已记录公钥；不因 key 类型、别名 Node 或重新认证而自动接纳另一把公钥。
-- 新端点在实际 SSH 握手中验证公钥持有证明，暂存待信任键；认证成功后保存，保存成功前不向调用者发布连接。
-- 不采用先裸取 key 再关闭校验重连的流程；认证失败不新增信任记录；保存失败立即关闭连接。
-- 同端点握手到持久化期间持有异步端点锁；不同端点通过存储写锁合并当前快照，避免并发更新丢失。
-- 进程启动对独立 lock 文件取得 Windows OS 文件锁并持有至退出，第二个共享状态写者拒绝启动；不能只检测文件是否存在。
-- 已有文件损坏则拒绝启动；新文件可为空。临时文件与 known_hosts 同目录，写入、flush/fsync、关闭后原子替换。
-- 替换失败不降级成直接覆盖；异常清理临时文件；不承诺超出 Windows 文件系统能力的断电持久性。
-- known_hosts 为服务独占状态，运行中不支持人工改写；密钥正常轮换由管理员停服核验、移除指定记录、重启重新 TOFU。
-- 首次信任仍可能遇到首次连接中间人风险；这里按已确认 TOFU 要求实现，不改为预配置主机密钥。
-
-### 8.3 命令执行与过滤
-
-- FilterPolicy 默认为 blacklist，两列表皆空；全部正则启动时编译，无效表达式拒绝启动。
-- blacklist 对原始 command 做正则 search，任一命中即拒绝；无命中允许，空列表允许全部。
-- whitelist 至少一条对整段原始 command fullmatch 才允许；空列表拒绝全部；不隐式加入 DOTALL 等 flags。
-- 不 trim、拆行、展开变量或先改写 command；允许管道、分号、重定向与多行，不设置固定字符拒绝规则。
-- 过滤只约束 execute_command，不把内部文件协议控制命令混入用户规则；其能力边界必须写进用户文档。
-- 命令以原始字符串发送 SSH exec、无 PTY，stdin 关闭；使用服务默认 shell，不加 bash/cmd/PowerShell 包装。
-- 并行读取 stdout/stderr 的字节流，共享累计限额；缓冲最多 max_output_bytes，收到超出字节才判为超限。
-- 保存每个流保留下来的字节前缀，使用增量解码处理跨块字符；最终分别返回 stdout/stderr。
-- 超时/超限时请求终止并关闭本次通道，返回部分输出与明确错误；共享连接未损坏时仍可复用。
-- SSH 通道关闭或终止请求不证明远端进程已被杀；结果与文档明确远端进程可能继续运行，不提供后台管理承诺。
-
-### 8.4 文件传输共同规则
-
-- 两个工具共享同一 SessionManager 和操作额度；SFTP/原生 SCP 的文件数据通道必须真实独立且禁止静默回退。
-- local_path 检查为 Windows 驱动器绝对路径或 UNC 绝对路径，拒绝相对路径及 `C:relative`；不经 `host:path` 解析。
-- local_path 按共享工作目录语义使用，不新增虚构的远程客户端文件访问或传输 HTTP API。
-- 目标路径按目标协议解释；SFTP 使用目标服务器的路径表示，SCP 还受目标默认 shell 引号及 scp 实现影响。
-- 单文件目标是精确文件路径；目录目标是精确目录根路径，复制其内容，不隐式追加源 basename。
-- 单文件目标父目录必须存在；目录递归可创建目标根及内部目录，根的父目录仍须存在；空目录也复制。
-- 已有普通文件在 overwrite=false 时拒绝；overwrite=true 只覆盖普通文件，文件/目录类型冲突不自动删除。
-- 已有目录可合并，但每个已有文件仍遵守 overwrite；不提供整棵目录事务、断点续传、重试、属性/ACL 保真承诺。
-- 源链接跳过并计数；源根为链接则返回零文件与 skipped_links=1；目标链接拒绝使用，不删除或跟随。
-- Windows 本地按 lstat/reparse 属性检查，建议保守跳过所有 reparse 项，包括 junction；文档说明云占位文件可能因此被跳过。
-- 遍历过程中不进入链接目录，普通特殊文件拒绝；传输时复查所操作项，检查范围限于文件遍历与写入，不创建路径授权系统。
-- 下载端不接受远端条目的绝对路径、`..` 越界或意外 basename；防止协议返回的名字逃出本次目标根。
-- SFTP 使用不跟随链接的元数据遍历；默认覆盖拒绝使用排他创建，避免单纯 exists 后直接截断。
-- 本地下载同样排他创建；overwrite=true 也先拒绝链接/类型冲突；失败尽力移除本次新建的不完整文件。
-- 目录遇错立即停止，已完成文件保留；partial 与计数说明部分完成，不能把失败描述为事务回滚。
-- overwrite=true 的旧内容不承诺可恢复；服务通过已有普通文件检查、同服务并发协调和协议支持的提交方式提供合理操作语义，不对任意外部或不可信写者提供强安全沙箱或绝对原子保证。
-- 传输记录文件计数与字节数，不将文件内容载入 ToolResult/日志；目录条目不组成无限增长的公开清单。
-
-### 8.5 SCP 元数据辅助与实现边界
-
-AsyncSSH 原生 SCP 会复制链接目标内容，不能直接用裸递归 SCP 满足“默认跳过链接”；SCP 本身也不提供 SFTP 式的目录遍历和文件提交元数据操作。
-
-明确建议采用方案 A：SCP 文件内容真实通过原生 SCP 通道传输；同一 SSH 连接另用 SFTP 仅做目录遍历、链接检查、存在性检查和必要的提交元数据操作，不用 SFTP payload 冒充 SCP。
-选择 `protocol=scp` 时，目标必须同时提供可用的 `scp` 程序和 SFTP 子系统；任一能力缺失均返回 `PROTOCOL_UNAVAILABLE`，不得静默回退为 SFTP。
-目录传输按已检查且不含链接的文件清单逐项使用 SCP 传输，禁用裸递归 SCP；源链接跳过并计数，目标链接拒绝使用。
-已有普通文件在 `overwrite=false` 时拒绝；在 `overwrite=true` 时按服务内并发协调、临时文件及目标支持的提交能力执行。`overwrite=false` 使用目标支持的排他创建/无覆盖提交；能力不足时明确失败。
-上述覆盖语义针对服务已知的普通文件和同服务并发，不对任意外部或不可信写者提供强安全沙箱或绝对原子不覆盖保证。
-SCP 传输仍受目标默认 shell、远端 scp 程序和路径引号语义影响；中文/空格路径及 Windows 目标兼容性必须实测，不按 `os_type` 自动选择 shell，不增加 shell 包装或检测要求。
-不能安全表达的路径返回 `SCP_PATH_UNSUPPORTED`；不安装目标工具、不拼接未经核验的命令。
-
-### 8.6 操作记录、脱敏与失败策略
-
-OperationRecord 建议字段：operation_id、started_at（UTC ISO 8601）、node_name（列表查询为 null）、tool、operation、
-command 或 local_path/remote_path、protocol、duration_ms、success、error_code、exit_code、partial、计数。
-持续时间使用单调时钟；固定操作名和 JSON 序列化避免换行注入伪造日志行。
-
-- 建议每次调用先写 started，再写 finished；两条以 operation_id 关联，崩溃时留下未完成调用线索。
-- 命令被过滤、未知 Node、传输失败也记录；认证失败只写固定 HTTP 安全事件，不记录未经认证的请求正文。
-- 禁止记录 Authorization、Token、password、passphrase、私钥内容、ResolvedNode、原始 SDK/SSH 异常和 SSH 调试数据。
-- 对命令及用户提供路径先替换内存中已知秘密字面量，再按 logging.redact_patterns 顺序完整替换匹配为 `[REDACTED]`。
-- 脱敏正则启动时编译，无效拒绝启动；不在日志输出规则本身；过滤匹配使用脱敏前的原始命令。
-- 不默认保存 stdout/stderr、文件内容或完整 HTTP 请求；工具向 Agent 返回的真实命令输出不经过日志脱敏规则改写。
-- 脱敏不能识别未知任意命令中的所有秘密；文档要求管理员配置适合的规则，避免把敏感参数直接嵌入命令。
-- 日志启动打不开则拒绝启动；运行时 started 写入失败则 AUDIT_UNAVAILABLE，本次不触发远端操作。
-- finished 写入失败时保留真实执行/传输结果并附 `audit_warning=true`，向 stderr 写固定告警，后续新操作拒绝直到重启恢复。
-- 不自动重放已执行操作以补日志；审计写入失败不能撤销远端副作用，也不能为了“成功日志”覆盖真实执行结论。
-- 使用单一同步写入/轮转锁，必要本地文件 IO 放在线程边界；不引入日志队列丢弃策略或外部日志服务。
-
-## 9. 部署与环境
-
-- 建议开发启动：在 Windows 项目目录用 uv 建立 Python 3.14 `.venv`，同步锁定依赖后执行现有控制台命令。
-- 运行只需本机账户、配置/秘密/状态文件读写权限、可用端口及到 SSH 目标的网络；不新增容器部署要求。
-- 开发/测试用隔离目录和假凭据；实际配置、`.env`、密钥、known_hosts、操作日志和测试临时状态不得入 Git。
-- `.gitignore` 后续明确包含 `config.json`、`.env`、`secrets/`、`runtime/`；保留 `.env.example` 与配置示例可跟踪。
-- 不默认读取用户 `~/.ssh/config` 或 known_hosts，以免连接参数和首次信任状态来源不确定。
-- 仅一个服务进程拥有某套运行状态；更改 JSON、环境变量、Token 或 known_hosts 均通过停服与重启生效。
-- 默认监听 loopback；扩展远程网络部署、TLS 代理和多用户访问不属于本版交付，不为其新增端点。
-- `uv build` 生成 `dist/` 内版本 0.1.0 的 wheel/sdist；版本来源沿用 pyproject.toml，不复制一份易漂移版本常量。
-- 用户文档覆盖启动、MCP HTTP/Bearer 接入、配置继承、过滤语义、路径语义、协议依赖、TOFU 恢复和日志边界。
-- 构建产物 smoke 应在干净 Windows 环境安装后验证入口/版本和最小 HTTP 工具调用，不把源码目录可运行等同于产物可用。
+- 保留 CLI、`--config`、`--env-file`、启动环境优先级、loopback 默认与单 worker；无额外 HTTP 文件/管理端点、stdio 桥接或控制服务。
+- 不新增运行数据库；逻辑 ID 与连接状态为内存资源，重启后重新发现/连接。实际 config、inventory、.env、密钥、known_hosts、日志和测试临时状态不入 Git。
+- 每个实现任务同步修改其 README、`config.example.json`、必要 `config.inventory.example.json`／`examples/http_client.py`、相关测试与兼容记录；样例只含占位和无副作用演示，不执行真实节点命令来验证文档。
+- 文档明确旧字段拒绝、旧 execute 契约不兼容、四工具流程、独立 exec、容量、idle/keepalive 区别、TOFU、取消未知结果及审计门禁。
+- 迁移由管理员按说明改旧配置并重启；不访问或自动重写真实 .env/凭据。产物 wheel/sdist 与隔离安装 smoke 随 TASK-013 验证，不能用源码可运行代替产物证据。
 
 ## 10. 架构决策记录（ADR）
 
-### ADR-01：同机 Windows 的模块化单体
+### 10.1 既有决策沿革与有效范围
 
-背景：Agent 与服务同机，当前代码只有控制台占位。备选：跨平台服务、拆分文件服务、客户端桥接。
-决策：一个 Windows Python 进程，HTTP MCP 与本地文件访问同生命周期，保留既有入口。
-后果：部署与文件语义简单；不支持把任意远端客户端路径直接解释为服务本地文件，也不承担 Linux 服务端兼容测试。
+| ADR | 保留的决定／本次优先关系 |
+| --- | --- |
+| ADR-01：Windows 模块化单体 | 保留单进程、Windows 本地基线；旧“共享目录文件传输”部分由 ADR-13 删除 |
+| ADR-02：AsyncSSH + 官方 MCP SDK | 保留第三方边界；HTTP 模式由 ADR-12 明确，不因本次需求升级协议/依赖 |
+| ADR-03：配置继承与公开投影 | 保留组内继承和显式白名单；旧“所有配置仅重启”已由 ADR-10/11 限定为 service 固定配置 |
+| ADR-04：TOFU 与单写 known_hosts | 全部保留；端点信任共享不意味着合并 NodePool |
+| ADR-05：同步命令与原始正则 | 保留过滤与输出/未知结果边界；输入与资源模型改为 ADR-14/15 |
+| ADR-06：SCP 用 SFTP 辅助元数据 | 历史决定，目标版本整项退役，由 ADR-13 取代；不再作为开发约束 |
+| ADR-07：本地审计门禁 | 保留，目的地扩展沿用 ADR-09，补 session_ref 与自动清理边界 |
+| ADR-08：list_nodes 无筛选全量 | 保留现有契约，不新增 all 或独立 group 工具 |
+| ADR-09：多目的地审计 | 保留 file/console/both、统一投影与全体成功门禁 |
+| ADR-10：inventory 原子代际 | 保留；旧 lease/配额表述改由 13.3 的固定 ID 与跨 revision 物理账本落实 |
+| ADR-11：原生父目录监视 | 继续有效，见 13.4；不改纯轮询，不新增手动入口 |
 
-### ADR-02：异步 SSH 与官方 MCP SDK
+### ADR-12：MCP HTTP 无状态，SSH 状态独立
 
-背景：HTTP 调用等待 SSH IO，需同时支持 SFTP/SCP。备选：Paramiko + 工作线程、自写 MCP/SSH 封装。
-决策：AsyncSSH + 官方 SDK Streamable HTTP，SDK 和第三方类型留在适配器边界。
-后果：共享事件循环、取消和连接复用更直接；Python 3.14 与所选依赖 API/Windows 文件行为必须先 smoke，未验证不能宣称兼容。
+背景：有状态 MCP session 有空闲失效与客户端重建成本，SSH 句柄不应随 HTTP 会话变化。备选：延长/禁用 HTTP idle、客户端持续重建、使用现有 SDK stateless 分支。
 
-### ADR-03：静态配置、字段继承与公开投影
+决策：`StreamableHTTPSessionManager(json_response=True, stateless=True)`；保留现有认证、Origin 和 JSON，不保存 Mcp-Session-Id，不升级 SDK/协议。后果/成本：无跨请求的 SDK transport session 状态；取消与 SSH 资源监督须由领域 Operation 管理，第三方客户端行为仍需各自验证。
 
-背景：管理员统一维护连接信息，Agent 不得覆盖。备选：动态管理工具、数据库、深层合并和公开全量配置。
-决策：组内按字段浅合并，列表替换；启动生成只读快照；PublicNode 显式字段构造。
-后果：容易复现并测试，重启才生效；显式 null 的清除语义和秘密引用必须被完整记录在文档中。
+### ADR-13：彻底移除专用文件传输
 
-### ADR-04：TOFU 与单写者 known_hosts
+背景：最终工具范围只需发现、连接、命令和关闭。备选：仅隐藏工具、保留内部 SFTP/SCP、全面删除。
 
-背景：用户已选择首次接受后续拒绝变化。备选：严格预配、关闭校验、跨进程复杂状态协调。
-决策：实际握手验证、认证成功后原子保存、端点去重和状态单写者锁，持久化成功才发布连接。
-后果：兼顾首次使用与后续检测；首次中间人风险保留，正常轮换需要管理员停服核验，状态写入失败会阻止连接使用。
+决策：删除工具和运行实现以及专用依赖/配置/模型/测试/用法；ADR-06 归历史，不加替代传输入口。后果/成本：缩小运行面，但属于不兼容功能移除，需清理分散的混合测试和公开样例；通用 SSH/认证依赖保留。
 
-### ADR-05：同步命令与原始正则规则
+### ADR-14：显式逻辑 ID 与两级容量
 
-背景：首版只需等待命令结果，允许任意 shell 语法。备选：后台任务系统、shell 解析器、固定危险字符拦截。
-决策：同步等待、原始字符串 search/fullmatch、输出/时限有界，不强制目标 shell。
-后果：规则可预测但不是沙箱；复杂正则成本由管理员承担，超时不能证明远端进程已终止。
+背景：客户端需明确持有执行句柄、独立 idle 与单任务规则。备选：沿用 name 隐式 lease、每 ID 独占物理连接、ID 多对一连接。
 
-### ADR-06：SCP 的 SFTP 元数据辅助方案
+决策：随机 session_id 固定绑定物理连接；默认每连接 10 ID／每 Node 5 连接；同 ID 单任务立即拒忙，移除旧全局/Node 操作 semaphore。后果/成本：提高复用并保留独立生命周期；必须原子预留并跨旧新 revision 计数，无法由 50 固定常量或 OpenSSH MaxSessions 代替本地规则；没有额外全局操作保护门槛。
 
-背景：需求同时要求真实 SCP payload、递归传输默认跳过链接和已有文件默认拒绝覆盖；裸递归 SCP 会跟随源链接，SCP 本身缺少目录遍历和提交所需的元数据操作。
-备选：裸递归 SCP（不能满足链接边界）；采用 SFTP 元数据辅助（增加 SFTP 子系统依赖）；降低链接/覆盖保证（不符合已确认要求）。
-决策：采用并明确建议方案 A：SCP payload 真实走原生 SCP；SFTP 仅做目录遍历、链接检查、存在性和必要提交元数据。目录逐项传文件，禁用裸递归 SCP；目标缺少 scp 或 SFTP 时返回 `PROTOCOL_UNAVAILABLE`，不回退协议。
-后果：保持 SFTP/SCP 的真实协议区分并满足链接边界，但 SCP 模式增加 SFTP 子系统前提；覆盖语义依赖已有普通文件检查、同服务并发协调和目标支持的提交能力，不对不可信外部写者承诺强安全沙箱或绝对原子保证。用户随整体设计与任务拆分统一审阅确认。
+### ADR-15：通道所有权先于 ID 删除
 
-### ADR-07：本地操作日志与写入失败
+背景：force close 一个 ID 不能打断同 transport 的其他 ID，而当前错误兜底会整条 abort。备选：整条物理连接终止、提前释放后后台不管、保留单操作 opener/通道所有权。
 
-背景：要追踪副作用而不持久化全部内容。备选：仅 best effort、操作失败即自动重试、外部审计服务。
-决策：轮转 JSON Lines，开始记录失败不执行，完成记录失败保留实际结果并禁止后续新操作，显式提示审计警告。
-后果：没有外部依赖且不会因日志失败重复执行；故障需要管理员恢复并重启，无法保证崩溃时总能写出完成记录。
+决策：关闭先锁住 ID 入场，局部取消并结算 Operation 后删 ID；迟到 opener 由监督任务关闭。无法有界确认关闭则返回 SESSION_CLOSE_FAILED 并保留 closing 占位，不宣称成功。后果/成本：需要半开与迟到通道测试；异常远端可暂时占住容量，宁可明确失败也不误伤其他 ID，不承诺杀死远端进程。
 
-## 11. 供整体确认的取舍与实施验证风险
+### ADR-16：业务错误全部走工具信封，迁移显式拒旧
 
-本稿明确建议采用第 8.5 节和 ADR-06 的方案 A：SCP payload 真实走 SCP，SFTP 仅作目录遍历、链接检查、存在性和必要提交元数据通道；SCP 目标需要同时具备 `scp` 和 SFTP，缺失时明确 `PROTOCOL_UNAVAILABLE`，不静默回退。该建议由用户随整体设计与任务拆分统一审阅确认，不另设独立产品澄清问题。
+背景：缺 ID、容量等是工具用例失败；SDK 前置校验可能绕过现有结果与审计。旧配置字段的含义不能安全直接迁移。备选：HTTP 4xx、默认 SDK 校验、宽松 schema/静默兼容、显式领域校验与拒旧。
 
-目录传输按已检查清单逐项传输，禁用裸递归 SCP；覆盖操作针对已有普通文件与同服务并发提供合理语义，可使用临时文件和目标支持的提交能力。`overwrite=false` 使用目标支持的排他创建/无覆盖提交，能力不足时明确失败；不对任意外部或不可信写者承诺强安全沙箱或绝对原子不覆盖。
+决策：保留 low-level 显式 dispatch，公开 required 不变，业务校验返回统一 HTTP 200 CallToolResult；协议/鉴权照标准。移除键明确 CONFIG_FIELD_REMOVED，不自动沿用 300/16/4。后果/成本：客户端必须保存新 ID、管理员须改配置；需要协议与业务错误分层测试和同步迁移文档。
 
-实施验证风险：
+## 11. 风险与实施验证事项
 
-- Python 3.14 依赖组合、官方 SDK/AsyncSSH API 和打包产物需在开发阶段验证；本设计不固定未经验证的版本号。
-- Windows 目标的默认 shell、原生 scp 路径引号和 SFTP 路径映射存在实现差异，需要实测；不增加 shell 自动检测或包装要求。
-- 中文/空格应覆盖两种协议，二进制比较哈希；不把 Linux 目标测试通过推广成 Windows 目标全部兼容。
-- reparse 保守跳过可能跳过云文件；外部进程改路径、网络断开和进程崩溃可能留下部分结果，文档需如实说明。
-- Node description/tags 是管理员编写的公开元数据，管理员不得把连接凭据写入其中；未知命令秘密不能靠通用正则完全识别。
-- 当前只验证配置隔离，不能对真实命令输出中主机信息作无依据的保证；Token 代表全部 Node 权限是明确产品语义。
-- 本次仅修改设计文档；依赖安装、构建、测试、SSH 目标访问和产物验证留待开发阶段取证。
+本次整体设计及任务拆分已于 2026-11-12 确认，没有新增产品歧义；本轮完成需求录入与文档提交，代码实施由后续开发流程推进。新增文件划分、随机 ID 格式、固定错误码、session_ref 摘要、严格拒旧和关闭预算等实现选择已纳入本次整体设计确认。
 
-## 12. 建议的任务拆分
+实施风险及必需证据：
 
-以下为可录入 TASKS 的草稿；整体设计统一审阅后再录入，不在本次直接修改任务文件。
-顺序为 TASK-001 → TASK-002 → TASK-003 → TASK-004 → TASK-005 → TASK-006；测试随对应模块交付。
-共同字段：状态“待开发”，设计需确认“否”，创建时间/更新时间 `2026-11-03`；实际日期按正式录入日更新。
-各项设计文档 `agents/designs/TASK-xxx.md` 和开发历史 `agents/dev_history/TASK-xxx.md` 由后续流程填写；所有任务均为“待开发”，无额外 TASK-005 阻塞。
+- 真实 channel-open/exec 确认窗口需要隔离 SSH 协议 fixture；不能只用“替身返回 process 后取消”证明 force 隔离。
+- 无响应的远端可造成 closing 占位；必须明确失败、保留所有权并验证迟到收敛，不能以连接级 abort 或提前归还容量掩盖。
+- 删除两类旧 semaphore 后允许所有已分配 ID 并发；内存使用受节点数、可配置 ID 数和每命令输出限额共同影响，不另加未经要求的全局限制。
+- 远端 MaxSessions、默认 shell、编码、权限和断线行为按目标分别验证；不承诺服务分配 10 ID 就一定能同时开 10 个远端通道。
+- 单 Token 无上下文强隔离；随机 ID 不能解决多主体授权。list_nodes 元数据不得包含凭据，真实命令输出不保证隐藏主机信息。
+- Windows/Linux watcher、实际 SSH 目标、Pi-Desktop 缺口必须分别披露；已有兼容记录中的历史实测不证明本次目标行为。
+- 秘密并集、双审计目的地部分写入和不可取消的极端本地 I/O 仍有现有边界，不能为新模型重放命令或回滚实际结果。
 
-### TASK-001：运行骨架与静态配置解析
+本轮仅更新设计及需求文档，未安装/升级依赖、运行测试/构建、访问 SSH 目标或 Pi-Desktop，未读取真实 .env/节点凭据。运行行为须以后续任务的实施与验收证据为准。
 
-- 优先级：高；范围：后端；分支：`task/TASK-001`；依赖/相关任务：无。
-- 目标：建立可启动的 Python 3.14/uv/.venv 项目骨架、配置模型和不可变 Catalog 输入，保留 0.1.0 与既有入口。
-- 范围：cli/app 基础、models/config/errors、`.env` 加载、秘密路径、配置示例、忽略规则及兼容 smoke。
-- 验收：所选依赖在 Windows Python 3.14 安装且最小导入/异步运行成功，提交验证后的 uv.lock，不宣称未验证版本兼容。
-- 验收：自动化覆盖同组继承、不跨组、列表替换、显式 null、组/节点重名、重复 JSON 键、未知字段和无效类型。
-- 验收：覆盖 JSON value/环境引用、环境优先级、缺失秘密、密钥加载、encoding 与安全配置错误；失败均不监听服务。
-- 验收：实际配置/密钥/.env/状态受忽略保护；示例只有占位；入口与版本可核验；测试仅用隔离目录和假凭据。
+## 12. 分阶段任务计划与验收映射
 
-### TASK-002：HTTP MCP、目标目录与操作日志基础
+### 12.1 任务拆分与可工作边界
 
-- 优先级：高；范围：后端；分支：`task/TASK-002`；依赖/相关任务：TASK-001。
-- 目标：提供认证的 Streamable HTTP 和 list_nodes，实现所有后续工具共用的 DTO、错误、审计与 OperationContext。
-- 范围：mcp_server、catalog、operations/audit 基础、共享服务生命周期；不提前实现远端操作。
-- 验收：SDK 客户端通过真实本地 HTTP 完成初始化及 list_nodes；每类 HTTP 请求均拒绝错误 Token，缺失服务 Token 不启动。
-- 验收：Origin 缺省/白名单/非法场景自动化；工具仅接受声明字段，公开结果和异常注入均不泄露配置连接值/凭据。
-- 验收：name/group/tags ALL 精确筛选和空结果有测试；日志记录字段、脱敏、轮转、started/finished 及故障策略均有自动化证据。
-- 验收：停止时释放日志和生命周期资源；未新增文件传输端点、stdio 或节点维护工具。
+本次新增 **TASK-011 → TASK-012 → TASK-013**，整体设计与任务拆分已于 2026-11-12 确认，按此顺序开发；新任务均为待开发，主分支继续 master，既有 001~010 不改。
 
-### TASK-003：SSH 会话复用与 TOFU 主机密钥
+| 新任务 | 交付边界 | 依赖与同步证据 |
+| --- | --- | --- |
+| TASK-011：无状态 MCP HTTP 与文件传输能力退役 | 现有 list_nodes 和旧 name-command 暂作为迁移中间版本可运行；HTTP 已无状态，upload/download 运行面彻底删除。不宣称四工具最终模型完成 | 依赖既有 002/005/007/010；同任务清理传输字段、专用/混合测试、README 和样例，验证剩余命令/审计/reload 可用 |
+| TASK-012：显式逻辑连接与有界 SSH 生命周期 | 一次接通四工具、两级容量、单 ID 执行、close/force、idle、keepalive、单通道取消、审计和 revision 原子性；删除旧 name 执行和 semaphore，没有闲置新会话子系统 | 依赖 011；保留 003/004/009/010 能力，核心边界/取消/reload 测试与迁移文档同期交付，不推迟到 013 |
+| TASK-013：逻辑连接跨模块故障验证与安装产物交付 | 针对已接通功能补真实 HTTP→隔离 SSH→审计→原生 inventory 联动、故障组合与资源回归，修复发现问题，验证 wheel/sdist 和接入示例 | 依赖 012；完善兼容矩阵和产物证据，不承担延迟实现核心功能或补齐全部模块测试的责任 |
 
-- 优先级：高；范围：后端；分支：`task/TASK-003`；依赖/相关任务：TASK-001、TASK-002。
-- 目标：实现配置驱动的 SSH 认证、可靠 TOFU 和可租用的共享连接，错误统一脱敏。
-- 范围：ssh/known_hosts、SessionManager、额度、超时、空闲回收；测试用隔离 SSH 服务和替身，不连接生产节点。
-- 验收：密码、私钥、加密私钥、认证失败、连接超时和断开恢复有测试，未配置的本机默认身份不参与认证。
-- 验收：同 Node 并发只建一次；等待者取消、失败重试、半连接清理、租约与回收竞争不留下坏缓存或误关在用连接。
-- 验收：首次保存、重启复用、密钥变化拒绝、同端点别名并发、不同端点并发写入、状态损坏/写失败/第二写者均有证据。
-- 验收：仅已持久化信任的连接可租用；公开与日志异常注入不含 host/port/username/秘密或原始异常。
+将会话核心与工具接入合为 TASK-012，是因为入场、force 与旧 revision 排空共享同一所有权模型；拆开容易留下未使用的大量代码，或让旧 name 旁路覆盖新规则。代价是 TASK-012 较大，任务内按“配置/模型 → 协调器与 SSH 边界 → 工具/审计/reload 接通 → 同期测试/文档”分步验证，但以完整纵向能力验收。无 UI，不需要 ui-designer。
 
-### TASK-004：同步命令、规则过滤与输出边界
+### 12.2 用户最终需求的可验证映射
 
-- 优先级：高；范围：后端；分支：`task/TASK-004`；依赖/相关任务：TASK-002、TASK-003。
-- 目标：完成 execute_command，按默认 shell 执行原始字符串并返回有界 stdout/stderr/exit_code。
-- 范围：policy、执行适配器、工具绑定及模块测试；不引入后台任务或 shell 检测/包装。
-- 验收：黑名单 search、白名单整段 fullmatch、双空列表语义和无效正则启动失败完整测试，管道/重定向/多行不被固定规则拒绝。
-- 验收：双流大输出、中文跨块解码、非零退出、缺失退出状态、超时/超限部分结果、失败后连接可用性均有测试。
-- 验收：请求同步等待结束，队列/建连纳入总时限；输出累计字节上限正确；日志不保存完整输出，脱敏不改变执行字符串。
-- 验收：结果与文档不把通道关闭当成远端进程已终止；全部类别映射为稳定脱敏结果。
+| 用户需求 | 设计位置 | 验收证据与任务 |
+| --- | --- | --- |
+| 1 无状态 HTTP、JSON/安全、SDK 不升级 | 6.3、7、8.1、ADR-12 | 011：真实 HTTP 无 Mcp-Session-Id 初始化/后续调用/换连接；认证/Origin 回归。013：跨客户端实例与 idle 边界；Pi 未测明确标注 |
+| 2 仅四工具、彻底删传输 | 4、6.1、6.5、ADR-13 | 011：运行实现/专用字段/测试用法删除，无隐藏直调；012：tools/list 恰四项，旧工具不能副作用 |
+| 3 每 connect 新 ID、执行只认 ID | 5.1、6.1~6.3 | 012：相同 name 多次 connect 不同随机 ID；缺/错/过期 ID 和 name-only 均工具级错误且零 SSH 执行 |
+| 4 独立 exec、同 ID 拒忙、移除 16/4 | 6.1、8.3~8.4 | 012：同 ID 双入场屏障只一条执行；5 个以上同 Node、17 个以上跨 ID 可同时进入 fixture；无 PTY/cd-env 延续 |
+| 5 默认 10×5 与建连/closing/revision 容量 | 6.4、8.2、13.3 | 012：第 11 ID 新连接，第 51 拒绝；改配置可改变容量；并发建连、失败回滚、旧代排空和关闭屏障均不超 5；不同 name 不合池 |
+| 6 ID 独立 1800 秒与最后归属关闭 | 5.1、8.3、8.5 | 012：假时钟 A/B 不同到期、执行不回收、恰到期拒绝；最后 ID 删除即关闭、断线旧 ID 不换绑；013 跨 HTTP 复连不误删 |
+| 7 SSH keepalive 默认 15 秒 | 6.4、8.5 | 012：连接参数/无入站场景保活证据；connect timeout 仍 15；保活不刷新 idle、不依赖 MCP 客户端 |
+| 8 close/force 原子与资源隔离 | 8.4、ADR-15 | 012：忙碌 normal close 保留任务；force 在三个开通道窗口局部清理；同 transport B 继续执行，closing 不复用；失败结果和迟到收敛。013 故障组合 |
+| 9 全部业务错误工具结果、缺 ID 校验 | 6.2~6.3、ADR-16 | 012：原始合法 tools/call 故障表均 HTTP 200 result/isError/信封，不出现业务 404/409/429；013 协议 4xx 与业务分层回归 |
+| 10 保留目录/TOFU/过滤/输出/审计/原生监视 | 5.2、8、13 | 每任务回归其影响面；012 迁移旧能力测试；013 完整故障/平台矩阵与产物 smoke，缺失真实环境明确列出 |
+| 一致性：metadata、身份变更、旧目标与秘密 | 5.2、8.2、8.6、13.3 | 012：metadata ID 保留，删除/身份变化禁止旧 ID 新执行，旧命令及清理不改向；跨代容量和新旧秘密安全。013 实际事件驱动联动 |
+| 一致性：配置/样例/历史/master | 1、6.5、9、12.1 | 011/012 分阶段拒旧与同步公开文档；013 核对当前文档无过时调用；历史任务不改，版本/发布不擅改 |
 
-### TASK-005：SFTP 与真实 SCP 文件上传下载
+### 12.3 历史任务拆分（不再作为新计划）
 
-- 优先级：高；范围：后端；分支：`task/TASK-005`；依赖/相关任务：TASK-002、TASK-003、TASK-004。
-- 目标：按 ADR-06 建议方案完成 upload/download，落实协议分离、递归、默认拒绝覆盖及跳过链接。
-- 范围：transfer、本地路径访问、SFTP 元数据辅助、真实 SCP payload 传输、工具与日志绑定；不静默回退，不引入路径授权系统。
-- 验收：自动化覆盖双向单文件/目录/空目录、二进制哈希、中文/空格、本地绝对路径校验和目标根精确语义。
-- 验收：覆盖存在文件拒绝、显式覆盖、文件/目录冲突、链接源/目标、Windows reparse/junction、越界条目和失败部分计数。
-- 验收：SCP 文件字节确实通过原生 SCP，目录禁用裸递归并逐项传输；SCP 模式要求目标同时具备 scp 和 SFTP，缺失时明确失败且无协议回退。
-- 验收：已有普通文件与同服务并发按合理操作语义处理；`overwrite=false` 使用目标支持的排他创建/无覆盖提交，能力不足时明确失败；不对不可信外部写者宣称强安全沙箱或绝对原子保证。
-- 验收：超时、中途断开、临时文件清理和覆盖竞态按上述方案测试；Windows 目标默认 shell 路径兼容需实测，不增加 shell 包装要求。
+001 配置骨架、002 HTTP/审计、003 SSH/TOFU、004 命令、005 文件传输、006 集成文档产物、007 传输可靠性、008 节点发现、009 审计目的地、010 inventory 热重载均属已完成历史。其验收事实与原设计保留在 TASKS/任务设计/历史中；005/007 的功能在新目标中退役，不追溯改写过去成果。
 
-### TASK-006：Windows 集成、目标兼容证据、用法文档与构建
+## 13. 既有扩展能力的有效约束
 
-- 优先级：高；范围：后端、文档；分支：`task/TASK-006`；依赖/相关任务：TASK-001 至 TASK-005。
-- 目标：汇总已有模块测试并补足跨模块 HTTP→SSH→日志集成、Linux/Windows 目标证据、用户文档和 0.1.0 dist 交付。
-- 范围：集成 fixtures、兼容记录、README/用法/示例、构建与产物 smoke；不把核心模块测试拖到本任务才补。
-- 验收：Windows 本地全量自动化通过，真实 HTTP 客户端验证四工具、认证、错误脱敏、重启加载与资源清理。
-- 验收：目标矩阵分别记录 Linux/Windows 的默认 shell 命令、两协议中文/空格/二进制/多行/覆盖/链接与密钥变化验证。
-- 验收：可用隔离环境与替身；未提供真实目标的项目明确“待实机核验”与未验证内容，不以替身冒充实机结果或宣称全兼容。
-- 验收：用户可按文档启动/接入/配置；说明同机路径、TOFU/轮换、过滤局限、SCP 前提、日志脱敏及远端进程残留边界。
-- 验收：`uv build` 产出 dist/ 中版本 0.1.0 的 wheel/sdist，隔离安装后入口、版本与最小 HTTP 调用 smoke 成功。
-## 13. 后续能力扩展（TASK-008~010 架构约束）
+本节继续保留此前已确认的能力，调整其与逻辑 ID 模型的衔接；不把 008~010 写成尚未开始的未来需求，也不把历史测试结论推广成本次验证。
 
-本节是在 TASK-001~007 已完成后的后续方向，不追溯修改既有验收事实，也不表示功能已经实现。当前契约仍以本文件前文及已交付代码为准：`list_nodes` 使用精确 name/group 与 tags ALL 筛选，省略筛选时按现有实现返回全部节点；操作审计使用 JSON Lines 文件 sink；服务和节点配置均在启动时解析，配置变更需要重启。后续任务须在现有工具语义上明确并验证扩展，不得静默改变既有行为。
+### 13.1 节点发现（ADR-08 延续）
 
-### 13.1 节点与分组发现
+list_nodes 省略筛选或 `{}` 时返回配置顺序的全部 PublicNode；name/group 精确匹配，tags 为 ALL，各筛选 AND；`all`、`*` 是普通字面字符串，不增 all 参数。未知查询为空列表，connect 的未知节点为 NODE_NOT_FOUND。只暴露白名单，不验证 SSH 可达性，不静默截断；无独立 list_groups 或空组枚举。工具说明改为发现 name 后 connect，而非直接按 name execute/传输。
 
-**推荐契约**
+### 13.2 审计目的地（ADR-09 延续）
 
-- `list_nodes` 在 name、group、tags 均省略时，稳定返回配置中的全部 PublicNode，保持当前配置顺序。空筛选是“查询全部”的规范方式，不要求客户端传 `all`、`*` 或空字符串。
-- 必要时评估是否增加可选 `all` 参数以表达显式意图或兼容真实客户端；它不能成为省略筛选返回全部的前提。若采用，应拒绝与其他筛选并用；其 false/省略语义须在任务设计和 schema 中明确。`name`、`group` 始终精确匹配，`all`、`*` 在这些字段中均为普通字符串，不作通配符。
-- 更新现有 MCP 工具的 description、schema（仅在确有必要时）及客户端发现契约，说明省略所有筛选返回全部节点、筛选的 AND 组合、tags 的 ALL 语义和精确匹配；说明客户端先调用该工具发现 Node name，再用 name 执行操作。工具说明是发现契约的一部分，不能只依赖 JSON schema。
-- 保持 PublicNode 白名单，不返回连接配置、密钥、凭据或内部 ResolvedNode。未知筛选值仍得到空列表；不得因查询全部而改变未知 name 的实际操作错误语义，也不得静默改变任何既有输入或结果语义。
-- TASK-008 不增加独立 `list_groups` 工具，不要求列出空组；`list_nodes` 只列出节点，因此空组目录不可见是本任务明确不覆盖的范围。若未来提出组目录（包括空组）发现需求，应作为可选的独立后续需求评估，不作为本任务验收或 `list_nodes` 的隐含责任。
-- 现有契约返回完整列表，不在架构层承诺分页或截断。实现阶段须以真实 HTTP/MCP 客户端回归验证无筛选结果、配置顺序、过滤语义及响应可解析性；若全量结果超过可用工具响应预算，另行设计可续读分页，禁止静默截断或在本任务中擅自改变默认调用语义。
+logging.destination 启动期选择 file、console、both，省略保持 file；纯 console 不创建日志文件，轮转只对含 file 模式生效。相同安全 JSONL 投影一次序列化发送到选定目的地；stdout 为审计，stderr 固定安全诊断，不透传第三方异常。
 
-**ADR-08：现有 list_nodes 的无筛选全量发现**
+所有选定 sink 都参与启动及 started 门禁。both 任一失败不静默降级；finished 失败保留真实结果并 audit_warning，后续业务门禁关闭。跨文件与终端不能原子提交，可能只写到一端；不补写重放远端操作。保留并发互斥、flush、编码/管道故障与退出收敛验证，新会话字段同样脱敏。
 
-背景：Agent 需要稳定发现可操作的 Node name；客户端可能误用 `all`、`*` 或空字符串，而独立组目录及空组枚举并非本任务需求。备选：保留含糊描述、把通配符塞入精确字段、要求新增全量参数、明确现有工具的无筛选语义。
-决策：增强现有 `list_nodes` 的契约：无筛选始终返回全部节点；更新工具 description/schema/客户端发现说明；必要时才评估显式 `all` 参数。name/group 精确匹配，`all`/`*` 为普通字符串；不新增独立组清单工具，不要求列出空组。
-后果：无需引入新工具或组目录 DTO，调用端可通过现有工具发现全部可操作节点；工具契约澄清与任何参数变化须通过真实 HTTP/MCP 客户端回归，且不得静默改变既有语义。超大列表响应容量仍需实测。独立组目录（尤其空组发现）留作未来可选范围，须另行确认需求。
+### 13.3 Node/Group 原子热重载（ADR-10 延续）
 
-### 13.2 审计输出目的地
+- 只重载 groups/nodes/defaults，完整候选验证后一次发布；HTTP、Bearer、Origin、limits、filter、state/known_hosts、logging 和环境快照固定，修改需重启。相对路径和 split/legacy 兼容按 6.5；新 limits 不可通过 inventory 热改。
+- 候选读取、严格 JSON/Pydantic、继承、秘密/私钥冻结、encoding、重名等任一失败保留旧 generation，不部分应用，不把候选异常或私有连接值回传给客户端。
+- metadata-only 保留 NodeRevision、健康连接和已有 ID，不重置 idle；目录更新仍是不可变 generation。新命令绑定本次入场的完整配置与 ID 固定归属，不能半新半旧。
+- 删除、重命名或连接身份变化在 publication 的同一线性化点停止旧 ID 新入场：空闲旧 ID 进入关闭并删除；BUSY 旧 ID 排空，已入场旧目标命令允许在原 deadline 内完成，其清理/审计仍指向旧资源，完成后删 ID。没有“同名新节点接管旧 ID”。
+- 正在 connect 的旧 revision 预留在完成时复核，不发布一创建即退役的 ID；旧 flight/半连接也要结算。metadata 保留 revision 时允许原预留正常完成。
+- 物理容量按 NodePool 跨旧新 revision 统计，draining/closing/connecting 全计；删除后重加同名也不绕过 5 条。旧 ID 已不可执行不等于物理名额已释放；迟到清理必须使用对象身份，不删除新 revision 映射。
+- 现有“redaction barrier → 状态锁”中同步安装新 revision、目录及新秘密；旧秘密保留到旧操作/清理之后（可用现有单调并集）。reload 不建 SSH、不修改 known_hosts。
+- reload 的成功/失败只记 generation、节点/组计数和固定错误位置/类别；与 shutdown 协调，停止后不得发布。不得因保留旧 ID 延长旧节点新任务入场，也不得把旧命令切到新 host/凭据。
 
-**配置与边界**
+### 13.4 原生父目录监视（ADR-11 继续有效）
 
-- 将日志目的地建模为启动时固定的模式：`file`、`console` 或 `both`。为兼容现有配置，迁移期可将未配置模式映射为 `file`；保留文件路径、轮转只对含 file 的模式生效。纯 `console` 不创建或写入 JSONL 文件。目的地模式及脱敏规则运行中不热切换，修改后重启生效。
-- 三种模式输出同一份已脱敏、固定 schema、单条一行的 JSON 事件，不得因 console sink 改用非结构化格式、漏掉审计事件或增加秘密字段。`both` 由一个组合 sink 先生成一次安全记录，再将同一内容发送至两个目标，避免 sink 各自投影造成差异。
-- started、finished、service_started 及安全拒绝类别等现有审计记录，在选定的每个目的地均适用；操作仍由既有 OperationRunner 先写 started 再执行，并在结束写 finished。不能以控制台是临时输出为由绕过开始记录门禁。
-- stdout/stderr 的选择、终端编码、缓冲/flush 与多进程输出行为属于实现需验证项。建议审计 JSONL 写 stdout，服务诊断固定写 stderr；不得将完整命令输出、文件内容、Authorization/Token、密码、passphrase、私钥或 ResolvedNode 写入任一流。第三方库诊断仍由现有安全 logging 边界固定化，不直接透传异常文本。
-- 沿用现有 Redactor：先替换配置中已知秘密字面量，再按配置正则将命令和路径中的匹配替换为 `[REDACTED]`；不要将原始记录先写到一个目的地再脱敏写另一处。正则编译失败在启动时拒绝服务启动。说明通用正则不能识别所有未知秘密。
+- 自动触发仍来自 inventory 文件变化，启动时注册其**父目录原生操作系统监视器**。Windows 使用 ReadDirectoryChangesW，Linux 使用 inotify；不只绑定当前文件句柄，因为原子替换会换文件身份。
+- 过滤目标文件名并处理 create、write/close、rename/replace、delete 后重建。发布方应同目录写临时文件、完成 flush/fsync 后原子替换目标；不读取临时文件，不把单事件当完整事务。
+- 有界去抖、稳定内容采样、单 reload worker 串行校验/发布；成簇事件合并，处理中新增事件合并为后续检查，不能无限排队。短暂不可读、半写或非法候选只保留旧代，有限重试后等待稳定变化。
+- 原生事件与目标重扫共同处理 overflow、丢通知、父目录身份变化/重建；既有周期重扫是兜底，不能取消原生事件后改成纯内容轮询并声称符合 ADR-11。watcher.poll_nowait 是消费原生通知，不是文件内容轮询方案。
+- 不增加 CLI、IPC、HTTP/MCP 或 SSH 命令等手动 reload 入口，不放宽 ACL 或目录安全。监视不可用或重建失败时保留最后有效 generation、记录固定降级类别，修复后重启，不以未授权控制面替代。
+- 退出先停止事件接收和平台通知，封存待处理候选，关闭 watcher 句柄并在预算内收敛 worker；不迟到发布。极端内核取消未完成按既有 WATCH_SHUTDOWN_INCOMPLETE 报告并保留必要所有权，不伪称资源已释放。
+- 当前兼容记录仅支持已记录的 Windows 本地 NTFS 证据；Linux 原生/资源/恢复和真实 SSH 目标缺口仍须单列。本次未重跑两平台测试，不能据代码存在宣称已实测。
 
-**失败策略**
+### 13.5 本次跨能力回归边界
 
-- 启动时所选任一必要 sink 无法初始化，服务不监听；`both` 任一端不可用即启动失败，不能静默降级为单目的地。
-- 每次操作的 started 必须被所有已选目的地接受/写出后才可执行副作用；任一 sink 写入失败则按 AUDIT_UNAVAILABLE 拒绝该操作。finished 写失败不能撤销实际结果：保留真实结果、置 `audit_warning=true`，向 stderr 写固定告警，并按既有策略阻止后续新操作直到重启恢复。
-- `both` 采用保守的全体成功语义：任一端失败就视为审计不可用，不自动补写、重放操作或假称两个目的地一致。跨文件与终端无法提供分布式原子提交；记录可能只抵达一个目的地，须在文档与测试中明确这一部分失败边界。
-- console 模式需在实际 Windows 控制台、重定向 stdout/stderr 和编码不兼容时验证完整写入/flush、并发记录不交错及错误检测；若终端被关闭/管道断开应视作 sink 故障，而非吞掉异常。性能、阻塞写的线程边界和 shutdown drain 时限沿用现有审计生命周期。
-
-**ADR-09：多目的地仍服从审计门禁**
-
-背景：当前仅 JsonlAuditSink；用户倾向可纯控制台运行，也希望保留文件审计或两者并用。备选：增加 console sink、仅在 stderr 打印摘要、best-effort console、外部日志平台。
-决策：使用 `file|console|both` 启动期模式及同一 AuditSink 契约；console 输出与文件输出相同的脱敏 JSON Lines；所有选定目标均参与 started/finished 失败判定。
-后果：不引入外部服务并保留统一审计语义；`both` 有部分写入可能，必须报告警告并停止后续新操作，且不能原子回滚已写目标。控制台编码、管道故障与 flush 语义由实现验证。
-
-### 13.3 Node/Group 热重载边界
-
-- 热重载范围仅为 node/group 清单及其 Defaults、由其解析出的 ResolvedNode 和 PublicNode/Catalog。HTTP host/port/allowed_origins、Bearer Token、limits、filter、state/known_hosts 路径和审计 logging/目的地仍属服务固定配置，运行中不得随 node/group reload 改变；需修改这些字段时停服重启。尤其不得通过 reload 替换 Token、监听器、安全策略、全局资源额度或 sink。
-- 建议将现有单体 JSON 配置在概念上分为 `service config` 与 `inventory config` 两个来源。service config 继续保存 HTTP、Token 环境输入、limits、filter、state、logging；inventory config 只保存 groups/nodes 及组内默认值。可保留一个物理 JSON 文件的兼容输入，但内部加载/校验边界必须分离，reload 只读取 inventory 来源，不重新套用或意外重置服务固定配置。相对路径仍以明确的配置文件目录解析；来源不同时要在接口与文档中固定各自 base directory。
-- reload 必须构造完整候选快照后再发布。沿用严格 JSON/Pydantic 校验、重复键/重名拒绝、组内字段继承、秘密来源解析、私钥读取与导入、encoding、tag/name 和全局唯一性校验；任一错误、缺失环境秘密或不可读/无效密钥都拒绝整份候选，继续使用旧 Catalog，不允许部分 node/group 更新。
-- 环境变量本身不是 reload 文件的一部分。Node/group 引用的环境秘密在 reload 时从该服务启动时捕获的环境快照解析；环境变化不会被隐式采纳。若凭据变更要求新环境值，应重启服务。禁止把解析后的秘密或候选异常细节写日志/返回给 MCP 客户端。
-- 以不可变 generation/snapshot 原子替换当前 catalog。每个新操作在入场时绑定一个 generation；在途操作继续使用其开始时解析的 ResolvedNode 与限制，reload 不改变已发起命令/传输的目标或凭据。新操作完整地看到旧或新 generation，不得观察混合列表。节点新增、删改、组调整及排序以新快照一次性生效。
-- SessionManager 必须考虑相同 Node name 的连接配置变更：连接身份不能再只由 name 隐式代表配置代际。连接需关联 generation/稳定配置指纹；移除或连接字段变化的旧连接停止接纳新租约，在途租约完成后关闭，空闲旧连接立即回收。未变化节点可在明确证明连接身份/认证配置相同后复用；不确定时宁可退役重连。仅描述字段/标签变更不应无故中断在途 SSH 操作。
-- reload 与操作入场/会话租用之间需要一个明确的并发线性化点。旧 generation 的操作有完成和资源清理责任；不能在 swap 时关闭仍有租约的旧连接，不能让旧操作在校验新 generation 后悄然切到新节点地址。启动/退出与 reload 协调，退出开始后拒绝 reload，并等待/清理 reload 自身资源。
-- 成功 reload 记录旧/新 generation 标识、节点数/组数与结果，不记录敏感配置或连接字段；失败记录稳定错误类别和安全字段位置，不回显路径、秘密、整份校验错误或原始异常。reload 本身不产生远端操作，也不触碰 known_hosts 的信任记录。
-
-**ADR-10：只热重载 inventory，原子快照与代际资源管理**
-
-背景：全量重启会中断 MCP 服务；直接重读现有 ConfigSnapshot 会把 HTTP/Token/limits/filter/state/logging 与节点数据混在一起，并可能让已有连接用旧配置、新操作用新目录发生竞态。备选：全配置重载、只更新 Catalog 不管理 SSH 缓存、整体进程重启、分离 inventory 并原子代际切换。
-决策：仅热重载 node/group 输入；service config 保持启动期只读。完整校验候选后原子发布 generation，新操作采用新代，旧在途操作完成后排空旧连接。
-后果：服务监听与安全策略稳定、失败可回滚到旧状态；需要为配置来源、旧租约、同名节点配置变化、generation 回收和并发入场增加边界测试。凭据环境更新仍要求重启。
-
-### 13.4 自动监视 inventory 文件变化评估
-
-- TASK-010 的自动触发仅来自 inventory 配置文件变化。服务启动时加载 inventory，并在其所在目录注册操作系统文件监视器；不增加 CLI、IPC、HTTP/MCP 管理端点、额外 TCP 监听或 SSH 目标命令等手动 reload 入口。监视器只产生“需要重新读取”的内部事件，实际 reload 仍必须经过 13.3 的完整候选校验与 generation 原子发布。
-- Windows 使用系统目录变更通知能力，Linux 使用 inotify 等系统文件事件能力；两端都应监视 inventory 所在的父目录，而不是只绑定当前文件句柄，因为原子替换会更换文件 inode/文件标识。实现需过滤目标文件名，并处理 create、rename/replace、write/close、delete 后重建等等价事件；平台差异由一个内部 watcher 抽象隔离，业务层只接收“目标文件可能已变化”事件。
-- 配置发布方应在同一目录写入临时文件，完成内容写入和必要的 flush/fsync 后，以平台原子替换语义将临时文件替换为目标 inventory 文件。监视器不得读取临时文件，也不得假设单个事件代表完整写入；目标文件在替换窗口暂时不存在或仍不可读时，应在有限次数/时长内重试并继续保留旧 generation。
-- 文件事件通常成簇到达，必须使用有界去抖窗口合并同一目标的重复事件，并由单一 reload worker 串行执行。worker 正在校验或发布时到达的新事件只需合并为一次后续检查，不得并发发布 generation，也不得因事件风暴无限排队。去抖后仍需重新读取目标路径并执行完整候选构造；读取失败、JSON/Pydantic 校验失败、秘密缺失、密钥不可读或文件处于半写状态时，拒绝该候选并继续使用旧快照，等待下一次稳定变化事件。
-- Windows 的重命名/替换通知、Linux 的 inotify 移动/关闭写入通知以及 watcher 缓冲区溢出都必须按“可能变化”处理，而不是依赖某一个固定事件类型。发生溢出、丢失通知、目标目录被替换或无法确认当前文件状态时，执行一次目标路径重扫；若仍不能证明自动监视可靠，明确将自动监视标记为不可用并降级为需要重启或既有受控外部生命周期触发后重新加载，不新增手动 reload 命令或其他控制面。
-- 服务账户必须同时具备读取 inventory 文件及监视其父目录所需的最小权限；实现不得通过放宽 ACL、创建公共可写目录或改变配置文件安全边界来“修复”监视失败。无权读取/监视、目录不可访问、文件被替换为不可读对象或平台 API 不可用时，保留已成功加载的旧 generation，记录不含秘密和原始路径内容的稳定诊断，并按上述降级策略处理。
-- 退出开始后禁止接收新的 reload；先停止 watcher、取消或封存待处理事件、关闭平台句柄，再等待 reload worker 在有界时限内结束。退出清理不得在服务停止后发布 generation、遗留后台线程或保持目录句柄；若清理超时，必须记录稳定告警并由进程退出完成最终资源回收。
-
-**ADR-11：自动文件监视有可靠性门槛**
-
-背景：inventory 热重载需要在 Windows 和 Linux 上由文件变化自动触发；单纯依赖某一类写入事件无法覆盖原子替换、半写文件、事件成簇和丢失通知。备选：仅启动时读取并要求重启、轮询、平台文件监视器抽象、增加手动控制面。
-决策：TASK-010 采用父目录文件监视器加目标文件重扫、有限去抖和串行 reload worker；所有候选仍通过完整校验后原子发布 generation。不引入 CLI、IPC、HTTP/MCP 或其他手动 reload 触发功能。若 Windows/Linux 的事件、权限、缓冲区溢出、原子替换和退出清理无法在目标环境中可靠验证，则至少交付并验收原子 reload 核心，自动监视明确降级为需要重启或既有受控外部生命周期触发，并将限制写入文档。
-后果：正常配置发布无需服务管理员额外操作，且不会暴露控制面；实现需要承担平台 watcher 适配、事件丢失恢复、去抖、半写保护、权限和退出生命周期测试成本。降级时配置变更不会被静默部分应用，旧快照保持可用，生效方式由重启或既有受控运维流程承担。
-
-### 13.5 后续任务建议与实施验证清单
-
-以下是供 TASK-008~010 设计阶段引用的建议拆分，不修改 TASKS.md，也不预设任务状态、验收字段或实现完成。可按正式需求录入时合并/拆分：
-
-1. **TASK-008：现有 list_nodes 的查询全部语义**。依赖 TASK-002；明确省略筛选稳定返回全部、工具 description/schema/客户端发现契约，并在必要时评估显式 `all` 参数；name/group 精确匹配，`all`/`*` 是普通字符串，不静默改变既有语义。以真实 HTTP/MCP 客户端回归验证无筛选结果、配置顺序、筛选行为和响应解析。独立组目录及空组枚举不在范围内，可作为未来可选需求另行评估。
-2. **TASK-009：文件/控制台/双目的地审计**。依赖 TASK-002；抽象 sink 装配并维持现有 AuditSink/OperationRunner 门禁、脱敏、每次 started/finished 与失败状态；覆盖启动失败、partial write、both 一端失败、终端关闭/编码、轮转和退出 drain。只有同时验证 stdout/stderr 不泄露第三方诊断后才启用纯 console 模式。
-3. **TASK-010：Node/Group inventory 分离、自动监视与原子 generation 热重载**。依赖 TASK-001、TASK-003、TASK-008；同时完成 service/inventory 的解析、路径和启动环境快照边界，完整候选校验与 atomic generation 发布，旧在途操作和 SSH lease 排空、配置变化的连接退役，以及 Windows/Linux inventory 父目录自动文件监视。覆盖原子替换、事件成簇与去抖、半写/暂时不可读文件、通知丢失或缓冲区溢出、权限失败、退出清理、无效候选不改变旧状态、reload 与操作/退出竞态、同名节点连接参数改变、凭据缺失和秘密不泄露。若自动监视无法可靠验证，仍必须交付原子 reload 核心，并将自动监视降级为需要重启或既有受控外部生命周期触发；不得新增手动命令功能。
-
-实现阶段需显式取证、不得由架构文档预先宣称的事项：MCP 工具响应容量与模型客户端全量解析能力；可选 `all` 是否有真实客户端价值；console 在真实终端和重定向管道的编码、flush、互斥与错误检测；`both` 部分成功时的落盘/输出顺序；inventory 与 service 配置物理拆分及迁移兼容；节点 credential/host/port/username/key 变化时连接指纹和旧连接排空策略；Windows/Linux 文件监视 API 的原子替换事件、去抖、半写读取、权限、通知丢失/缓冲区溢出、退出清理与降级行为。任何实测无法达到要求的能力应在对应任务中缩小范围并明确文档化，不得静默改变既有工具、审计或安全契约。独立组目录和空组枚举不是 TASK-008 的验收项，只有未来需求确认后才另行设计。
+TASK-011 删除传输专用测试与 fixtures，但保留和迁移混合用例中发现/命令/认证/TOFU/审计/reload 的有效断言。TASK-012 把旧 lease/quota 测试改为逻辑 ID/容量/精确所有权测试，不能为使 suite 通过而删掉半开通道、迟到返回、旧代清理或审计失败的核心覆盖。TASK-013 对上述已接通边界作真实 HTTP 与隔离 SSH 的组合验证，并分别报告原生 watcher、远端目标和实际客户端未验证项。

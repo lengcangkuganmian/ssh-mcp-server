@@ -258,3 +258,28 @@ TASK-001～010 已完成。后续按 TASK-011 → TASK-012 → TASK-013 顺序�
 - **开发历史**：开发流程中填充
 - **创建时间**：2026-11-12
 - **更新时间**：2026-11-12
+
+---
+
+### TASK-012：显式逻辑连接与有界 SSH 生命周期
+
+- **状态**：待开发
+- **分支**：task/TASK-012
+- **范围**：后端、文档
+- **优先级**：高
+- **设计需确认**：否
+- **任务目标**：完整接入 connect_node、execute_command(session_id, command)、close_session，与 list_nodes 组成最终四工具；替换旧共享租约池，统一逻辑 ID、物理连接、容量预留、执行/关闭、idle、keepalive、审计和 inventory revision 生命周期。
+- **验收标准**：
+  1. tools/list 恰为四工具；每次 connect_node(name) 返回新的不可预测 session_id，且已绑定健康、认证及 TOFU 持久化完成的连接。execute 只接受 ID 和 command；缺 ID、无效 ID、旧 name-only 或额外连接参数均稳定失败，不能隐式连接或换绑。
+  2. 默认每物理连接最多 10 ID、每 Node name 最多 5 连接，均可配置；健康连接有位先复用，第 11 ID 新建连接，第 51 申请立即报容量不足。并发建连预留、失败/取消回滚、closing 和旧新 revision 全部计数，不突破上限、不等待容量、不增加固定 50-ID 限额或跨别名合池。
+  3. 同 ID 同时最多一个 SessionOperation，竞争执行立即 SESSION_BUSY；不同 ID 可并发。移除旧全局 16／每节点 4 semaphore，用屏障证明超过 4 个同节点任务及超过 16 个跨 ID 任务可同时入场；每命令独立 exec、默认 shell、无 PTY，不跨命令保存 cd/env。
+  4. 每 ID idle 默认 1800 秒，创建成功起计、执行及清理中暂停、最终结束后重计；假时钟覆盖 A/B 独立到期和恰到期拒绝。最后归属删除即开始物理关闭；SSH keepalive 默认 15 秒且不刷新 idle。实际断线使受影响 ID 失效，不换绑、不重放；HTTP 重连不删除 ID。
+  5. normal close 在忙碌时返回错误且命令/ID 保持有效；force 先原子封住该 ID 入场，再局部取消并收敛其 worker、opener、通道和 readers 后删除。覆盖 channel-open 确认前、exec 确认前、已接受 exec 但迟到返回三个窗口，同连接其他 ID 继续工作；关闭失败保留 closing 资源及容量，不承诺远端进程已停止。
+  6. metadata-only reload 保留连接、ID 和 idle；删除/连接身份变化原子阻止旧 ID 新操作，已入场旧目标命令完成后收尾，清理不指向同名新节点。覆盖同名删除重加、建连中换代、迟到回调、跨 revision 容量、新旧秘密脱敏；保留原生监视和 known_hosts 信任边界。
+  7. 全部业务失败通过正常 HTTP 200 的 CallToolResult 表达，isError=true，并保留 {ok,operation_id,data,error,audit_warning}；缺必填 ID 也进入此层。非零/超时/超限保留有界真实结果，认证/HTTP/协议错误仍按标准。保留过滤、TOFU、审计 started 门禁及 finished 失败策略，force 不直接取消外层 MCP 请求而丢失可返回的结果。
+  8. 新配置默认值与严格类型校验、idle_connection_s/max_concurrent_operations/max_operations_per_node 拒旧迁移同期交付；README、公开样例及对应单元、真实 HTTP、隔离 SSH 测试同步更新。文档说明 session_id 非身份隔离、独立 exec、容量、idle/keepalive 区别及未知远端结果，不把核心测试推迟到 TASK-013。
+- **相关任务**：TASK-011（依赖）；TASK-003、TASK-004、TASK-009、TASK-010（既有能力与回归基础）
+- **设计文档**：开发流程中填充
+- **开发历史**：开发流程中填充
+- **创建时间**：2026-11-12
+- **更新时间**：2026-11-12

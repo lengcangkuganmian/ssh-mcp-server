@@ -23,11 +23,11 @@
 
 ## 任务列表
 
-整体设计：[ARCHITECTURE.md](agents/designs/ARCHITECTURE.md)，基础设计已于 2026-11-03 确认，后续能力扩展于 2026-11-10 更新。
+整体设计：[ARCHITECTURE.md](agents/designs/ARCHITECTURE.md)，基础设计已于 2026-11-03 确认，后续能力扩展于 2026-11-10 更新；无状态 MCP、命令工具收敛及显式逻辑会话修订已于 2026-11-12 确认，由 TASK-011～013 实施。
 
-首版为 v0.1.0：MCP Server 与 AI Agent 在同一 Windows 环境运行，通过 HTTP MCP + Bearer 认证接入；SSH 目标兼容 Linux 和 Windows。上传、下载直接使用同机 Windows 本地绝对路径，命令使用目标 SSH 服务的默认 shell。
+已交付的 v0.1.0 基线：MCP Server 与 AI Agent 在同一 Windows 环境运行，通过 HTTP MCP + Bearer 认证接入；SSH 目标兼容 Linux 和 Windows。原基线包含上传、下载以及按节点 name 执行命令。本次已确认的目标为无状态 MCP，移除专用文件传输，改由显式 session_id 执行独立命令；目标行为须经新任务实施与验收，当前代码尚未切换。
 
-按 TASK-001 → TASK-002 → TASK-003 → TASK-004 → TASK-005 → TASK-006 → TASK-007 顺序开发；后续 TASK-008、TASK-009 可独立推进，TASK-010 依赖 TASK-001、TASK-003、TASK-008。测试随对应模块交付。下列分支在各任务进入开发流程时创建；任务设计文档和开发历史由开发流程填写。
+TASK-001～010 已完成。后续按 TASK-011 → TASK-012 → TASK-013 顺序开发，测试与文档随对应模块交付。各任务分支在进入开发流程时从 master 创建；任务设计文档和开发历史由开发流程填写。
 
 ### TASK-001：运行骨架与静态配置解析
 
@@ -235,3 +235,26 @@
 - **开发历史**：[TASK-010.md](agents/dev_history/TASK-010.md)
 - **创建时间**：2026-11-10
 - **更新时间**：2026-11-11
+
+---
+
+### TASK-011：无状态 MCP HTTP 与文件传输能力退役
+
+- **状态**：待开发
+- **分支**：task/TASK-011
+- **范围**：后端、文档
+- **优先级**：高
+- **设计需确认**：否
+- **任务目标**：在现有 SDK 与协议版本上，将 MCP HTTP 改为无状态 JSON 响应，保留 Bearer、Origin 等安全边界；彻底删除 upload/download 及专用运行面，形成可运行、可测试的迁移中间版本。本阶段保留现有按 name 执行命令，最终逻辑连接契约由 TASK-012 接入。
+- **验收标准**：
+  1. StreamableHTTPSessionManager 使用 json_response=True、stateless=True；真实 HTTP 与官方 SDK 客户端完成初始化、发现和后续调用，不依赖或返回 Mcp-Session-Id；更换 HTTP 连接后可继续请求，不要求升级 SDK/协议。
+  2. tools/list 仅列出本阶段的 list_nodes、execute_command；upload/download 直接调用也不能进入传输实现或产生副作用。删除 transfer.py、local_io.py、SFTP/SCP 运行入口及专用模型、计数、错误、fixtures 和测试，不保留隐藏传输入口或自动降级。
+  3. 删除 transfer_timeout_s；旧键出现时拒绝启动并给出安全迁移错误，不忽略原配置。核对并移除实际存在的传输专用依赖，保留 AsyncSSH、bcrypt 等命令/认证仍需依赖。
+  4. 保留命令过滤、默认 shell/无 PTY、双流输出与退出码、期限/取消和不重放语义；混合测试中有效的命令、认证、TOFU、审计及 inventory 断言迁移保留，相关自动化通过。
+  5. Bearer、Origin、Host 安全、HTTP 路由/协议错误与业务错误分层保持；file/console/both 审计门禁、配置继承和原生 inventory 热重载回归通过，不以纯轮询替换原生监视。
+  6. README、公开配置及客户端样例随本阶段更新，去除当前使用说明中的传输入口并说明 transfer_timeout_s 迁移；准确标明本阶段仍是 name-command 中间版本，不宣称最终四工具或 Pi-Desktop 已验证。
+- **相关任务**：TASK-002、TASK-005、TASK-007、TASK-010（既有基础）；TASK-012（后续依赖本任务）
+- **设计文档**：开发流程中填充
+- **开发历史**：开发流程中填充
+- **创建时间**：2026-11-12
+- **更新时间**：2026-11-12

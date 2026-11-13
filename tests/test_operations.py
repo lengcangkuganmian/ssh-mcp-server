@@ -139,7 +139,7 @@ def test_concurrent_started_calls_finish_but_new_calls_are_refused(tmp_path, mon
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("mode,code", [("client", "EXECUTION_FAILED"), ("shutdown", "SERVICE_STOPPING"), ("timeout", "OPERATION_TIMEOUT")])
+@pytest.mark.parametrize("mode,code", [("client", "OPERATION_CANCELLED"), ("shutdown", "SERVICE_STOPPING"), ("timeout", "OPERATION_TIMEOUT")])
 def test_cancellation_timeout_cleanup_and_finished_once(mode, code):
     import time
     async def scenario():
@@ -169,6 +169,8 @@ def test_cancellation_timeout_cleanup_and_finished_once(mode, code):
         else:
             with pytest.raises(asyncio.CancelledError):
                 await task
+        while runner._active:
+            await asyncio.sleep(0)
         assert cleaned == [True] and contexts[0].terminal
         assert [event.event for event in sink.events] == ["started", "finished"]
         assert sink.events[-1].error_code == code
@@ -362,5 +364,5 @@ def test_F1_cancel_during_started_never_invokes_after_io_settles(tmp_path):
         import json
         rows = [json.loads(line) for line in stream.getvalue().splitlines()]
         assert [row["event"] for row in rows] == ["service_started", "started", "finished"]
-        assert rows[-1]["error_code"] == "EXECUTION_FAILED"
+        assert rows[-1]["error_code"] == "OPERATION_CANCELLED"
     asyncio.run(scenario())

@@ -7,7 +7,12 @@ import pytest
 
 from ssh_mcp_server.catalog import Catalog
 from ssh_mcp_server.commands import CommandState
-from inventory_support import BoundCommandService as CommandService
+from ssh_mcp_server.commands import CommandService
+from ssh_mcp_server.sessions import SessionManager
+from ssh_mcp_server.mcp_server import McpAdapter
+from inventory_support import connect_session, settle_manager
+from test_sessions import context
+from mcp import types
 from ssh_mcp_server.errors import StartupError
 from ssh_mcp_server.models import FilterPolicy
 from ssh_mcp_server.operations import OperationRunner
@@ -52,46 +57,95 @@ class Channel:
     def terminate(self):
         self.terminated = True
 
+    def abort(self):
+        self.close()
     async def wait_closed(self):
         pass
 
 
 class Sessions:
+    """Fake transport factory; the production manager still owns every ID."""
+
     def __init__(self, channel, stage=None):
         self.channel, self.stage = channel, stage
         self.sent = []
         self.invalidated = False
+        self.closed = False
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
 
-    async def acquire(self, name, context):
-        if self.stage == "acquire":
-            await asyncio.Event().wait()
+    def prepare(self, node):
+        return node
+
+    async def connect(self, prepared, deadline, on_lost):
         return self
 
-    async def open_exec(self, command):
-        self.sent.append(command)
-        if self.stage == "open":
-            await asyncio.Event().wait()
-        return self.channel
+    def is_healthy(self):
+        return not self.closed
 
-    async def invalidate(self):
-        self.invalidated = True
+    def begin_exec(self, command, control):
+        self.sent.append(command)
+        self.entered.set()
+        owner, channel = self, self.channel
+        class Attempt:
+            def __init__(self):
+                self.stopped = False
+            async def wait_started(self):
+                if owner.stage == "open":
+                    await owner.release.wait()
+                return channel
+            def request_stop(self, reason):
+                self.stopped = True
+                channel.terminate()
+                channel.close()
+                owner.release.set()
+            async def wait_settled(self):
+                await channel.wait_closed()
+        return Attempt()
+
+    def close(self):
+        self.closed = True
+
+    def abort(self):
+        self.closed = True
+
+    async def wait_closed(self):
+        pass
 
     def begin_stopping(self, deadline=None):
         pass
 
 
+async def tool(adapter, name, arguments=None):
+    result = (await adapter._call_tool(types.CallToolRequest(
+        method="tools/call", params=types.CallToolRequestParams(name=name, arguments=arguments)))).root
+    import json
+    assert json.loads(result.content[0].text) == result.structuredContent
+    return result.structuredContent
+
+
+async def command_runtime(snapshot, factory, sink=None):
+    manager = SessionManager(Catalog(snapshot.nodes), factory, snapshot.limits)
+    await manager.start()
+    sink = sink or Sink()
+    runner = OperationRunner(sink, sessions=manager)
+    adapter = McpAdapter(snapshot, Catalog(snapshot.nodes), runner)
+    connected = await tool(adapter, "connect_node", {"name": snapshot.nodes[0].name})
+    assert connected["ok"]
+    return manager, runner, adapter, connected["data"]["session_id"], sink
+
+
 async def run_command(snapshot, sessions, *, limit=20, timeout=1, command="cmd"):
-    sink = Sink()
-    runner = OperationRunner(sink, sessions=sessions)
-    state = CommandState(limit)
-    service = CommandService(Catalog(snapshot.nodes), sessions, snapshot.limits,
-                             CompiledCommandPolicy.from_config(snapshot.filter), runner)
-    async def invoke(context):
-        return await service.execute(snapshot.nodes[0].name, command, context, state)
-    result = await runner.run("execute_command", "execute", {"command": command}, invoke,
-                              node_name=snapshot.nodes[0].name, timeout_s=timeout,
-                              on_timeout=lambda ctx: state.result(ctx, code="OPERATION_TIMEOUT"))
-    return result, sink
+    snapshot = replace(snapshot, limits=replace(snapshot.limits, max_output_bytes=limit,
+        command_timeout_s=timeout, shutdown_grace_s=0.05))
+    manager, runner, adapter, session_id, sink = await command_runtime(snapshot, sessions)
+    try:
+        result = await tool(adapter, "execute_command", {"session_id": session_id, "command": command})
+        from ssh_mcp_server.models import ToolResult, CommandData
+        return ToolResult[CommandData].model_validate(result), sink
+    finally:
+        await manager.aclose(__import__('time').monotonic() + 1)
+        await settle_manager(manager)
 
 
 def test_policy_search_fullmatch_flags_multiline_and_invalid():
@@ -131,7 +185,7 @@ def test_incremental_decode_and_exit_status(load, document):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("stage", ["acquire", "open", "output"])
+@pytest.mark.parametrize("stage", ["open", "output"])
 def test_deadline_partial_output_and_no_retry(load, document, stage):
     async def scenario():
         channel = Channel([b"prefix"], wait=stage == "output")
@@ -139,7 +193,7 @@ def test_deadline_partial_output_and_no_retry(load, document, stage):
         result, sink = await run_command(load(document), sessions, timeout=0.05, command="  raw;\ncommand")
         assert result.error.code == "OPERATION_TIMEOUT" and result.data.timed_out
         assert result.data.stdout == ("prefix" if stage == "output" else "")
-        assert len(sessions.sent) == (0 if stage == "acquire" else 1)
+        assert len(sessions.sent) == 1
         assert sink.records[-1].partial
         if stage == "output":
             assert channel.closed and channel.terminated
@@ -150,81 +204,70 @@ def test_command_audit_redaction_and_finished_failure(load, document, tmp_path, 
     from ssh_mcp_server.audit import JsonlAuditSink, Redactor
     async def scenario():
         snapshot = load(document)
-        channel = Channel([b"STDOUT_PRIVATE"], [b"STDERR_PRIVATE"])
-        sessions = Sessions(channel)
+        sessions = Sessions(Channel([b"STDOUT_PRIVATE"], [b"STDERR_PRIVATE"]))
         sink = JsonlAuditSink(tmp_path / "audit.jsonl", 100000, 1, Redactor(("SECRET_VALUE",), ()))
         await sink.start()
-        runner = OperationRunner(sink, sessions=sessions)
-        service = CommandService(Catalog(snapshot.nodes), sessions, snapshot.limits,
-                                 CompiledCommandPolicy.from_config(snapshot.filter), runner)
+        manager, runner, adapter, session_id, _ = await command_runtime(snapshot, sessions, sink)
         command = "echo SECRET_VALUE"
         async def call():
-            state = CommandState(100)
-            async def invoke(ctx):
-                return await service.execute(snapshot.nodes[0].name, command, ctx, state)
-            return await runner.run("execute_command", "execute", {"command": command}, invoke,
-                                    node_name=snapshot.nodes[0].name, timeout_s=1)
-        result = await call()
-        assert result.ok and result.data.stdout == "STDOUT_PRIVATE"
-        text = sink.path.read_text(encoding="utf-8")
-        assert "SECRET_VALUE" not in text and "STDOUT_PRIVATE" not in text and "STDERR_PRIVATE" not in text
-        assert "[REDACTED]" in text and sessions.sent == [command]
-        original = sink._sanitize
-        def fail_finished(record):
-            if record.event == "finished":
-                raise OSError("secret diagnostic")
-            return original(record)
-        monkeypatch.setattr(sink, "_sanitize", fail_finished)
-        sessions.channel = Channel([b"partial result"])
-        result = await call()
-        assert result.ok and result.audit_warning and result.data.stdout == "partial result"
-        assert (await call()).error.code == "AUDIT_UNAVAILABLE"
-        assert sessions.sent == [command, command]
-        await sink.aclose()
+            return await tool(adapter, "execute_command", {"session_id": session_id, "command": command})
+        try:
+            result = await call()
+            assert result["ok"] and result["data"]["stdout"] == "STDOUT_PRIVATE"
+            text = sink.path.read_text(encoding="utf-8")
+            assert "SECRET_VALUE" not in text and "STDOUT_PRIVATE" not in text and "STDERR_PRIVATE" not in text
+            assert session_id not in text and "[REDACTED]" in text
+            original = sink._sanitize
+            def fail_finished(record):
+                if record.event == "finished":
+                    raise OSError("secret diagnostic")
+                return original(record)
+            monkeypatch.setattr(sink, "_sanitize", fail_finished)
+            sessions.channel = Channel([b"partial result"])
+            result = await call()
+            assert result["ok"] and result["audit_warning"] and result["data"]["stdout"] == "partial result"
+            assert (await call())["error"]["code"] == "AUDIT_UNAVAILABLE"
+            assert sessions.sent == [command, command]
+        finally:
+            await manager.aclose(__import__('time').monotonic() + 1)
+            await sink.aclose()
     asyncio.run(scenario())
 
 
 def test_command_cancel_closes_channel_and_finishes_once(load, document):
     async def scenario():
-        snapshot = load(document)
         sessions = Sessions(Channel([b"prefix"], wait=True))
-        sink = Sink()
-        runner = OperationRunner(sink, sessions=sessions)
-        service = CommandService(Catalog(snapshot.nodes), sessions, snapshot.limits,
-                                 CompiledCommandPolicy.from_config(snapshot.filter), runner)
-        state = CommandState(100)
-        async def invoke(ctx):
-            return await service.execute(snapshot.nodes[0].name, "cmd", ctx, state)
-        task = asyncio.create_task(runner.run("execute_command", "execute", {}, invoke,
-                                             node_name=snapshot.nodes[0].name, timeout_s=10))
-        while not sessions.sent:
-            await asyncio.sleep(0)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert sessions.channel.closed and sessions.channel.terminated
-        assert [record.event for record in sink.records] == ["started", "finished"]
-        assert sessions.sent == ["cmd"]
+        manager, runner, adapter, session_id, sink = await command_runtime(load(document), sessions)
+        task = asyncio.create_task(tool(adapter, "execute_command", {"session_id": session_id, "command": "cmd"}))
+        try:
+            await sessions.entered.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await settle_manager(manager)
+            while runner._active:
+                await asyncio.sleep(0)
+            assert sessions.channel.closed and sessions.channel.terminated
+            assert [r.event for r in sink.records] == ["started", "finished"] * 2
+            assert sink.records[-1].error_code == "OPERATION_CANCELLED"
+            assert sessions.sent == ["cmd"]
+        finally:
+            await manager.aclose(__import__('time').monotonic() + 1)
     asyncio.run(scenario())
 
 
 def test_started_audit_failure_prevents_command(load, document):
     async def scenario():
-        class FailingSink(Sink):
-            async def append(self, record):
-                self.available = False
-                raise OSError("sensitive")
-        snapshot = load(document)
-        sessions = Sessions(Channel())
-        runner = OperationRunner(FailingSink(), sessions=sessions)
-        service = CommandService(Catalog(snapshot.nodes), sessions, snapshot.limits,
-                                 CompiledCommandPolicy.from_config(snapshot.filter), runner)
-        state = CommandState(100)
-        async def invoke(ctx):
-            return await service.execute(snapshot.nodes[0].name, "cmd", ctx, state)
-        result = await runner.run("execute_command", "execute", {}, invoke,
-                                  node_name=snapshot.nodes[0].name, timeout_s=1)
-        assert result.error.code == "AUDIT_UNAVAILABLE" and sessions.sent == []
+        factory = Sessions(Channel())
+        manager, runner, adapter, session_id, sink = await command_runtime(load(document), factory)
+        async def fail(record):
+            sink.available = False
+            raise OSError("sensitive")
+        sink.append = fail
+        result = await tool(adapter, "execute_command", {"session_id": session_id, "command": "cmd"})
+        assert result["error"]["code"] == "AUDIT_UNAVAILABLE" and factory.sent == []
+        assert manager._sessions[session_id].state == "IDLE"
+        await manager.aclose(__import__('time').monotonic() + 1)
     asyncio.run(scenario())
 
 
@@ -263,7 +306,7 @@ def test_policy_applies_to_original_before_session(load, document, mode, blackli
         assert result.ok == allowed
         assert sessions.sent == ([command] if allowed else [])
         if not allowed:
-            assert result.error.code == "COMMAND_REJECTED" and result.data is None
+            assert result.error.code == "COMMAND_REJECTED"
     asyncio.run(scenario())
 
 

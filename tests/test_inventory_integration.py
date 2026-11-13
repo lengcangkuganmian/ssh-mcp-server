@@ -54,19 +54,21 @@ def test_H1_same_sdk_client_new_calls_new_inventory_old_command_old_target(
                 env_file.write_text(f'SSH_MCP_BEARER_TOKEN={FAKE_TOKEN}\nFROZEN_PASSWORD={FAKE_PASSWORD}\n', encoding='utf-8')
                 async with http_service(config_path=service_path, env_file=env_file, environ={}) as live:
                     immutable = live.snapshot
-                    identities = (live.runner.sink, live.runner.sessions._store, live.snapshot.filter, live.snapshot.limits)
+                    identities = (live.runner.sink, live.runner.sessions.factory.store, live.snapshot.filter, live.snapshot.limits)
                     async with httpx.AsyncClient(headers={'Authorization': 'Bearer ' + FAKE_TOKEN}, trust_env=False, timeout=6) as client:
                         async with streamable_http_client(live.url, http_client=client) as (read, write, session_id):
                             async with ClientSession(read, write) as session:
                                 await session.initialize()
                                 assert session_id() is None
                                 tools = await session.list_tools()
-                                assert [t.name for t in tools.tools] == ['list_nodes', 'execute_command']
-                                pending = asyncio.create_task(session.call_tool('execute_command', {'name': 'node', 'command': 'long'}))
+                                assert [t.name for t in tools.tools] == ['list_nodes', 'connect_node', 'execute_command', 'close_session']
+                                sid = (await session.call_tool('connect_node', {'name': 'node'})).structuredContent['data']['session_id']
+                                pending = asyncio.create_task(session.call_tool('execute_command', {'session_id': sid, 'command': 'long'}))
                                 try:
                                     await asyncio.wait_for(entered.wait(), 2)
                                     trust = immutable.state.known_hosts.read_bytes()
-                                    old_entry = live.runner.sessions._entries['node']
+                                    old_session = live.runner.sessions._sessions[sid]
+                                    old_entry = old_session.physical.revision
                                     changed = deepcopy(document)
                                     changed['groups'][0]['defaults'].update(port=server_b.port, encoding='gbk', tags=['new'])
                                     env_file.write_text('SSH_MCP_BEARER_TOKEN=TEST_ONLY_CHANGED\nFROZEN_PASSWORD=TEST_ONLY_CHANGED\n', encoding='utf-8')
@@ -81,14 +83,17 @@ def test_H1_same_sdk_client_new_calls_new_inventory_old_command_old_target(
                                     assert immutable.state.known_hosts.read_bytes() == trust
                                     listing = await session.call_tool('list_nodes', {})
                                     assert listing.structuredContent['data']['nodes'][0]['tags'] == ['new']
-                                    result = await session.call_tool('execute_command', {'name': 'node', 'command': 'new'})
+                                    denied = await session.call_tool('execute_command', {'session_id': sid, 'command': 'never'})
+                                    assert denied.structuredContent['error']['code'] == 'SESSION_UNAVAILABLE'
+                                    fresh_sid = (await session.call_tool('connect_node', {'name': 'node'})).structuredContent['data']['session_id']
+                                    result = await session.call_tool('execute_command', {'session_id': fresh_sid, 'command': 'new'})
                                     assert result.structuredContent['data']['stdout'] == 'B-new-binding'
-                                    assert old_entry.admissions == 1 and old_entry.node.port == server_a.port
+                                    assert old_session.operation is not None and old_entry.node.port == server_a.port
                                     gate.set()
                                     prior = await pending
                                     assert prior.structuredContent['data']['stdout'] == 'A-old-binding'
                                     assert session_id() is None and live.snapshot is immutable
-                                    assert identities == (live.runner.sink, live.runner.sessions._store, live.snapshot.filter, live.snapshot.limits)
+                                    assert identities == (live.runner.sink, live.runner.sessions.factory.store, live.snapshot.filter, live.snapshot.limits)
                                     await session.send_ping()
                                     assert calls == [('A', 'long'), ('B', 'new')]
                                 finally:
@@ -126,19 +131,23 @@ def test_L1_native_watcher_closed_on_prelisten_failure(load, tmp_path, monkeypat
 @pytest.mark.parametrize('failure', ['error', 'cancel'])
 @pytest.mark.parametrize('deleted', [False, True])
 def test_old_command_cleanup_keeps_original_generation(ssh_service, load, tmp_path, monkeypatch, failure, deleted):
-    """A cleanup barrier retains A ownership across removal/replacement and late release."""
+    """Real old channel cleanup remains owned while the same name points to B."""
     from ssh_mcp_server.commands import CommandService, CommandState
-    from ssh_mcp_server.policy import CompiledCommandPolicy
+    from ssh_mcp_server.mcp_server import McpAdapter
+    from test_commands import tool
+    from inventory_support import settle_manager
     async def scenario():
         entered, gate, executing = asyncio.Event(), asyncio.Event(), asyncio.Event()
-        calls, captured, contexts = [], [], []
+        calls, captured = [], []
         async def process_a(proc):
             calls.append(('A', proc.command))
             await proc.stdin.read()
             executing.set()
-            if failure == 'cancel': await asyncio.Event().wait()
-            proc.stdout.write('prefix')
-            proc.exit(0)
+            if failure == 'cancel':
+                await proc.wait_closed()
+            else:
+                proc.stdout.write('prefix')
+                proc.exit(0)
         async def process_b(proc):
             calls.append(('B', proc.command))
             await proc.stdin.read()
@@ -146,6 +155,7 @@ def test_old_command_cleanup_keeps_original_generation(ssh_service, load, tmp_pa
             proc.exit(0)
         async with ssh_service(process_factory=process_a) as a, ssh_service(process_factory=process_b) as b:
             snapshot = configuration(load, a.port)
+            snapshot = replace(snapshot, limits=replace(snapshot.limits, shutdown_grace_s=0.05))
             async with manager_for(snapshot) as (manager, _):
                 sink = JsonlAuditSink(tmp_path / 'cleanup-audit', 1000000, 1, Redactor(snapshot.known_secrets, ()))
                 await sink.start()
@@ -153,84 +163,66 @@ def test_old_command_cleanup_keeps_original_generation(ssh_service, load, tmp_pa
                 registry = InventoryRegistry(InventoryCandidate(snapshot.nodes, bootstrap.group_names,
                                              bootstrap.known_secrets), manager, sink)
                 runner = OperationRunner(sink, sessions=manager, registry=registry)
-                service = CommandService(Catalog(snapshot.nodes), manager, snapshot.limits,
-                                         CompiledCommandPolicy.from_config(snapshot.filter), runner)
-                original = service._cleanup
-                async def paused(lease, channel, readers, failed, state):
-                    captured.append(lease)
+                adapter = McpAdapter(snapshot, Catalog(snapshot.nodes), runner)
+                sid = (await tool(adapter, 'connect_node', {'name': 'node'}))['data']['session_id']
+                original = adapter.commands._settle_resources
+                async def paused(operation):
+                    captured.append(operation)
                     entered.set()
                     await gate.wait()
-                    await lease.invalidate()
-                    await original(lease, channel, readers, failed, state)
-                monkeypatch.setattr(service, '_cleanup', paused)
+                    await original(operation)
+                monkeypatch.setattr(adapter.commands, '_settle_resources', paused)
                 original_read = CommandState.read
                 if failure == 'error':
                     async def broken(self, stream, index):
                         await executing.wait()
                         raise OSError('PRIVATE_EXECUTION_FAILURE')
                     monkeypatch.setattr(CommandState, 'read', broken)
-                async def invoke(ctx):
-                    contexts.append(ctx)
-                    return await service.execute('node', 'old', ctx, CommandState(100))
-                task = asyncio.create_task(runner.run('execute_command', 'execute', {'command': 'old'}, invoke,
-                                                     node_name='node', timeout_s=10))
-                fresh_ctx = None
+                task = asyncio.create_task(tool(adapter, 'execute_command', {'session_id': sid, 'command': 'old'}))
                 try:
                     await asyncio.wait_for(executing.wait(), 3)
-                    if failure == 'cancel': task.cancel()
+                    if failure == 'cancel':
+                        task.cancel()
                     await asyncio.wait_for(entered.wait(), 3)
                     old = captured[0]
-                    assert contexts[0].binding.node.port == old._entry.node.port == a.port
+                    assert old.context.binding.node.port == old.physical.revision.node.port == a.port
                     trust = snapshot.state.known_hosts.read_bytes()
                     nodes = () if deleted else (replace(snapshot.nodes[0], port=b.port),)
                     candidate = InventoryCandidate(nodes, bootstrap.group_names, bootstrap.known_secrets)
                     assert await registry.publish(candidate, await manager.prepare_inventory(candidate))
                     assert snapshot.state.known_hosts.read_bytes() == trust
                     if deleted:
-                        # Publish B after the deletion, while the original cleanup is still blocked.
                         candidate = replace(candidate, nodes=(replace(snapshot.nodes[0], port=b.port),))
                         assert await registry.publish(candidate, await manager.prepare_inventory(candidate))
-                    from test_ssh_integration import context
-                    fresh_ctx = context()
-                    fresh_ctx.binding = await registry.admit('node')
-                    fresh = await manager.acquire(fresh_ctx.binding, fresh_ctx)
-                    handle, quota = fresh._handle, fresh._entry.quota._value
-                    assert handle.usable() and fresh._entry.node.port == b.port
-                    assert old._entry.admissions == 1 and not task.done()
-                    rows = [json.loads(line) for line in sink.path.read_text(encoding='utf-8').splitlines()]
-                    assert [r['event'] for r in rows if r.get('tool') == 'execute_command'] == ['started']
+                    fresh_sid = (await tool(adapter, 'connect_node', {'name': 'node'}))['data']['session_id']
+                    fresh = manager._sessions[fresh_sid]
+                    assert fresh.physical.revision.node.port == b.port
+                    assert fresh.physical is not old.physical and old.session.retiring
+                    assert len(manager._pools['node'].physicals) == 2
+                    assert not old.terminal.done()
                     gate.set()
                     if failure == 'cancel':
-                        with pytest.raises(asyncio.CancelledError): await asyncio.wait_for(task, 3)
+                        with pytest.raises(asyncio.CancelledError):
+                            await task
                     else:
-                        assert (await asyncio.wait_for(task, 3)).error.code == 'EXECUTION_FAILED'
-                    # Same-name revisions intentionally share the old quota; A returns its own slot.
-                    assert fresh._entry.quota._value == quota + 1
-                    settled_quota = fresh._entry.quota._value
-                    await old.aclose()
-                    await old.invalidate()
-                    assert manager._entries['node'].handle is handle and handle.usable()
-                    assert fresh._entry.quota._value == settled_quota
+                        assert (await task)['error']['code'] == 'EXECUTION_FAILED'
+                    await asyncio.wait_for(asyncio.shield(old.terminal), 3)
+                    await settle_manager(manager)
+                    assert sid not in manager._sessions and manager._sessions[fresh_sid] is fresh
                     monkeypatch.setattr(CommandState, 'read', original_read)
-                    channel = await fresh.open_exec('new')
-                    assert await channel.stdout.read() == b'new'
-                    await channel.wait_closed()
-                    await fresh_ctx.cleanup.aclose()
-                    await registry.release(fresh_ctx.binding)
-                    fresh_ctx = None
-                    assert not manager._bindings and not manager._leases
-                    assert manager._global._value == snapshot.limits.max_concurrent_operations
-                    assert manager._entries['node'].quota._value == snapshot.limits.max_operations_per_node
+                    monkeypatch.setattr(adapter.commands, '_settle_resources', original)
+                    result = await tool(adapter, 'execute_command', {'session_id': fresh_sid, 'command': 'new'})
+                    assert result['ok'] and result['data']['stdout'] == 'new'
                     assert calls == [('A', 'old'), ('B', 'new')]
                     rows = [json.loads(line) for line in sink.path.read_text(encoding='utf-8').splitlines()]
-                    assert [r['event'] for r in rows if r.get('tool') == 'execute_command'] == ['started', 'finished']
+                    events = [r for r in rows if r.get('operation_id') == old.context.operation_id]
+                    assert [r['event'] for r in events] == ['started', 'finished']
                 finally:
                     gate.set()
-                    if not task.done(): task.cancel()
+                    if not task.done():
+                        task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
-                    if fresh_ctx is not None:
-                        await fresh_ctx.cleanup.aclose()
-                        await registry.release(fresh_ctx.binding)
+                    await settle_manager(manager)
                     await sink.aclose()
     asyncio.run(scenario())
 
@@ -264,8 +256,11 @@ def test_legacy_native_reload_rejects_removed_field_and_recovers(http_service, s
                         async with ClientSession(read, write) as session:
                             await session.initialize()
                             assert get_id() is None
-                            assert (await session.call_tool('execute_command', {'name': 'node', 'command': 'before'})).structuredContent['ok']
-                            handle = live.runner.sessions._entries['node'].handle
+                            sid = (await session.call_tool('connect_node', {'name': 'node'})).structuredContent['data']['session_id']
+                            logical = live.runner.sessions._sessions[sid]
+                            idle = logical.idle_since
+                            assert (await session.call_tool('execute_command', {'session_id': sid, 'command': 'before'})).structuredContent['ok']
+                            handle = live.runner.sessions._sessions[sid].physical
                             trust = live.snapshot.state.known_hosts.read_bytes()
                             candidate = deepcopy(document)
                             candidate['groups'][0]['nodes'][0]['tags'] = ['recovered']
@@ -278,7 +273,7 @@ def test_legacy_native_reload_rejects_removed_field_and_recovers(http_service, s
                             assert live.runner.reloader.hint_seq > 1
                             assert registry.current is current and live.sink.redactor._secrets == secrets
                             assert identities == (live.snapshot, live.runner.sessions, live.sink, live.snapshot.limits)
-                            assert live.runner.sessions._entries['node'].handle is handle and handle.usable()
+                            assert live.runner.sessions._sessions[sid].physical is handle and handle.healthy()
                             assert live.snapshot.state.known_hosts.read_bytes() == trust
                             rejected = next(r for r in records() if r.get('error_code') == 'CONFIG_FIELD_REMOVED')
                             assert rejected['result'] == 'rejected' and rejected['location'] == ['limits', 'transfer_timeout_s']
@@ -288,9 +283,9 @@ def test_legacy_native_reload_rejects_removed_field_and_recovers(http_service, s
                             await until(lambda: registry.current.number == 2, 4)
                             listing = await session.call_tool('list_nodes')
                             assert listing.structuredContent['data']['nodes'][0]['tags'] == ['recovered']
-                            assert (await session.call_tool('execute_command', {'name': 'node', 'command': 'after'})).structuredContent['ok']
+                            assert (await session.call_tool('execute_command', {'session_id': sid, 'command': 'after'})).structuredContent['ok']
                             assert seen == ['before', 'after'] and len(ssh.connections) == 1
-                            assert live.runner.sessions._entries['node'].handle is handle
+                            assert live.runner.sessions._sessions[sid].physical is handle
                             assert live.snapshot.state.known_hosts.read_bytes() == trust
             assert live.runner.reloader.close_complete
     asyncio.run(scenario())

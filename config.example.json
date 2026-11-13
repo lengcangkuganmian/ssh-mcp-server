@@ -8,11 +8,12 @@
   "limits": {
     "connect_timeout_s": 15,
     "command_timeout_s": 60,
-    "idle_connection_s": 300,
-    "shutdown_grace_s": 5,
     "max_output_bytes": 1048576,
-    "max_concurrent_operations": 16,
-    "max_operations_per_node": 4
+    "shutdown_grace_s": 5,
+    "max_sessions_per_connection": 10,
+    "max_connections_per_node": 5,
+    "session_idle_timeout_s": 1800,
+    "ssh_keepalive_interval_s": 15
   },
   "filter": {"mode": "blacklist", "blacklist": [], "whitelist": []},
   "logging": {

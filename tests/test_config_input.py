@@ -125,8 +125,8 @@ def test_secret_source_exactly_one(document, load, field, source):
 
 @pytest.mark.parametrize("section,field", [
     ("http", "port"), ("limits", "max_output_bytes"),
-    ("limits", "max_concurrent_operations"),
-    ("limits", "max_operations_per_node"), ("logging", "max_bytes"),
+    ("limits", "max_sessions_per_connection"),
+    ("limits", "max_connections_per_node"), ("logging", "max_bytes"),
 ])
 @pytest.mark.parametrize("value", [True, "1", 1.0, 0, -1, None])
 def test_positive_integers(load, section, field, value):
@@ -136,7 +136,7 @@ def test_positive_integers(load, section, field, value):
 
 @pytest.mark.parametrize("field", [
     "connect_timeout_s", "command_timeout_s",
-    "idle_connection_s", "shutdown_grace_s",
+    "session_idle_timeout_s", "shutdown_grace_s", "ssh_keepalive_interval_s",
 ])
 @pytest.mark.parametrize("value", [True, "15", 0, -0.1, None])
 def test_durations_strict(load, field, value):
@@ -329,3 +329,36 @@ def test_removed_limit_absent_from_runtime_and_strict_input(load):
     assert not hasattr(load({'groups': []}).limits, 'transfer_timeout_s')
     assert 'transfer_timeout_s' not in LimitsInput.model_json_schema()['properties']
     with pytest.raises(ValidationError): LimitsInput.model_validate({'transfer_timeout_s': 300})
+
+@pytest.mark.parametrize('field', ['transfer_timeout_s', 'idle_connection_s',
+    'max_concurrent_operations', 'max_operations_per_node'])
+@pytest.mark.parametrize('value', [None, False, 0, 'REMOVED_SECRET', {}, []])
+@pytest.mark.parametrize('new', [False, True])
+def test_M1_all_removed_fields_startup_and_legacy(load, tmp_path, field, value, new):
+    import json
+    from ssh_mcp_server.config import parse_inventory
+    from ssh_mcp_server.models import InventorySource
+    data = {'groups': [], 'limits': {field: value}}
+    if new:
+        data['limits'].update(max_sessions_per_connection=2, max_connections_per_node=3,
+                              session_idle_timeout_s=1800, ssh_keepalive_interval_s=15)
+    with pytest.raises(StartupError) as caught:
+        load(data)
+    assert caught.value.code == 'CONFIG_FIELD_REMOVED'
+    assert caught.value.location == ('limits', field)
+    assert 'REMOVED_SECRET' not in str(caught.value)
+    with pytest.raises(StartupError) as caught:
+        parse_inventory(json.dumps(data).encode(), InventorySource(tmp_path / 'i', tmp_path, 'legacy'), {})
+    assert caught.value.code == 'CONFIG_FIELD_REMOVED'
+
+
+def test_M1_new_defaults_and_nonfinite_duration():
+    from ssh_mcp_server.config import LimitsInput
+    from pydantic import ValidationError
+    limits = LimitsInput()
+    assert (limits.max_sessions_per_connection, limits.max_connections_per_node,
+            limits.session_idle_timeout_s, limits.ssh_keepalive_interval_s) == (10, 5, 1800, 15)
+    for name in ('session_idle_timeout_s', 'ssh_keepalive_interval_s'):
+        for value in (float('nan'), float('inf'), -float('inf')):
+            with pytest.raises(ValidationError):
+                LimitsInput.model_validate({name: value})

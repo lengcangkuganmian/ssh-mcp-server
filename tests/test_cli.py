@@ -409,3 +409,15 @@ def test_removed_field_cli_refuses_before_runtime(write_config, monkeypatch, cap
     assert output.err.strip() == 'limits.transfer_timeout_s: CONFIG_FIELD_REMOVED: limits.transfer_timeout_s 已移除；请删除该键。'
     assert 'REMOVED_SECRET' not in output.err
     assert set(tmp_path.rglob('*')) == before
+
+
+@pytest.mark.parametrize('field', ['idle_connection_s', 'max_concurrent_operations', 'max_operations_per_node'])
+def test_M1_removed_pool_limits_cli_safe_migration(write_config, monkeypatch, capsys, fake_server, field):
+    monkeypatch.setenv('SSH_MCP_BEARER_TOKEN', FAKE_TOKEN)
+    write_config({'groups': [], 'limits': {field: {'REMOVED_SECRET': []},
+        'max_connections_per_node': 5}})
+    assert cli.run([]) == 2
+    output = capsys.readouterr()
+    assert not fake_server and not output.out and 'CONFIG_FIELD_REMOVED' in output.err
+    assert field in output.err and 'REMOVED_SECRET' not in output.err
+    assert ('session_idle_timeout_s' in output.err) if field == 'idle_connection_s' else ('不映射为连接数' in output.err)

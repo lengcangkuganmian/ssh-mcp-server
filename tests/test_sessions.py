@@ -18,7 +18,9 @@ from ssh_mcp_server.errors import OperationError
 from ssh_mcp_server.known_hosts import Endpoint, HostKeyPin, canonical_public_key
 from ssh_mcp_server.models import OperationContext
 from ssh_mcp_server.operations import OperationOutcome
-from inventory_support import BindingRunner as OperationRunner, install_test_bindings
+from inventory_support import connect_session, settle_manager
+from ssh_mcp_server.sessions import SessionManager
+from ssh_mcp_server.ssh import AsyncSSHConnectionFactory
 
 pytestmark = pytest.mark.async_runtime
 
@@ -120,691 +122,307 @@ class Connector:
 
 
 @asynccontextmanager
-async def setup(load, monkeypatch, *, names=("node",), aliases=False, global_slots=16, node_slots=8):
+async def setup(load, monkeypatch, *, names=("node",), aliases=False,
+                connections=5, slots=10, clock=time.monotonic):
     snapshot = load({"groups": [{"name": "group", "defaults": {
         "host": "test.example.invalid", "username": "TEST_ONLY_USER",
         "password": {"value": "TEST_ONLY_PASSWORD"}}, "nodes": [
             {"name": name, "host": "test.example.invalid" if aliases else f"node{index}.example.invalid"}
             for index, name in enumerate(names)]}]})
-    limits = replace(snapshot.limits, max_concurrent_operations=global_slots,
-                     max_operations_per_node=node_slots, shutdown_grace_s=0.1)
+    limits = replace(snapshot.limits, max_connections_per_node=connections,
+                     max_sessions_per_connection=slots, shutdown_grace_s=0.05)
+    snapshot = replace(snapshot, limits=limits)
     store, connector = Store(), Connector()
     monkeypatch.setattr(asyncssh, "connect", connector)
-    manager = ssh.SessionManager(Catalog(snapshot.nodes), store, limits)
+    manager = SessionManager(Catalog(snapshot.nodes), AsyncSSHConnectionFactory(store, limits), limits, clock=clock)
     await manager.start()
-    install_test_bindings(manager)
     try:
         yield SimpleNamespace(manager=manager, store=store, connector=connector, snapshot=snapshot)
     finally:
+        if connector.gate is not None:
+            connector.gate.set()
+        if store.gate is not None:
+            store.gate.set()
         for conn in connector.connections:
             if conn.close_gate is not None:
                 conn.close_gate.set()
-        await manager.aclose(time.monotonic() + 0.1)
-        assert not manager._tasks and not manager._handles and not manager._leases
-        assert manager._global._value == global_slots
-        assert all(entry.quota._value == node_slots for entry in manager._entries.values())
+        await manager.aclose(time.monotonic() + 1)
+        await settle_manager(manager)
+        assert not manager._sessions and not manager._tasks
+        assert all(not pool.physicals for pool in manager._pools.values())
 
 
-def test_S1_singleflight_and_A3_explicit_parameters(load, monkeypatch):
+def invariants(manager):
+    for pool in manager._pools.values():
+        assert len(pool.physicals) <= manager._limits.max_connections_per_node
+        for physical in pool.physicals:
+            assert len(physical.ids) + len(physical.reservations) <= manager._limits.max_sessions_per_connection
+
+
+@pytest.mark.parametrize("slots,connections", [(10, 5), (2, 3)])
+def test_M2_capacity_random_ids_healthy_first_and_no_fixed_50(load, monkeypatch, slots, connections):
     async def scenario():
-        async with setup(load, monkeypatch) as s:
-            s.connector.gate = asyncio.Event()
-            contexts = [context() for _ in range(6)]
-            tasks = [asyncio.create_task(s.manager.acquire("node", ctx)) for ctx in contexts]
-            await s.connector.entered.get()
-            await checkpoint()
-            assert len(s.connector.calls) == 1
-            assert s.manager._entries["node"].flight.waiters == 6
-            s.connector.gate.set()
-            leases = await asyncio.gather(*tasks)
-            assert len({id(lease.connection) for lease in leases}) == 1
-            assert leases[0]._handle.lease_count == 6
-            assert leases[0]._handle.pending_claims == 0
-            flags = s.connector.calls[0]
-            assert flags["client_keys"] is None
-            assert flags["known_hosts"] == ((), (), ()) and flags["config"] is None
-            assert flags["preferred_auth"] == ["password"]
-            for name in ("kbdint_auth", "host_based_auth", "gss_auth", "gss_kex",
-                         "agent_forwarding", "client_host_keysign", "public_key_auth"):
-                assert flags[name] is False
-            for name in ("agent_path", "pkcs11_provider", "client_host_keys", "tunnel", "proxy_command"):
-                assert flags[name] is None
-            assert flags["disable_trivial_auth"] is True
-            await asyncio.gather(*(ctx.cleanup.aclose() for ctx in contexts))
-            assert leases[0]._handle.lease_count == 0
+        async with setup(load, monkeypatch, slots=slots, connections=connections) as s:
+            sessions = []
+            for index in range(slots * connections):
+                sessions.append(await connect_session(s.manager, "node", context()))
+                invariants(s.manager)
+                assert len(s.connector.calls) == index // slots + 1
+            assert len({x.session_id for x in sessions}) == slots * connections
+            assert all(40 <= len(x.session_id) <= 128 for x in sessions)
+            with pytest.raises(OperationError, match="NODE_CAPACITY_EXCEEDED"):
+                await connect_session(s.manager, "node", context())
+            assert not hasattr(s.manager, "acquire") and not hasattr(s.manager, "_global")
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("index", [0, 1])
-def test_S2_one_waiter_cancel_does_not_cancel_shared_flight(load, monkeypatch, index):
+def test_M2_id_collision_regenerates_and_aliases_do_not_pool(load, monkeypatch):
+    async def scenario():
+        async with setup(load, monkeypatch, names=("node", "alias"), aliases=True) as s:
+            a = await connect_session(s.manager, "node", context())
+            values = iter([a.session_id, "TEST_ONLY_NEW_RANDOM_ID"])
+            with monkeypatch.context() as patch:
+                patch.setattr("ssh_mcp_server.sessions.secrets.token_urlsafe", lambda _: next(values))
+                b = await connect_session(s.manager, "node", context())
+            assert a.physical is b.physical and b.session_id != a.session_id
+            alias = await connect_session(s.manager, "alias", context("alias"))
+            assert alias.physical is not a.physical
+    asyncio.run(scenario())
+
+
+def test_M3_concurrent_reservations_and_second_approved_starts_shared_flight(load, monkeypatch):
+    async def scenario():
+        async with setup(load, monkeypatch) as s:
+            reservations = []
+            for _ in range(50):
+                reservations.append(await s.manager.reserve_connect(s.manager.generation(), "node", context()))
+                invariants(s.manager)
+            with pytest.raises(OperationError, match="NODE_CAPACITY_EXCEEDED"):
+                await s.manager.reserve_connect(s.manager.generation(), "node", context())
+            assert not s.connector.calls
+            s.connector.gate = asyncio.Event()
+            second = asyncio.create_task(s.manager.activate_connect(reservations[1]))
+            await s.connector.entered.get()
+            assert reservations[0].state == "RESERVED"
+            assert reservations[1].state == "APPROVED"
+            invariants(s.manager)
+            s.connector.gate.set()
+            result = await second
+            assert result.session_id in s.manager._sessions
+            assert len(s.connector.calls) == 1
+            for reservation in reservations:
+                await s.manager.rollback(reservation)
+            assert not s.manager._sessions[result.session_id].physical.transport.connection.is_closed()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_M3_one_cancel_does_not_cancel_shared_flight_or_committed_id(load, monkeypatch, index):
     async def scenario():
         async with setup(load, monkeypatch) as s:
             s.connector.gate = asyncio.Event()
-            contexts = [context() for _ in range(3)]
-            tasks = [asyncio.create_task(s.manager.acquire("node", ctx)) for ctx in contexts]
+            tasks = [asyncio.create_task(connect_session(s.manager, "node", context())) for _ in range(3)]
             await s.connector.entered.get()
             await checkpoint()
-            flight = s.manager._entries["node"].flight
+            physical = s.manager._pools["node"].physicals[0]
+            deadline = physical.flight.deadline
             tasks[index].cancel()
             with pytest.raises(asyncio.CancelledError):
                 await tasks[index]
-            assert not flight.task.cancelled() and flight.waiters == 2
+            assert len(physical.reservations) == 2 and not physical.flight.task.done()
             s.connector.gate.set()
-            leases = await asyncio.gather(*(task for i, task in enumerate(tasks) if i != index))
-            assert leases[0].connection is leases[1].connection
-            assert len(s.connector.calls) == 1
-            await asyncio.gather(*(ctx.cleanup.aclose() for ctx in contexts))
+            ids = await asyncio.gather(*(t for i, t in enumerate(tasks) if i != index))
+            assert ids[0].physical is ids[1].physical and physical.flight.deadline == deadline
+            reservation = await s.manager.reserve_connect(s.manager.generation(), "node", context())
+            await s.manager.rollback(reservation)
+            assert physical.healthy() and len(physical.ids) == 2
     asyncio.run(scenario())
 
 
-def test_S2_short_waiter_times_out_without_extending_or_cancelling_build(load, monkeypatch):
+def test_M3_short_waiter_deadline_and_half_connection_capacity(load, monkeypatch):
     async def scenario():
-        async with setup(load, monkeypatch) as s:
+        async with setup(load, monkeypatch, connections=1) as s:
             s.connector.gate = asyncio.Event()
-            long_ctx, short_ctx = context(), context(seconds=0.05)
-            first = asyncio.create_task(s.manager.acquire("node", long_ctx))
-            await s.connector.entered.get()
-            flight = s.manager._entries["node"].flight
-            deadline = flight.deadline
-            with pytest.raises(OperationError, match="OPERATION_TIMEOUT"):
-                await s.manager.acquire("node", short_ctx)
-            assert flight.deadline == deadline and not flight.task.done()
-            s.connector.gate.set()
-            await first
-            await long_ctx.cleanup.aclose()
-    asyncio.run(scenario())
-
-
-def test_S2_S4_last_cancel_waits_for_half_connection_and_blocks_new_generation(load, monkeypatch):
-    async def scenario():
-        async with setup(load, monkeypatch) as s:
-            s.connector.gate = asyncio.Event()
-            first = asyncio.create_task(s.manager.acquire("node", context()))
+            first = asyncio.create_task(connect_session(s.manager, "node", context()))
             half = await s.connector.entered.get()
+            with pytest.raises(OperationError, match="OPERATION_TIMEOUT"):
+                await connect_session(s.manager, "node", context(seconds=0.01))
+            assert not first.done()
             half.close_gate = asyncio.Event()
             first.cancel()
-            await half.wait_entered.wait()
-            first.cancel()
-            new_ctx = context()
-            second = asyncio.create_task(s.manager.acquire("node", new_ctx))
-            await checkpoint()
-            assert len(s.connector.calls) == 1 and not first.done()
-            assert s.manager._entries["node"].flight.abandoned
-            half.close_gate.set()
             with pytest.raises(asyncio.CancelledError):
                 await first
-            new = await s.connector.entered.get()
-            assert new is not half and half.closed.is_set()
-            s.connector.gate.set()
-            await second
-            await new_ctx.cleanup.aclose()
+            await half.wait_entered.wait()
+            invariants(s.manager)
+            with pytest.raises(OperationError, match="NODE_CAPACITY_EXCEEDED"):
+                await connect_session(s.manager, "node", context())
+            half.close_gate.set()
+            await settle_manager(s.manager)
+            assert not s.manager._pools["node"].physicals
     asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("failure,code", [
     (asyncssh.PermissionDenied("DIAGNOSTIC_SENTINEL"), "SSH_AUTH_FAILED"),
     (OSError("DIAGNOSTIC_SENTINEL"), "SSH_CONNECT_FAILED"),
-    (TimeoutError("DIAGNOSTIC_SENTINEL"), "OPERATION_TIMEOUT"),
-])
-def test_S3_shared_failure_is_safe_not_cached_and_retry_succeeds(load, monkeypatch, failure, code):
+    (TimeoutError("DIAGNOSTIC_SENTINEL"), "OPERATION_TIMEOUT")])
+def test_S3_safe_shared_auth_failure_not_cached(load, monkeypatch, failure, code):
     async def scenario():
         async with setup(load, monkeypatch) as s:
             s.connector.gate, s.connector.failure = asyncio.Event(), failure
-            tasks = [asyncio.create_task(s.manager.acquire("node", context())) for _ in range(3)]
+            tasks = [asyncio.create_task(connect_session(s.manager, "node", context())) for _ in range(3)]
             half = await s.connector.entered.get()
             await checkpoint()
             s.connector.gate.set()
             errors = await asyncio.gather(*tasks, return_exceptions=True)
-            assert all(isinstance(error, OperationError) and error.code == code for error in errors)
-            assert all("DIAGNOSTIC_SENTINEL" not in str(error) for error in errors)
+            assert all(isinstance(e, OperationError) and e.code == code for e in errors)
+            assert all("DIAGNOSTIC_SENTINEL" not in str(e) for e in errors)
             assert half.closed.is_set() and half.abort_count >= 1
-            assert s.manager._entries["node"].flight is None
             s.connector.failure = None
-            ctx = context()
-            await s.manager.acquire("node", ctx)
+            await connect_session(s.manager, "node", context())
             assert len(s.connector.calls) == 2
-            await ctx.cleanup.aclose()
     asyncio.run(scenario())
 
 
-def test_S3_commit_failure_retry_and_endpoint_lock_budget(load, monkeypatch):
-    async def scenario():
-        async with setup(load, monkeypatch) as s:
-            entry = s.manager._entries["node"]
-            lock = s.store.endpoint_lock(entry.endpoint)
-            await lock.acquire()
-            try:
-                with pytest.raises(OperationError, match="OPERATION_TIMEOUT"):
-                    await s.manager.acquire("node", context(seconds=0.03))
-                assert not s.connector.calls
-            finally:
-                lock.release()
-            s.store.failure = "HOST_KEY_STORE_FAILED"
-            with pytest.raises(OperationError, match="HOST_KEY_STORE_FAILED"):
-                await s.manager.acquire("node", context())
-            assert s.connector.connections[0].closed.is_set()
-            s.store.failure = None
-            ctx = context()
-            await s.manager.acquire("node", ctx)
-            await ctx.cleanup.aclose()
-    asyncio.run(scenario())
-
-
-def test_S4_cancel_at_auth_return_and_publication_does_not_orphan(load, monkeypatch):
-    async def scenario():
-        async with setup(load, monkeypatch) as s:
-            ctx = context()
-            task = asyncio.create_task(s.manager.acquire("node", ctx))
-            s.connector.on_auth = task.cancel
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            assert not s.manager._leases
-            assert all(conn.closed.is_set() for conn in s.connector.connections)
-            assert s.manager._entries["node"].handle is None
-            assert s.manager._entries["node"].flight is None
-    asyncio.run(scenario())
-
-
-def test_S5_dead_observer_window_and_old_lease_do_not_touch_new_handle(load, monkeypatch):
-    async def scenario():
-        async with setup(load, monkeypatch) as s:
-            old_ctx, new_ctx = context(), context()
-            old = await s.manager.acquire("node", old_ctx)
-            old.connection.observer.connection_lost(OSError("DIAGNOSTIC_SENTINEL"))
-            assert not old.connection.is_closed()
-            new = await s.manager.acquire("node", new_ctx)
-            assert old.connection is not new.connection
-            await old_ctx.cleanup.aclose()
-            await old.aclose()
-            assert new._handle.lease_count == 1
-            assert s.manager._entries["node"].handle is new._handle
-            assert not new.connection.is_closed()
-            await new_ctx.cleanup.aclose()
-    asyncio.run(scenario())
-
-
-def test_T3_alias_endpoint_lock_covers_auth_through_commit(load, monkeypatch):
+def test_S3_explicit_parameters_commit_gate_and_alias_lock(load, monkeypatch):
     async def scenario():
         async with setup(load, monkeypatch, names=("node", "alias"), aliases=True) as s:
             s.store.gate = asyncio.Event()
-            first_ctx, second_ctx = context(), context("alias")
-            first = asyncio.create_task(s.manager.acquire("node", first_ctx))
+            first = asyncio.create_task(connect_session(s.manager, "node", context()))
             await s.store.entered.wait()
-            second = asyncio.create_task(s.manager.acquire("alias", second_ctx))
+            second = asyncio.create_task(connect_session(s.manager, "alias", context("alias")))
             await checkpoint()
-            assert len(s.connector.calls) == 1
-            assert s.manager._entries["alias"].flight is not None
+            assert len(s.connector.calls) == 1 and not first.done() and not s.manager._sessions
             s.store.gate.set()
-            await asyncio.gather(first, second)
-            assert len(s.connector.calls) == 2 and len(s.store.pins) == 1
-            assert len(s.manager._handles) == 2
-            await first_ctx.cleanup.aclose()
-            await second_ctx.cleanup.aclose()
+            a, b = await asyncio.gather(first, second)
+            assert a.physical is not b.physical and len(s.store.pins) == 1
+            flags = s.connector.calls[0]
+            assert flags["client_keys"] is None and flags["known_hosts"] == ((), (), ())
+            assert flags["config"] is None and flags["preferred_auth"] == ["password"]
+            assert flags["keepalive_interval"] == 15 and flags["keepalive_count_max"] == 3
+            for name in ("kbdint_auth", "host_based_auth", "gss_auth", "gss_kex",
+                         "agent_forwarding", "client_host_keysign", "public_key_auth"):
+                assert flags[name] is False
+            for name in ("agent_path", "pkcs11_provider", "client_host_keys", "tunnel", "proxy_command"):
+                assert flags[name] is None
+            assert flags["disable_trivial_auth"] is True
     asyncio.run(scenario())
 
 
-def test_Q1_hot_node_waits_before_global_and_cancel_returns_each_token(load, monkeypatch):
+def test_M5_independent_idle_exact_expiry_and_last_close_capacity(load, monkeypatch):
     async def scenario():
-        async with setup(load, monkeypatch, names=("node", "other", "third"), global_slots=2, node_slots=1) as s:
-            a, b, c = context(), context("other"), context("third")
-            lease = await s.manager.acquire("node", a)
-            hot = asyncio.create_task(s.manager.acquire("node", context()))
-            other = await s.manager.acquire("other", b)
-            global_waiter = asyncio.create_task(s.manager.acquire("third", c))
-            await checkpoint()
-            assert s.manager._global._value == 0
-            assert s.manager._entries["third"].quota._value == 0
-            assert not hot.done() and not global_waiter.done()
-            hot.cancel()
-            global_waiter.cancel()
-            await asyncio.gather(hot, global_waiter, return_exceptions=True)
-            assert s.manager._entries["third"].quota._value == 1
-            await lease.aclose()
-            await other.aclose()
-            assert s.manager._global._value == 2
+        clock = [0.0]
+        async with setup(load, monkeypatch, clock=lambda: clock[0], connections=1) as s:
+            a = await connect_session(s.manager, "node", context())
+            clock[0] = 100
+            b = await connect_session(s.manager, "node", context())
+            assert a.physical is b.physical
+            clock[0] = 1800
+            with pytest.raises(OperationError, match="SESSION_UNAVAILABLE"):
+                await s.manager.reserve_execute(a.session_id, context())
+            operation = await s.manager.reserve_execute(b.session_id, context())
+            clock[0] = 9999
+            await s.manager.reap_once()
+            assert b.state == "BUSY"
+            operation.exec_attempted = True
+            await s.manager.complete_operation(operation)
+            assert b.idle_since == 9999 and b.state == "IDLE"
+            conn = b.physical.transport.connection
+            conn.close_gate = asyncio.Event()
+            clock[0] += 1800
+            await s.manager.reap_once()
+            await conn.wait_entered.wait()
+            assert b.session_id not in s.manager._sessions
+            assert len(s.manager._pools["node"].physicals) == 1
+            with pytest.raises(OperationError, match="NODE_CAPACITY_EXCEEDED"):
+                await connect_session(s.manager, "node", context())
+            conn.close_gate.set()
+            await settle_manager(s.manager)
+            assert not s.manager._pools["node"].physicals
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("phase", ["node", "global", "zero", "build"])
-def test_Q2_absolute_deadline_covers_every_queue_and_connect(load, monkeypatch, phase):
-    async def scenario():
-        async with setup(load, monkeypatch, names=("node", "other"), global_slots=1, node_slots=1) as s:
-            held_ctx = context()
-            if phase in {"node", "global"}:
-                await s.manager.acquire("node", held_ctx)
-            if phase == "build":
-                s.connector.gate = asyncio.Event()
-                s.manager._limits = replace(s.manager._limits, connect_timeout_s=0.03)
-            ctx = context("other" if phase == "global" else "node", seconds=0 if phase == "zero" else 0.05)
-            with pytest.raises(OperationError, match="OPERATION_TIMEOUT"):
-                await s.manager.acquire(ctx.node_name, ctx)
-            if phase == "zero":
-                assert not s.connector.calls
-            if phase == "build":
-                assert 0 < s.connector.calls[0]["connect_timeout"] <= 0.03
-                assert s.connector.connections[0].closed.is_set()
-            await held_ctx.cleanup.aclose()
-    asyncio.run(scenario())
-
-
-def test_R1_idle_threshold_and_acquire_reaper_races(load, monkeypatch):
+def test_M6_single_id_busy_close_rollback_and_joiner_owner_failure(load, monkeypatch):
     async def scenario():
         async with setup(load, monkeypatch) as s:
-            ctx = context()
-            lease = await s.manager.acquire("node", ctx)
-            await s.manager._reap_once(time.monotonic() + 10000)
-            assert not lease.connection.is_closed()
-            await ctx.cleanup.aclose()
-            idle = lease._handle.idle_since
-            await s.manager._reap_once(idle + s.manager._limits.idle_connection_s - 0.01)
-            assert not lease.connection.is_closed()
-            winner_ctx = context()
-            winner = await s.manager.acquire("node", winner_ctx)
-            await s.manager._reap_once(idle + s.manager._limits.idle_connection_s)
-            assert not winner.connection.is_closed()
-            await winner_ctx.cleanup.aclose()
-            handle = winner._handle
-            handle.connection.close_gate = asyncio.Event()
-            await s.manager._reap_once(handle.idle_since + s.manager._limits.idle_connection_s)
-            await handle.connection.wait_entered.wait()
-            next_ctx = context()
-            pending = asyncio.create_task(s.manager.acquire("node", next_ctx))
+            session = await connect_session(s.manager, "node", context())
+            operation = await s.manager.reserve_execute(session.session_id, context())
+            with pytest.raises(OperationError, match="SESSION_BUSY"):
+                await s.manager.reserve_execute(session.session_id, context())
+            with pytest.raises(OperationError, match="SESSION_BUSY"):
+                await s.manager.reserve_close(session.session_id, False, context())
+            assert operation.cancel_reason is None
+            owner = await s.manager.reserve_close(session.session_id, True, context())
+            joiner = await s.manager.reserve_close(session.session_id, True, context())
+            waiting = asyncio.create_task(s.manager.activate_close(joiner))
             await checkpoint()
-            assert len(s.connector.calls) == 1 and not pending.done()
-            handle.connection.close_gate.set()
-            next_lease = await pending
-            assert next_lease.connection is not winner.connection
-            await next_ctx.cleanup.aclose()
+            assert operation.cancel_reason is None
+            await s.manager.rollback(owner)
+            await checkpoint()
+            assert operation.cancel_reason == "OPERATION_CANCELLED"
+            await s.manager.complete_operation(operation)
+            assert (await waiting).closed
+            assert session.session_id not in s.manager._sessions
     asyncio.run(scenario())
 
 
-def test_L2_L3_shutdown_owns_retiring_connections_and_releases_quotas(load, monkeypatch):
+def test_M10_dead_observer_before_notification_and_old_callback_isolation(load, monkeypatch):
     async def scenario():
         async with setup(load, monkeypatch) as s:
-            ctx = context()
-            lease = await s.manager.acquire("node", ctx)
-            lease.connection.close_gate = asyncio.Event()
-            await ctx.cleanup.aclose()
-            await s.manager._reap_once(lease._handle.idle_since + s.manager._limits.idle_connection_s)
-            await lease.connection.wait_entered.wait()
-            before = lease.connection.abort_count
-            closing = asyncio.create_task(s.manager.aclose(time.monotonic()))
-            await lease.connection.abort_entered.wait()
-            assert lease.connection.abort_count > before
-            assert not closing.done()
-            lease.connection.close_gate.set()
-            await closing
-            await s.manager.aclose(time.monotonic())
-            await lease.aclose()
-            assert s.manager._global._value == 16
-            with pytest.raises(OperationError, match="SERVICE_STOPPING"):
-                await s.manager.acquire("node", context())
+            a = await connect_session(s.manager, "node", context())
+            b = await connect_session(s.manager, "node", context())
+            old = a.physical
+            old.transport.observer.connection_lost(None)
+            for session in (a, b):
+                with pytest.raises(OperationError, match="SESSION_UNAVAILABLE"):
+                    await s.manager.reserve_execute(session.session_id, context())
+            fresh = await connect_session(s.manager, "node", context())
+            await s.manager.on_disconnect(old)
+            await settle_manager(s.manager)
+            assert fresh.physical is not old and fresh.physical.healthy()
+            assert s.manager._sessions[fresh.session_id] is fresh
     asyncio.run(scenario())
 
 
-def test_L3_drain_allows_admitted_waiter_and_direct_close_releases_active_lease(load, monkeypatch):
+def test_M2_M3_sixty_concurrent_calls_hold_fifty_reservations_at_auth_barrier(load, monkeypatch):
+    from ssh_mcp_server.mcp_server import McpAdapter
+    from ssh_mcp_server.operations import OperationRunner
+    from test_commands import Sink, tool
     async def scenario():
         async with setup(load, monkeypatch) as s:
             s.connector.gate = asyncio.Event()
-            ctx = context()
-            task = asyncio.create_task(s.manager.acquire("node", ctx))
+            adapter = McpAdapter(s.snapshot, Catalog(s.snapshot.nodes), OperationRunner(Sink(), sessions=s.manager))
+            tasks = [asyncio.create_task(tool(adapter, 'connect_node', {'name': 'node'})) for _ in range(60)]
             await s.connector.entered.get()
-            deadline = time.monotonic() + 1
-            s.manager.begin_stopping(deadline)
-            s.manager.begin_stopping(deadline + 10)
-            assert s.manager.shutdown_deadline == deadline
-            with pytest.raises(OperationError, match="SERVICE_STOPPING"):
-                await s.manager.acquire("node", context())
+            async with asyncio.timeout(2):
+                while sum(t.done() for t in tasks) < 10:
+                    invariants(s.manager)
+                    await checkpoint()
+            physicals = s.manager._pools['node'].physicals
+            assert len(physicals) == 5
+            assert all(len(p.reservations) == 10 and not p.ids for p in physicals)
+            assert len(s.connector.calls) == 1  # Same endpoint TOFU transaction lock.
             s.connector.gate.set()
-            lease = await task
-            await s.manager.aclose(deadline)
-            assert lease._released and lease.connection.is_closed()
-            await ctx.cleanup.aclose()
+            results = await asyncio.gather(*tasks)
+            assert sum(r['ok'] for r in results) == 50
+            assert [r['error']['code'] for r in results if not r['ok']] == ['NODE_CAPACITY_EXCEEDED'] * 10
+            invariants(s.manager)
+            assert len(s.manager._sessions) == 50 and len(s.connector.calls) == 5
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("failure,code", [
-    (OSError("HOST_PORT_USER_PASSWORD_PASSPHRASE_KEYPATH_DIAGNOSTIC"), "SSH_CONNECT_FAILED"),
-    (asyncssh.PermissionDenied("HOST_PORT_USER_PASSWORD_PASSPHRASE_KEYPATH_DIAGNOSTIC"), "SSH_AUTH_FAILED"),
-    (TimeoutError("HOST_PORT_USER_PASSWORD_PASSPHRASE_KEYPATH_DIAGNOSTIC"), "OPERATION_TIMEOUT"),
-])
-def test_E1_runner_audit_and_public_result_discard_library_payload(load, monkeypatch, tmp_path, capsys, failure, code):
+def test_M3_cancel_build_before_first_schedule_keeps_cleanup_owner(load, monkeypatch):
     async def scenario():
-        async with setup(load, monkeypatch) as s:
-            sink = JsonlAuditSink(tmp_path / "audit.jsonl", 100000, 1, Redactor((), ()))
-            await sink.start()
-            runner = OperationRunner(sink, sessions=s.manager)
-            s.connector.failure = failure
-            async def invoke(ctx):
-                await runner.sessions.acquire("node", ctx)
-                return OperationOutcome(data={"unexpected": True})
-            result = await runner.run("test", "test", {}, invoke, node_name="node", timeout_s=1)
-            assert not result.ok and result.error.code == code
-            await sink.aclose()
-            output = result.model_dump_json() + sink.path.read_text(encoding="utf-8")
-            assert "HOST_PORT_USER_PASSWORD_PASSPHRASE_KEYPATH_DIAGNOSTIC" not in output
-            assert "test.example.invalid" not in output and "TEST_ONLY_USER" not in output
-            rows = [json.loads(row) for row in sink.path.read_text(encoding="utf-8").splitlines()]
-            assert [row["event"] for row in rows[-2:]] == ["started", "finished"]
-    asyncio.run(scenario())
-    assert "DIAGNOSTIC" not in capsys.readouterr().err
-
-
-def test_context_contract_precedence_and_unknown_name(load, monkeypatch):
-    async def scenario():
-        async with setup(load, monkeypatch) as s:
-            with pytest.raises(OperationError, match="NODE_NOT_FOUND"):
-                await s.manager.acquire("missing", context("missing"))
-            for ctx in [context("other"), replace(context(), terminal=True),
-                        replace(context(), deadline_monotonic=None)]:
-                with pytest.raises(OperationError, match="INTERNAL_ERROR"):
-                    await s.manager.acquire("node", ctx)
-            assert not s.connector.calls
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("phase", ["node", "global", "connect", "commit"])
-def test_L2_direct_close_settles_admitted_acquires_before_return(load, monkeypatch, phase):
-    async def scenario():
-        async with setup(load, monkeypatch, names=("node", "other"), global_slots=1, node_slots=1) as s:
-            if phase in {"node", "global"}:
-                await s.manager.acquire("node", context())
-            elif phase == "connect":
-                s.connector.gate = asyncio.Event()
-            else:
-                s.store.gate = asyncio.Event()
-            name = "other" if phase == "global" else "node"
-            task = asyncio.create_task(s.manager.acquire(name, context(name)))
-            if phase == "connect":
-                await s.connector.entered.get()
-            elif phase == "commit":
-                await s.store.entered.wait()
-            else:
-                await checkpoint()
-            await s.manager.aclose(time.monotonic() + 0.1)
-            assert task.done()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            assert not s.manager._acquirers and not s.manager._tasks
-            assert s.manager._global._value == 1
-            assert all(entry.quota._value == 1 for entry in s.manager._entries.values())
-    asyncio.run(scenario())
-
-
-def test_S4_cancel_during_claim_finalization_retires_unreturned_lease(load, monkeypatch):
-    async def scenario():
-        async with setup(load, monkeypatch) as s:
-            entered, gate = asyncio.Event(), asyncio.Event()
-            original = s.manager._leave_flight
-            async def leave(entry, flight):
-                await original(entry, flight)
-                entered.set()
-                await gate.wait()
-            monkeypatch.setattr(s.manager, "_leave_flight", leave)
-            ctx = context()
-            task = asyncio.create_task(s.manager.acquire("node", ctx))
-            await entered.wait()
-            assert len(s.manager._leases) == 1
-            task.cancel()
-            await checkpoint()
-            assert not task.done()
-            gate.set()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            assert not s.manager._leases and s.manager._entries["node"].handle is None
-            assert s.connector.connections[0].closed.is_set()
-            await ctx.cleanup.aclose()
-    asyncio.run(scenario())
-
-
-def test_Q2_cached_claim_rechecks_deadline_inside_state_lock(load, monkeypatch):
-    async def scenario():
-        async with setup(load, monkeypatch) as s:
-            original_ctx = context()
-            lease = await s.manager.acquire("node", original_ctx)
-            clock = [time.monotonic()]
-            monkeypatch.setattr(ssh, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-            pending_ctx = context()
-            await s.manager._lock.acquire()
-            pending = asyncio.create_task(s.manager.acquire("node", pending_ctx))
-            await checkpoint()
-            assert not pending.done()
-            clock[0] = pending_ctx.deadline_monotonic
-            s.manager._lock.release()
-            with pytest.raises(OperationError, match="OPERATION_TIMEOUT"):
-                await pending
-            assert lease._handle.lease_count == 1
-            await original_ctx.cleanup.aclose()
-    asyncio.run(scenario())
-
-
-def test_S5_disconnect_before_old_waiter_leaves_flight_reconnects(load, monkeypatch):
-    async def scenario():
-        async with setup(load, monkeypatch, global_slots=2, node_slots=2) as s:
-            entered, gate = asyncio.Event(), asyncio.Event()
-            original = s.manager._leave_flight
-            old_flight = None
-
-            async def leave(entry, flight):
-                nonlocal old_flight
-                if old_flight is None:
-                    old_flight = flight
-                    entered.set()
-                    await gate.wait()
-                await original(entry, flight)
-
-            monkeypatch.setattr(s.manager, "_leave_flight", leave)
-            old_ctx, new_ctx = context(), context()
-            first = asyncio.create_task(s.manager.acquire("node", old_ctx))
-            try:
-                await entered.wait()
-                entry = s.manager._entries["node"]
-                old_handle = old_flight.handle
-                assert entry.flight is old_flight and old_flight.task.done()
-                assert old_flight.waiters == old_handle.pending_claims == 1
-                assert old_handle.lease_count == 1 and not first.done()
-                old_handle.observer.connection_lost(None)
-                assert not old_handle.connection.is_closed()
-
-                new = await s.manager.acquire("node", new_ctx)
-                assert len(s.connector.calls) == 2
-                assert new._handle is not old_handle
-                assert entry.handle is new._handle and not new.connection.is_closed()
-                assert s.manager._global._value == entry.quota._value == 0
-            finally:
-                gate.set()
-                old = await first
-                await old_ctx.cleanup.aclose()
-
-            assert old._handle is old_handle
-            assert old_flight.waiters == old_handle.pending_claims == 0
-            assert old_handle.lease_count == 0
-            assert entry.handle is new._handle and entry.flight is None
-            assert new._handle.lease_count == 1 and not new.connection.is_closed()
-            assert s.manager._global._value == entry.quota._value == 1
-            await new_ctx.cleanup.aclose()
-            assert s.manager._global._value == entry.quota._value == 2
-    asyncio.run(scenario())
-
-
-async def command_call(s, command="command", timeout=0.1, limit=100, runner=None):
-    from ssh_mcp_server.commands import CommandService, CommandState
-    from ssh_mcp_server.policy import CompiledCommandPolicy
-    from test_commands import Sink
-    runner = runner or OperationRunner(Sink(), sessions=s.manager)
-    state = CommandState(limit)
-    service = CommandService(Catalog(s.snapshot.nodes), s.manager, s.snapshot.limits,
-                             CompiledCommandPolicy.from_config(s.snapshot.filter), runner)
-    async def invoke(ctx):
-        return await service.execute("node", command, ctx, state)
-    return await runner.run("execute_command", "execute", {}, invoke, node_name="node",
-                            timeout_s=timeout,
-                            on_timeout=lambda ctx: state.result(ctx, code="OPERATION_TIMEOUT"))
-
-
-def test_command_real_manager_queue_and_shared_connect_deadlines(load, monkeypatch):
-    async def scenario():
-        async with setup(load, monkeypatch, global_slots=2, node_slots=2) as s:
-            s.connector.gate = asyncio.Event()
-            long_ctx = context()
-            first = asyncio.create_task(s.manager.acquire("node", long_ctx))
-            await s.connector.entered.get()
-            result = await command_call(s, timeout=0.05)
-            assert result.error.code == "OPERATION_TIMEOUT" and result.data.stdout == ""
-            assert len(s.connector.calls) == 1 and not first.done()
-            assert s.manager._global._value == s.manager._entries["node"].quota._value == 1
-            s.connector.gate.set()
-            lease = await first
-            held_ctx = context()
-            await s.manager.acquire("node", held_ctx)
-            result = await command_call(s, timeout=0.05)
-            assert result.error.code == "OPERATION_TIMEOUT" and result.data.stdout == ""
-            assert len(s.connector.calls) == 1
-            await held_ctx.cleanup.aclose()
-            await long_ctx.cleanup.aclose()
-            assert s.manager._global._value == s.manager._entries["node"].quota._value == 2
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("cancel", [False, True])
-def test_command_half_open_exec_invalidates_and_reconnects(load, monkeypatch, cancel):
-    async def scenario():
-        async with setup(load, monkeypatch, global_slots=1, node_slots=1) as s:
-            ctx = context()
-            lease = await s.manager.acquire("node", ctx)
-            connection = lease.connection
-            await ctx.cleanup.aclose()
-            entered = asyncio.Event()
-            sent = []
-            async def half_open(command, **kwargs):
-                sent.append(command)
-                entered.set()
-                await asyncio.Event().wait()
-            connection.create_process = half_open
-            task = asyncio.create_task(command_call(s, command="raw exec", timeout=2 if cancel else 0.05))
-            await entered.wait()
-            if cancel:
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await task
-            else:
-                result = await task
-                assert result.error.code == "OPERATION_TIMEOUT" and result.data.stdout == ""
-            assert sent == ["raw exec"]
-            assert s.manager._entries["node"].handle is None
-            assert s.manager._global._value == s.manager._entries["node"].quota._value == 1
-            new_ctx = context()
-            new = await s.manager.acquire("node", new_ctx)
-            assert new.connection is not connection and len(s.connector.calls) == 2
-            await new_ctx.cleanup.aclose()
-    asyncio.run(scenario())
-
-
-def test_invalidate_old_generation_does_not_retire_new_generation(load, monkeypatch):
-    async def scenario():
-        async with setup(load, monkeypatch) as s:
-            old_ctx, new_ctx = context(), context()
-            old = await s.manager.acquire("node", old_ctx)
-            old.connection.observer.connection_lost(None)
-            new = await s.manager.acquire("node", new_ctx)
-            await asyncio.gather(old.invalidate(), old.invalidate())
-            assert s.manager._entries["node"].handle is new._handle
-            assert not new.connection.is_closed() and len(s.connector.calls) == 2
-            await old_ctx.cleanup.aclose()
-            await new_ctx.cleanup.aclose()
-    asyncio.run(scenario())
-
-
-def test_command_stubborn_reader_released_by_connection_abort(load, monkeypatch):
-    from test_commands import Channel, Stream
-    async def scenario():
-        async with setup(load, monkeypatch, global_slots=1, node_slots=1) as s:
-            ctx = context()
-            lease = await s.manager.acquire("node", ctx)
-            conn = lease.connection
-            await ctx.cleanup.aclose()
-            entered, aborted, exited = asyncio.Event(), asyncio.Event(), asyncio.Event()
-            class Reader:
-                async def read(self, size):
-                    entered.set()
-                    try:
-                        try:
-                            await aborted.wait()
-                        except asyncio.CancelledError:
-                            await aborted.wait()
-                        return b""
-                    finally:
-                        exited.set()
-            original_abort = conn.abort
-            def abort():
-                original_abort()
-                aborted.set()
-            conn.abort = abort
-            channel = Channel()
-            channel.stdout, channel.stderr = Reader(), Stream(())
-            channel.stdin = SimpleNamespace(write_eof=lambda: None)
-            async def open_exec(command, **kwargs):
-                return channel
-            conn.create_process = open_exec
-            from test_commands import Sink
-            runner = OperationRunner(Sink(), sessions=s.manager)
-            start = time.monotonic()
-            task = asyncio.create_task(command_call(s, timeout=0.05, runner=runner))
-            await entered.wait()
-            await asyncio.sleep(0.1)
-            assert not task.done() and task in runner._active
-            closing = asyncio.create_task(runner.aclose(time.monotonic() + 3))
-            await checkpoint()
-            assert not closing.done()
-            result = await task
-            await closing
-            assert not runner._active
-            assert result.error.code == "OPERATION_TIMEOUT"
-            assert time.monotonic() - start >= 1
-            assert aborted.is_set() and exited.is_set() and channel.closed
-            assert not [t for t in asyncio.all_tasks() if t is not asyncio.current_task()
-                        and not t.done() and getattr(t.get_coro(), "__qualname__", "").startswith("CommandState.read")]
-            assert s.manager._global._value == s.manager._entries["node"].quota._value == 1
-    asyncio.run(scenario())
-
-
-def test_open_exec_repeated_cancel_while_invalidate_locked(load, monkeypatch):
-    async def scenario():
-        async with setup(load, monkeypatch, global_slots=1, node_slots=1) as s:
-            ctx = context()
-            lease = await s.manager.acquire("node", ctx)
-            conn = lease.connection
-            entered = asyncio.Event()
-            sent = []
-            async def half_open(command, **kwargs):
-                sent.append(command)
-                entered.set()
-                await asyncio.Event().wait()
-            conn.create_process = half_open
-            task = asyncio.create_task(lease.open_exec("one command"))
-            await entered.wait()
-            await s.manager._lock.acquire()
-            try:
-                task.cancel()
-                await checkpoint()
-                assert s.manager._lock._waiters
-                task.cancel()
-                task.cancel()
-                await checkpoint()
-                assert not task.done()
-            finally:
-                s.manager._lock.release()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            await conn.abort_entered.wait()
-            assert conn.closed.is_set() and s.manager._entries["node"].handle is None
-            await ctx.cleanup.aclose()
-            assert s.manager._global._value == s.manager._entries["node"].quota._value == 1
-            fresh_ctx = context()
-            fresh = await s.manager.acquire("node", fresh_ctx)
-            assert fresh.connection is not conn and len(s.connector.calls) == 2
-            assert sent == ["one command"]
-            await fresh_ctx.cleanup.aclose()
-            await checkpoint()
-            assert not [t for t in s.manager._tasks if t is not s.manager._reaper and not t.done()]
+        async with setup(load, monkeypatch, connections=1) as s:
+            original = s.manager._track
+            def cancel_before_first_run(coroutine):
+                task = original(coroutine)
+                if coroutine.__qualname__.endswith('SessionManager._build'):
+                    task.cancel()
+                return task
+            monkeypatch.setattr(s.manager, '_track', cancel_before_first_run)
+            with pytest.raises(OperationError, match='SSH_CONNECT_FAILED'):
+                await connect_session(s.manager, 'node', context())
+            await settle_manager(s.manager)
+            assert not s.connector.calls and not s.manager._pools['node'].physicals
     asyncio.run(scenario())

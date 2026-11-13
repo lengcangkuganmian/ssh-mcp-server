@@ -157,6 +157,11 @@ class JsonlAuditSink:
                 raise ValueError("invalid audit identity")
             if record.error_code is not None and record.error_code not in PUBLIC_CODES:
                 raise ValueError("invalid audit category")
+            if record.session_ref is not None and (type(record.session_ref) is not str
+                    or not re.fullmatch(r"[0-9a-f]{64}", record.session_ref)):
+                raise ValueError("invalid session reference")
+            if record.force is not None and type(record.force) is not bool:
+                raise ValueError("invalid force flag")
             raw.update({
                 "operation_id": record.operation_id, "started_at": record.started_at,
                 "node_name": self.redactor.value(record.node_name),
@@ -165,6 +170,7 @@ class JsonlAuditSink:
                 "inputs": {key: self.redactor.value(value)
                            for key, value in record.inputs.items()},
                 "error_code": record.error_code,
+                "session_ref": record.session_ref, "force": record.force,
             })
             for key in ("duration_ms", "exit_code"):
                 value = getattr(record, key)

@@ -86,14 +86,14 @@ def test_retired_runtime_surface_and_public_codes_are_absent():
     import importlib.util
     import ssh_mcp_server.models as models
     import ssh_mcp_server.operations as operations
-    from ssh_mcp_server.ssh import AsyncSSHSessionLease
+    from ssh_mcp_server.sessions import SessionManager
     for name in ('transfer', 'local_io'):
         assert importlib.util.find_spec('ssh_mcp_server.' + name) is None
     for name in ('TransferInput', 'TransferData'):
         assert not hasattr(models, name)
     assert not hasattr(operations, 'TransferCounts')
     for name in ('open_sftp', 'open_scp', '_retire_and_wait'):
-        assert not hasattr(AsyncSSHSessionLease, name)
+        assert not hasattr(SessionManager, name)
     retired = {'LOCAL_IO_FAILED', 'REMOTE_IO_FAILED', 'PATH_NOT_FOUND', 'TARGET_EXISTS',
                'PATH_TYPE_CONFLICT', 'RECURSIVE_REQUIRED', 'UNSUPPORTED_FILE_TYPE',
                'PROTOCOL_UNAVAILABLE', 'SCP_PATH_UNSUPPORTED', 'CONFIG_FIELD_REMOVED'}
@@ -102,3 +102,19 @@ def test_retired_runtime_surface_and_public_codes_are_absent():
         'files_transferred', 'directories_created', 'bytes_transferred', 'skipped_links'}
     schema = ToolResult[ListNodesData].model_json_schema()
     assert not set(schema['$defs']) & {'TransferInput', 'TransferData'}
+
+
+def test_M1_four_dtos_required_strict_and_no_connection_overrides():
+    from ssh_mcp_server.models import ConnectNodeInput, ExecuteCommandInput, CloseSessionInput
+    for model, required in ((ConnectNodeInput, {'name'}),
+                            (ExecuteCommandInput, {'session_id', 'command'}),
+                            (CloseSessionInput, {'session_id'})):
+        schema = model.model_json_schema()
+        assert set(schema['required']) == required and schema['additionalProperties'] is False
+    for value in (0, 1, 'true', None):
+        with pytest.raises(ValidationError):
+            CloseSessionInput(session_id='opaque', force=value)
+    assert ExecuteCommandInput(session_id=' opaque ', command='  \n').command == '  \n'
+    for key in ('name', 'host', 'port', 'username', 'password'):
+        with pytest.raises(ValidationError):
+            ExecuteCommandInput.model_validate({'session_id': 'opaque', 'command': 'x', key: 'secret'})

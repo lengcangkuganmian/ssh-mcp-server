@@ -195,11 +195,12 @@ class LimitsInput(InputModel):
 
     connect_timeout_s: Duration = 15
     command_timeout_s: Duration = 60
-    idle_connection_s: Duration = 300
     shutdown_grace_s: Duration = 5
     max_output_bytes: PositiveInt = 1048576
-    max_concurrent_operations: PositiveInt = 16
-    max_operations_per_node: PositiveInt = 4
+    max_sessions_per_connection: PositiveInt = 10
+    max_connections_per_node: PositiveInt = 5
+    session_idle_timeout_s: Duration = 1800
+    ssh_keepalive_interval_s: Duration = 15
 
 
 class FilterInput(InputModel):
@@ -352,9 +353,11 @@ def _decode_input(raw: bytes) -> Any:
 
 def _reject_removed_fields(data: object) -> None:
     """Reject retired keys by presence, without inspecting their values."""
-    if (type(data) is dict and type(data.get("limits")) is dict
-            and "transfer_timeout_s" in data["limits"]):
-        raise StartupError("CONFIG_FIELD_REMOVED", ("limits", "transfer_timeout_s"))
+    if type(data) is dict and type(data.get("limits")) is dict:
+        for field in ("transfer_timeout_s", "idle_connection_s",
+                      "max_concurrent_operations", "max_operations_per_node"):
+            if field in data["limits"]:
+                raise StartupError("CONFIG_FIELD_REMOVED", ("limits", field))
 
 
 def _validate_input(model: type[InputModel], data: Any) -> Any:

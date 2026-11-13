@@ -25,6 +25,8 @@ def test_example_config_inheritance(tmp_path, keys):
     assert key.tags == ("example", "linux") and key.private_key is not None
     assert password.tags == () and password.private_key is None and password.passphrase is None
     assert password.password == "TEST_PASSWORD"
+    assert (snapshot.limits.max_sessions_per_connection, snapshot.limits.max_connections_per_node,
+            snapshot.limits.session_idle_timeout_s, snapshot.limits.ssh_keepalive_interval_s) == (10, 5, 1800, 15)
     assert windows.group == "example-windows" and windows.private_key is None
     raw = json.loads((tmp_path / "config.inventory.json").read_text(encoding="utf-8"))
     assert raw["groups"][1]["defaults"]["password"]["value"].startswith("REPLACE_ME_")
@@ -86,7 +88,9 @@ def test_example_client_real_http(http_service, monkeypatch, capsys, empty):
         assert operations[0]["operation_id"] == operations[1]["operation_id"]
     asyncio.run(scenario())
     captured = capsys.readouterr()
-    envelope = ast.literal_eval(captured.out.strip())
+    lines = captured.out.strip().splitlines()
+    assert lines[0] == 'Tools: list_nodes, connect_node, execute_command, close_session'
+    envelope = ast.literal_eval('\n'.join(lines[1:]))
     assert set(envelope) == {"ok", "operation_id", "data", "error", "audit_warning"}
     assert envelope["ok"] is True and envelope["error"] is None and envelope["audit_warning"] is False
     assert isinstance(envelope["operation_id"], str) and envelope["operation_id"]

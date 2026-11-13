@@ -54,3 +54,27 @@
 - 核对：stateless与进程生命周期分离；真实SDK/TCP证据；unknown退役名不能入业务；迁移字段存在性/解析顺序/安全消息；混合命令/TOFU/三端审计/旧代/exec窗口覆盖保留；原生事件非纯轮询；文档/样例/产物契约两工具中间版准确。
 - 审查为静态证据，不冒充测试执行；Pi/远端/Linux及未执行安装smoke的边界保留，不把TASK-012内容当本任务缺陷。
 - 下一步：提交审查阶段，进入待验收；test-runner重新运行当前分支的全量/锁检查/构建/新归档检查，主agent仅整理最终证据。
+
+## 2026-11-13 — 最终验收复验通过，待用户验收
+
+- 执行者：test-runner-gccode-61sol-medium；验证审查后HEAD a47eeda及仅TASKS待验收状态变更。主agent只整理证据，未运行业务测试/构建。
+- 全量1180节点：1173 passed、0 failed/errors、7 skipped、0 pytest warnings；pytest53.19s、外层54.397s。240秒watchdog未触发，四条授权命令各运行一次。
+- uv lock --check --offline（0.041s）、uv build --offline --out-dir scratch/task011-acceptance-dist（0.069s）、git diff --check（0.081s）全部退出0；无空白错误或警告。
+- 新wheel/sdist大小与SHA256均与前两轮一致；24/25成员，两包各18个Python模块，文件集合与规范化内容均与当前源码一致，无transfer/local_io及编译残留，保留commands/ssh/inventory/reload/inventory_watch。
+
+### 六项验收证据核对
+
+| 标准 | 结论 | 本轮实际通过证据 |
+| --- | --- | --- |
+| 1 无状态JSON/官方SDK/跨连接/无头 | 通过 | test_http_integration::test_official_sdk_real_http_auth_origin_and_lifecycle两参数：请求响应hooks、至少6个TCP端口、新客户端；gateway新客户端执行并保持健康SSH |
+| 2 两工具/完整退役/无副作用 | 通过 | 精确tools/list；gateway::test_retired_tools_do_not_disturb_inflight_command两协议负向输入：零acquire/连接/命令、sentinel不变、不扰在途；public_models缺席检查；归档成员检查 |
+| 3 拒旧/依赖 | 通过 | config_input启动28组合、legacy/split7组合、CLI7值、inventory真实native拒旧与恢复；manifest/lock不变，加密key认证保留 |
+| 4 命令与混合覆盖 | 通过 | gateway认证×三审计目的地6组合、旧代cleanup error/cancel×删除/换端点4组合、SSH channel/accepted×cancel/timeout4窗口；commands/sessions/TOFU全量通过 |
+| 5 安全/审计/继承/原生reload | 通过（当前Windows） | HTTP每请求鉴权/Origin/Host/协议与业务分层；operations三目的地故障矩阵；配置继承；Win32真实事件/30轮子进程资源/无周期兜底触发与父目录重建 |
+| 6 文档/配置/客户端 | 通过 | README明确两工具name-command及拒旧迁移；example真实HTTP两目录场景；归档契约13项；兼容文档标明历史与未测，安装脚本同步但未声称实跑 |
+
+- 本轮与前轮节点集合/状态一致，以上结论依据本轮JUnit，不复用旧测试结果冒充新执行。
+- 七平台跳过：Linux PTY两项、POSIX配置路径一项、Linux原生事件/资源/controller三项、POSIX flock/权限一项；未新增skip或排除项。
+- 未测：Pi-Desktop实际接入、外部Linux/Windows SSH目标、Linux真机、真实ACL/kernel overflow/网络共享/宿主强杀/永久内核IO。隔离安装smoke未执行（脚本已同步且合成契约通过），不构成本任务阻塞，不冒充TASK-012/013完成。
+- 最终证据根：C:\Users\charleskang\.pi-desktop\scratch\11cb99ff-4809-4885-ae7d-060607e5286c；task011-acceptance-report.json、task011-acceptance.xml、task011-acceptance-commands.result.json、各命令日志、节点表与归档成员表。
+- 无实施阻塞。状态保持待验收，分支task/TASK-011；提交feat: TASK-011 completed and verified。等待用户确认后才合并master/删除任务分支/标记已完成；本轮不推送、不发布、不升级版本。

@@ -1,6 +1,6 @@
 # 兼容性与验证记录
 
-当前四工具契约沿用文末 **TASK-012 四工具契约更新与待验证范围**；最新独立交付工作包证据见 **TASK-013 安装产物与公开样例实施验证**。TASK-013 本节不是组合测试/全量或最终独立验收报告。历史各节中的“当前”“本次”仅指该节任务和执行时间，计数/产物/实测原样保留；TASK-011 两工具及更早文件传输步骤不再是当前操作说明。
+当前四工具契约沿用文末 **TASK-012 四工具契约更新与待验证范围**；TASK-013 交付工作包开发证据及最新 **审查前独立验证与审查断言补强** 见 TASK-013 节。审查前独立验证为 1335 passed、0 failed、7 个原有平台 skip，离线新构建及双安装通过；审查后的定向补强为 22 passed。两者均不预先代替主 agent 后续对最终代码的全量/构建/双安装验收。历史各节中的“当前”“本次”仅指该节任务和执行时间，计数/产物/实测原样保留；TASK-011 两工具及更早文件传输步骤不再是当前操作说明。
 
 ## Windows 本地基线
 
@@ -268,3 +268,51 @@ git diff --check
 实施早期 installed helper 曾真实失败，失败 result.json 均保留（不是通过）：清洗掉 USER/USERNAME 后 AsyncSSH 在 Windows 的本地用户名初始化失败，现仅注入固定 TEST_ONLY_LOCAL_USER，不恢复用户身份/凭据；另修正 helper 把 Windows pending list 当 dict、把已关 ID 的无绑定审计误判为应有 session_ref 的错误断言。旧验证器两工具/name-command/空 inventory 已按最终四工具替换；没有为迁就 helper 修改生产核心。最终上述两次成功安装（包括 `run-53ecdc1866f1491db6823316ef63845c` 的先行通过和本节记录的更新后复跑）才算安装证据。
 
 限制：CLI 本身只实跑 help/version，HTTP smoke 通过 installed `app.serve` 与仅收集 ready/runner 的 `_Server` 包装运行；**不宣称 Windows CLI Ctrl+C、宿主强杀或永久 IO 的退出保证**。timeout 清理是失败兜底而非资源正常收敛成功；安全日志只保留固定类别/类型、helper 数字行号与安全业务码，不保存任意异常原文/子进程诊断。临时假 env/config/inventory 最终删除，生成 host key 仅在内存；结果和安全日志不包含原始 ID/秘密。没有外部 SSH、WSL/Docker 安装、发布、部署或版本更新。
+
+### 审查前独立验证与审查断言补强（2026-11-13）
+
+以下为独立 test-runner 实际报告，不沿用上方交付代理自测作为独立结果。受检分支 `task/TASK-013`，HEAD **`ace617c8d3a4581050d8cda349f216013f92d956` + dirty 工作区**，不是后续实施提交 `8a36df1` 的重新运行。Windows / CPython 3.14.8 / pytest 9.2.0 / AnyIO 4.16.0 / uv 0.13.0。2026-11-13 16:37:22 起依次执行一次全量、离线锁检查、全新构建、双安装、diff 检查，五项命令全部退出 0，无联网回退。验证前后 HEAD 不变，`git ls-files --cached --others --exclude-standard` 的 **100 个非忽略文件路径集合和各文件 SHA-256 均无变化**（包含两个新增组合测试文件）；before/after 快照清单本身 SHA-256 均为 `6b2d30ec487cacf3abbcb92d01f7965e34034105ff7b69e10953fc5179605d3e`。此不变性只指该次独立运行，不能外推到后续文档和断言修改。
+
+独立全量 `uv run --locked --offline python -m pytest -ra`（完整参数见 `TASK-013-independent-run.ps1`）：**1335 passed、0 failed、0 errors、7 skipped，共 1342 项，pytest 98.77 秒**；无 warning、xfail 或新增 skip。其中 `tests/test_cross_module_faults.py` **63/63**、`tests/test_artifact_contract.py` **41/41**、`tests/test_examples.py` **5/5** 通过。7 skips 均为原有 Linux/POSIX 限制：两个 Linux PTY、POSIX 配置路径、Linux 原生事件、Linux 取消/资源、Linux controller/rebuild、POSIX flock/权限；未计为通过。`uv lock --check --offline`、`uv build --offline --out-dir <本次独立dist>`、验证器 `--offline` 双安装及 `git diff --check` 均成功；版本仍 0.1.0，锁 SHA-256 仍为 `5fcdc3bcade69e3dcc262a761a7b47b738c0c555633861729e863ab057269e8d`，依赖/版本/既有设计历史保护范围 diff 为空。
+
+证据均相对上方同一 scratch 根：`TASK-013-independent-report.md`、`TASK-013-independent-full.log` / `.xml`、`TASK-013-independent-lock.log`、`TASK-013-independent-build.log`、`TASK-013-independent-artifacts.log`、`TASK-013-independent-diff-check.log`；精确命令/退出码/时间见 `TASK-013-independent-run.ps1` / `TASK-013-independent-commands.json`，内容快照见 `TASK-013-independent-before.json` / `TASK-013-independent-after.json`。
+
+独立输入来自全新目录 `TASK-013-independent-dist-df59a80f1f4e4f65a76090850bf0a26a`，不是历史 dist。实际结果为 **`TASK-013-independent-artifact-evidence\run-aa6a25fea64e437184e98ef961f11f08\result.json`**；重建 wheel 位于该 run 的 `sdist-wheel`，从该输入 sdist 解包的源码目录独立重建，不返回仓库构建。
+
+| 审查前独立实际产物 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| 输入 `ssh_mcp_server-0.1.0-py3-none-any.whl` | 78122 | `817f2188ea9bde1eb6094c360b3e1eca002ffcdbc9e0faf5211940ec73066dd6` |
+| 输入 `ssh_mcp_server-0.1.0.tar.gz` | 87096 | `46a7e739432c1dacc5e2619b40db08d3a0046200bb60536c3b3858d75d745f0f` |
+| 该 sdist 独立重建的 wheel | 78122 | `817f2188ea9bde1eb6094c360b3e1eca002ffcdbc9e0faf5211940ec73066dd6` |
+
+三份哈希均由独立 runner 只读重算匹配，归档检查通过且不含退役运行模块；metadata 为 `ssh-mcp-server 0.1.0`、Requires-Python `>=3.14`。实际双安装 **26/26 stages passed、0 timeout**，全部子进程 `child_reaped=true`、`temporary_inputs_removed=true`，两 workdir 的假 env/config/inventory 共六文件均已删除；每个 uv 子命令均显式 `--no-config --offline`，runtime-only locked export 后在两新 venv 非 editable 安装，分别用 `python -I` 和独立 workdir 实跑，不从源码导入冒充安装。
+
+| 每环境七项 check 与资源 | wheel-env | sdist-env（安装重建 wheel） |
+| --- | --- | --- |
+| cli_help / cli_version / installed_origin | true / true（精确 0.1.0）/ true | true / true（精确 0.1.0）/ true |
+| four_tools / ssh_exec / audit / cleanup | true / true / true / true | true / true / true / true |
+| package 与 distribution 来源 | 本 run `wheel-env\Lib\site-packages`，不在源码树 | 本 run `sdist-env\Lib\site-packages`，不在源码树 |
+| 实际 SSH 连接 / exec 次数 | 1 / 1 | 1 / 1 |
+| 最终 sessions / physicals / reservations / owned_tasks | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+
+七条验收证据对应（仅此审查前独立版本，不预写最终验收）：
+
+| 标准 | 独立通过的证据 |
+| --- | --- |
+| 1 HTTP/SDK、跨 TCP/客户端 ID、独立 idle | C1、session_http/sessions 及两 installed helper 四工具/来源检查；真实 SDK 换连接保 ID、精确逻辑到期分离。 |
+| 2 业务与协议分层 | C2/C3/C5–C7、session_http/http_integration/http_security；完整 HTTP200/result/isError 信封与 401/403/路由/畸形协议标准错误分别验证。 |
+| 3 三窗口停止、B 隔离及最终结算 | C3 九组合、C8 三组合、session_protocol 十三项；真实协议屏障、force/真实期限/服务器任务取消注入、原 transport 的 B 在途和后续、无重放、closing 保额及释放后 owner 收敛。 |
+| 4 native 换代与失败保旧 | C4 四项、C8/C9 及 inventory 本机适用项；禁周期兜底观察真实 Windows 原生 hint，metadata 保 ID/idle、身份换代旧任务归属/跨代容量、半写/非法候选保旧。 |
+| 5 审计/秘密/资源 | C5 二十、C6 十六、C7 八、C8 三、C9 一项，审计/生命周期适用回归及两包 audit/cleanup；started 零副作用、finished 结果保真/warning/门禁，单调秘密并集、有限故障后 owned 资源归零。 |
+| 6 全量、锁、构建和安装 | Windows/Python 3.14.8 适用全量 1335 passed；离线锁、新 wheel/sdist/重建 wheel 检查及双安装 26 stages 通过，两环境七项 check 全 true、资源四项全零。 |
+| 7 样例、公开范围与保护边界 | artifact contract 41、examples 5 项（含 README 原片段真实 HTTP）通过；版本/已完成设计历史保护 diff 为空，外部平台与 Pi 待验证边界保留。 |
+
+证据分层：HTTP/官方 SDK、无 shell 的隔离 AsyncSSH 握手/exec/TOFU、实际 JsonlAuditSink 文件/测试自有 console 流及 Windows `ReadDirectoryChangesW` 均真实运行；ACK/late-opener 屏障、真实 Timeout.reschedule、sink write/flush 故障与服务器 dispatch task.cancel 是明确的**测试故障注入**。审计尝试与实际抵达分开，命令输出保真与日志脱敏分开；客户端 TCP 自然断开不等于服务端取消。不得外推默认 shell/cd/env、远端进程死亡或进程级全部 handle 为零。**Linux 本机（inotify/PIPE/PTY/权限/资源/恢复）、外部 Linux SSH、外部 Windows SSH、Pi-Desktop 均仍待验证**，原七项 skip 不提供这些环境的通过证据。
+
+审查后仅补强一个测试断言：在 `tests/test_cross_module_faults.py::test_C3_http_protocol_stop_late_opener_keeps_B` 释放 late channel-open 确认，并完成原 opener/terminal/owned-resource 结算后，对 `opening=channel` 严格断言原始 `uncertain` exec-request **等于 0**；原先放开前零 exec、其他窗口至多一次、单 opener 和其他断言全部保留。基于实施提交 `8a36df1` 的本次定向修改，实际仅执行一次：
+
+```powershell
+uv run --locked --offline python -m pytest tests/test_cross_module_faults.py::test_C3_http_protocol_stop_late_opener_keeps_B tests/test_session_protocol.py -ra -o junit_family=xunit1 --junitxml "$env:PI_SCRATCH_DIR\TASK-013-review-C3.xml" --basetemp "$env:PI_SCRATCH_DIR\TASK-013-review-C3-temp"
+```
+
+退出 0，**22 passed、0 failed、0 skipped，8.93 秒**（C3 九组合，包含 force/timeout/request 三个 channel 参数；原协议十三项）。日志 `TASK-013-review-C3.log`、JUnit `TASK-013-review-C3.xml`。未改生产/其他断言，未重复全量或安装。以上产物哈希只属于**审查前独立验证**；主 agent 后续将安排独立最终 runner 对最终代码统一复跑全量/全新构建/双安装，结果尚未生成，本节不预写最终 passed。

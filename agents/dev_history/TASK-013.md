@@ -44,3 +44,37 @@
 - 独立完整报告：scratch `TASK-013-independent-report.md`；安装结果：`TASK-013-independent-artifact-evidence/run-aa6a25fea64e437184e98ef961f11f08/result.json`；完整full/lock/build/artifacts/diff-check日志与JUnit同前缀。
 - 7项skip仍为既有Linux/POSIX：2项PTY、POSIX配置路径、Linux原生通知/取消资源/controller、POSIX flock/权限。真实Linux本机、外部Linux/Windows SSH目标及Pi-Desktop仍待验证，不冒充通过。
 - 下一阶段仅一次独立只读审查，聚焦跨模块证据、真实协议/原生来源、审计故障与资源归属、双环境安装隔离及安全失败报告；若有具体问题定向修复并复测，不重启广泛审查。
+
+## 2026-11-13 — 七条验收证据索引（审查前独立验证）
+
+以下测试已包含在独立1335 passed中；最终验收将在审查完成后重新验证并另记。
+
+| 条款 | 具体证据 |
+| --- | --- |
+| 1 官方SDK四工具、跨HTTP/客户端ID、idle解耦 | `test_cross_module_faults.py::test_C1_sdk_http_reconnect_and_exact_logical_idle`：真实新TCP、双向无Mcp-Session-Id、A精确到期/B仍同physical；复用 `test_session_http.py::test_official_sdk_four_tools_reconnect_HTTP_keeps_logical_ID`；两个installed helper均跨SDK完整四工具。 |
+| 2 业务HTTP200完整信封与标准错误分层 | C2真实握手断开与channel拒绝；C3实际BUSY/CLOSING/CLOSE_FAILED/CAPACITY；C5–C7审计失败；`test_session_http.py`缺错ID/node/SSH/非零/timeout；C2及HTTP security/integration保留401/403/404/400和JSON-RPC error，不统一全栈200。 |
+| 3 三协议窗口×force/timeout/request、B隔离、无重放、closing占额 | C3九参数组合，B在A屏障未释放时在途及后续成功且同transport；真实原始exec计数，未收敛owner/容量明确，释放后join/terminal/全部owner归零；C8三目的地联合故障；原13项协议回归全部通过。请求取消明确为实际服务端dispatch任务故障注入，不代表TCP断开必然取消。 |
+| 4 原生inventory、metadata/身份/跨代容量、半写无效保旧 | C4 split/legacy两例与半写/invalid-schema两例；C8/C9联合native，禁周期兜底并观察实际非NONE hint、实际rejected/publication；旧命令旧目标、新connect新目标、旧physical关闭屏障仍占额；现有Windows native与资源回归。无生产监视改动/人工reload。 |
+| 5 实际审计三模式故障、真实结果/warning/门禁、秘密及资源 | C5二十例started零远端动作，C6十六例success/nonzero/timeout/force finished保真，C7八例connect/close不可逆提交；both-file/both-console分别覆盖；C8三例新旧秘密+late opener+finished失败；C9十轮及真实断线/reload/shutdown；两产物audit/cleanup全true，已完成资源归零，未完成closing归属明确。 |
+| 6 Windows/Python3.14全量、构建、无退役模块、双产物隔离安装 | 1335 passed、7平台skip；锁检查/离线uv构建；输入wheel/sdist及sdist重建检查无transfer/local_io；两个新venv以-I运行installed helper，CLI/version/origin/四工具/SSH/TOFU/审计/cleanup全通过，26阶段无timeout，资源0/0/0/0。 |
+| 7 README/样例/兼容分层与边界 | artifact contract 41项、examples 5项（含README原四工具Python片段success/finally-close）；配置样例精确八limits及拒旧、默认脚本保持只读；兼容记录保留历史并追加TASK-013。真实Linux本机/外部Linux与Windows目标/Pi逐项待验证；受保护文件diff为空，无版本发布。 |
+
+- 限制不作为实现阻塞：当前已验证Windows主机、loopback HTTP/SDK、无shell隔离SSH协议、实际Windows目录事件；未提供授权外部SSH目标、Linux runner和Pi客户端环境，不扩展兼容声明。
+- 实施提交：`8a36df1`；已安排唯一一次独立只读审查，完整diff位于scratch `TASK-013-review.diff`。
+
+## 2026-11-13 — 独立审查与定向补强
+
+- 执行者：code-reviewer-gccode-61sol-xhigh；唯一一次独立只读审查，受检实施提交8a36df1及scratch完整业务diff。
+- 结论：未发现已复现产品行为错误或安全缺陷，无关键问题；1项次要测试证据缺口，无其他优化建议。
+- 具体缺口：C3在channel窗口释放迟到open-confirmation、terminal结算后只断言uncertain exec<=1；释放前==0不能锁住释放后零exec。既有HTTP force覆盖该断言，但timeout/request仍可补强。
+- 决策：原fixer仅在 `tests/test_cross_module_faults.py` settle后按opening==channel严格断言零exec，其他窗口保留最多一次；直接复用现有九参数组合及原协议回归验证，不新增框架、不改生产、不再广泛复审。
+- 同次明确移交 `docs/compatibility.md` 写权限给该fixer（交付代理已停写），追加真实审查前独立验证证据、哈希与分层限制；不预写尚未执行的最终验收通过，不改历史记录或README。
+- 审查已核对HTTP/协议边界、真实窗口/B同transport、closing保额/最终归零、真实native、实际sink及新旧秘密、双安装隔离/失败收尾与README片段，除上述可补强断言外证据充分。
+
+## 2026-11-13 — 定向补强完成
+
+- 原fixer只在 `tests/test_cross_module_faults.py:293` 新增两行：channel窗口在原opener/terminal/资源全部结算后严格零uncertain exec；其他窗口原<=1和所有旧断言保留。没有生产代码变动。
+- 授权针对性测试仅运行一次：C3九组合+原协议十三项，**22 passed、0 failed、0 skipped，8.93秒**；`git diff --check`通过。
+- 日志/JUnit：scratch `TASK-013-review-C3.log`、`TASK-013-review-C3.xml`；核心实施报告追加修复记录。
+- `docs/compatibility.md`追加审查前真实独立1335/0/7、双安装哈希/结果/七验收映射及22项补强验证；原第4–223行与历史证据未变，未预写最终验收通过。
+- 唯一审查发现的次要断言缺口已补强并验证；无关键或剩余实现问题。按约定不再广泛复审，进入当前分支最终全量/锁/新构建/双产物安装与边界检查。

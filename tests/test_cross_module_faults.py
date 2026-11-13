@@ -290,6 +290,8 @@ def test_C3_http_protocol_stop_late_opener_keeps_B(ssh_service, http_service, mo
                         assert len(captured) == 3
                         assert fault.events(operation.context.operation_id) == ['started', 'finished']
                         assert barrier.exec_requests.count('uncertain') <= 1 and len(barrier.openers) == 1
+                        if opening == 'channel':
+                            assert barrier.exec_requests.count('uncertain') == 0
                         assert not operation.attempt.opener.cancelled()
                         assert seen.count('uncertain') <= 1
                         await asyncio.wait_for(asyncio.gather(*handlers), 5)

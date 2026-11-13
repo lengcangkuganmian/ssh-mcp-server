@@ -78,3 +78,29 @@
 - 日志/JUnit：scratch `TASK-013-review-C3.log`、`TASK-013-review-C3.xml`；核心实施报告追加修复记录。
 - `docs/compatibility.md`追加审查前真实独立1335/0/7、双安装哈希/结果/七验收映射及22项补强验证；原第4–223行与历史证据未变，未预写最终验收通过。
 - 唯一审查发现的次要断言缺口已补强并验证；无关键或剩余实现问题。按约定不再广泛复审，进入当前分支最终全量/锁/新构建/双产物安装与边界检查。
+
+## 2026-11-13 16:56 +08:00 — 最终技术验收
+
+- 执行者：独立test-runner；受检HEAD `e46c98e2e40e9fd00437bf2442c484d2f0c591e5`，分支task/TASK-013，仅TASKS待验收状态未提交；没有沿用前次结果。
+- 当前Windows / Python3.14.8 / uv0.13.0 / pytest9.2.0：全量**1342 collected、1335 passed、0 failed、7 skipped，99.36秒**。新增组合63/63、artifact contract41/41、examples5/5全部通过，含审查补强后的C3九组合。
+- 按顺序各执行一次：全量locked/offline pytest、`uv lock --check --offline`、新GUID目录 `uv build --offline`、双产物隔离验证器、`git diff --check`，全部退出0，无重跑或静默联网。
+- 全新输入wheel/sdist与sdist独立rebuilt检查通过，元数据0.1.0 / Python>=3.14 / ssh_mcp_server:main，含必需运行模块且无退役transfer/local_io。两个新venv以-I使用installed package，CLI/help/精确version/origin/四工具/SSH/审计/cleanup七项全true，26/26阶段通过、0 timeout、0 unreaped child。
+- 每环境SSH连接/exec=1/1，sessions/physicals/reservations/owned_tasks=0/0/0/0；两workdir六个临时env/config/inventory实际删除。只用loopback无shell SSH fixture，不访问外部节点或实际凭据。
+- 验证前、后及交付后100文件SHA256路径与内容零差异；protected diff从master至当前工作区为空（src、版本/锁/项目规则/CHANGELOG/总体设计/已完成任务设计历史均不变）。
+- 本轮受检产物已原样交付到 `dist/ssh_mcp_server-0.1.0-py3-none-any.whl`（78122字节，SHA256 `817f2188ea9bde1eb6094c360b3e1eca002ffcdbc9e0faf5211940ec73066dd6`）及 `dist/ssh_mcp_server-0.1.0.tar.gz`（87096字节，SHA256 `46a7e739432c1dacc5e2619b40db08d3a0046200bb60536c3b3858d75d745f0f`）；复制后hash与受检输入相同。sdist rebuilt wheel与输入wheel同hash。未发布/打标签/推送。
+- 最终报告：session scratch `TASK-013-acceptance-report.md`；完整日志/JUnit/快照/命令退出码均为 `TASK-013-acceptance-*`。
+- 最终安装result：scratch `TASK-013-acceptance-artifact-evidence/run-3529d08252aa4561a8fdf971b8742782/result.json`；对应26个安全阶段日志同目录。
+
+| 最终条款 | 本轮验收结果与证据 |
+| --- | --- |
+| 1 四工具/跨HTTP客户端/idle解耦 | 通过：C1、session_http/sessions适用项及两installed helper全部通过，真实跨客户端ID、无Mcp-Session-Id、精确idle拒绝。 |
+| 2 原始业务错误信封/标准协议边界 | 通过：C2/C3/C5–C7及既有raw/HTTP security/integration全通过；BUSY/CLOSING/CLOSE_FAILED/CAPACITY/SSH/命令结果为HTTP200业务信封，标准认证/Origin/路由/协议错误未改映射。 |
+| 3 实际协议窗口/停止/迟到/B隔离/无重放 | 通过：C3九组合+C8三例+原协议十三项；迟到channel确认释放且terminal后严格零exec，其他窗口至多一次；B同transport保持，closing保额与释放后结算分开证明。 |
+| 4 真实native原子替换/metadata/身份/非法候选 | 通过当前Windows环境：C4四例、C8/C9及inventory适用项，真实hint且禁周期兜底；旧任务旧目标、新连接新目标、跨代保额及半写/非法保旧。Linux本机对应项明确skip。 |
+| 5 审计三模式/保真/门禁/秘密/资源 | 通过：C5二十例、C6十六例、C7八例、C8三例、C9一例及审计/生命周期适用项；both两端失败独立覆盖，started零副作用、finished保真warning、旧新秘密与异常脱敏、所有已完成owner归零。 |
+| 6 当前平台全量/构建/双产物真实隔离安装 | 通过：1335/0/7、offline锁和构建、归档检查、两venv installed-origin/CLI/四工具/审计/cleanup，26阶段全通过，dist交付受检同hash产物。 |
+| 7 文档/样例/兼容分层与边界 | 通过：artifact41+examples5（README原片段success/finally-close）通过；兼容记录与本历史记录实际独立证据/限制，受保护diff为空，无擅自版本发布。 |
+
+- 7项skip与基线一致：2项真实Linux PTY、POSIX配置路径、Linux原生通知/取消资源/controller、POSIX flock权限；无新增skip，不能当作实测通过。
+- 仍待验证环境：真实Linux本机、外部Linux/Windows SSH目标、Pi-Desktop实际接入。server request cancel是明确故障注入，不证明TCP断开自然取消；fixture无shell，不外推远端默认shell或进程必然停止；installed CLI只测help/version，不宣称Ctrl+C/宿主强杀收尾。
+- 七条技术验收在任务允许的分层证据范围内均满足，无剩余实现/测试阻塞。任务保持待验收；等待用户确认后才合并master、删除任务分支、标已完成。本轮不推送远程。

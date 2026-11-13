@@ -23,7 +23,9 @@ from ssh_mcp_server.errors import OperationError, StartupError
 from ssh_mcp_server.inventory import InventoryRegistry
 from ssh_mcp_server.models import InventoryCandidate, InventorySource, ListNodesInput
 from ssh_mcp_server.operations import OperationOutcome, OperationRunner
-from ssh_mcp_server.ssh import SessionManager
+from ssh_mcp_server.sessions import SessionManager
+from ssh_mcp_server.ssh import AsyncSSHConnectionFactory
+from inventory_support import connect_session, settle_manager
 from test_sessions import Connector, Store, context, checkpoint
 
 pytestmark = pytest.mark.async_runtime
@@ -44,9 +46,9 @@ async def runtime(load, tmp_path, monkeypatch, *, document=None, slots=1, destin
     snapshot = load(document or inventory())
     connector, store = Connector(), Store()
     monkeypatch.setattr(asyncssh, "connect", connector)
-    limits = replace(snapshot.limits, max_operations_per_node=slots,
-                     max_concurrent_operations=2, shutdown_grace_s=0.2)
-    manager = SessionManager(Catalog(snapshot.nodes), store, limits)
+    limits = replace(snapshot.limits, max_connections_per_node=slots,
+                     shutdown_grace_s=0.2)
+    manager = SessionManager(Catalog(snapshot.nodes), AsyncSSHConnectionFactory(store, limits), limits)
     stream = io.StringIO()
     sink = JsonlAuditSink(tmp_path / "reload-audit.jsonl", 1000000, 2,
                           Redactor(snapshot.known_secrets, ()),
@@ -67,22 +69,15 @@ async def runtime(load, tmp_path, monkeypatch, *, document=None, slots=1, destin
         registry.begin_stopping()
         await manager.aclose(time.monotonic() + 0.3)
         await sink.aclose()
-        assert not (manager._bindings or manager._all_entries or manager._handles
-                    or manager._leases or manager._tasks or manager._acquirers)
-        assert manager._global._value == 2
+        await settle_manager(manager)
+        assert not manager._sessions and not manager._tasks
+        assert all(not pool.physicals for pool in manager._pools.values())
 
 
 async def publish(s, document, **kwargs):
     candidate = parse_inventory(raw(document), s.bootstrap.source, s.bootstrap.environment)
     prepared = await s.manager.prepare_inventory(candidate)
     return await s.registry.publish(candidate, prepared, **kwargs)
-
-
-async def admit(s, name="node"):
-    ctx = context(name)
-    ctx.binding = await s.registry.admit(name)
-    ctx.cleanup.push_async_callback(s.registry.release, ctx.binding)
-    return ctx
 
 
 @pytest.mark.parametrize("selection", [{}, {"groups": None}, {"inventory_file": None},
@@ -185,7 +180,7 @@ def test_C2_atomic_complete_catalog_and_semantic_noop(load, tmp_path, monkeypatc
 def test_C2_invalid_candidate_changes_nothing(load, tmp_path, monkeypatch, bad):
     async def scenario():
         async with runtime(load, tmp_path, monkeypatch) as s:
-            old, entries, secrets = s.registry.current, s.manager._entries, s.sink.redactor._secrets
+            old, entries, secrets = s.registry.current, s.manager._current, s.sink.redactor._secrets
             data = inventory()
             group = data["groups"][0]
             if bad == "duplicate": group["nodes"].append({"name": "node"})
@@ -196,72 +191,82 @@ def test_C2_invalid_candidate_changes_nothing(load, tmp_path, monkeypatch, bad):
             if bad == "cross-group": data["groups"].append({**deepcopy(group), "name": "other"})
             with pytest.raises(StartupError):
                 await publish(s, data)
-            assert s.registry.current is old and s.manager._entries is entries
+            assert s.registry.current is old and s.manager._current is entries
             assert s.sink.redactor._secrets is secrets
             assert not s.connector.calls and not s.store.pins
     asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("stage", ["started-fails", "finished-fails", "invoke-fails", "success", "timeout", "cancel"])
-def test_G1_binding_precedes_started_and_all_exits_release(load, tmp_path, monkeypatch, stage):
+def test_G1_execute_admission_precedes_started_and_frozen_target_drains(load, tmp_path, monkeypatch, stage):
+    from ssh_mcp_server.mcp_server import McpAdapter
+    from test_commands import tool
     async def scenario():
-        async with runtime(load, tmp_path, monkeypatch) as s:
+        async with runtime(load, tmp_path, monkeypatch, slots=2) as s:
+            runner = OperationRunner(s.sink, sessions=s.manager, registry=s.registry)
+            adapter = McpAdapter(s.snapshot, Catalog(s.snapshot.nodes), runner)
+            sid = (await tool(adapter, 'connect_node', {'name': 'node'}))['data']['session_id']
+            session = s.manager._sessions[sid]
             entered, gate = asyncio.Event(), asyncio.Event()
             append = s.sink.append
             async def blocked(record):
-                if record.event == "started":
+                if record.event == 'started' and record.tool == 'execute_command':
                     entered.set()
                     await gate.wait()
-                    if stage == "started-fails": raise OSError("TEST_ONLY_PRIVATE")
-                if record.event == "finished" and stage == "finished-fails":
-                    raise OSError("TEST_ONLY_PRIVATE")
+                    if stage == 'started-fails':
+                        raise OSError('TEST_ONLY_PRIVATE')
+                if record.event == 'finished' and record.tool == 'execute_command' and stage == 'finished-fails':
+                    raise OSError('TEST_ONLY_PRIVATE')
                 await append(record)
-            monkeypatch.setattr(s.sink, "append", blocked)
-            runner = OperationRunner(s.sink, sessions=s.manager, registry=s.registry)
+            monkeypatch.setattr(s.sink, 'append', blocked)
             seen = []
-            async def invoke(ctx):
-                seen.append(ctx.binding)
-                assert ctx.binding.node.host == "a.example.invalid"
-                if stage == "invoke-fails": raise ValueError("private")
-                if stage in {"timeout", "cancel"}: await asyncio.Event().wait()
+            async def execute(operation, command):
+                seen.append(operation.context.binding)
+                assert operation.node.host == 'a.example.invalid'
+                if stage == 'invoke-fails':
+                    raise ValueError('private')
+                if stage == 'timeout':
+                    raise OperationError('OPERATION_TIMEOUT')
                 return OperationOutcome()
-            task = asyncio.create_task(runner.run("execute_command", "execute", {}, invoke,
-                                                 node_name="node", timeout_s=0.2 if stage == "timeout" else 5))
+            monkeypatch.setattr(adapter.commands, 'execute', execute)
+            task = asyncio.create_task(tool(adapter, 'execute_command', {'session_id': sid, 'command': 'cmd'}))
             try:
                 await asyncio.wait_for(entered.wait(), 2)
-                old = s.manager._entries["node"]
-                assert old.admissions == 1
-                assert await publish(s, inventory(host="b.example.invalid"))
-                assert old.draining and old.admissions == 1
-                if stage == "cancel": task.cancel()
+                assert session.state == 'BUSY' and session.operation is not None
+                old = session.physical.revision
+                assert await publish(s, inventory(host='b.example.invalid'))
+                assert not old.accepting and session.retiring
+                if stage == 'cancel':
+                    task.cancel()
                 gate.set()
-                if stage == "cancel":
-                    with pytest.raises(asyncio.CancelledError): await task
+                if stage == 'cancel':
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
                 else:
                     result = await task
-                    if stage == "started-fails": assert result.error.code == "AUDIT_UNAVAILABLE"
-                    if stage == "finished-fails": assert result.audit_warning
-                assert old.admissions == 0 and not s.manager._bindings and not runner._active
-                assert not seen if stage in {"started-fails", "cancel"} else seen
+                    if stage == 'started-fails':
+                        assert result['error']['code'] == 'AUDIT_UNAVAILABLE'
+                    if stage == 'finished-fails':
+                        assert result['audit_warning']
+                await settle_manager(s.manager)
+                assert sid not in s.manager._sessions and not runner._active
+                assert not seen if stage in {'started-fails', 'cancel'} else seen
             finally:
                 gate.set()
-                if not task.done(): task.cancel()
+                if not task.done():
+                    task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
     asyncio.run(scenario())
 
 
-def test_G1_unknown_binding_does_not_discover_later_addition(load, tmp_path, monkeypatch):
+def test_G1_unknown_connect_does_not_discover_later_addition(load, tmp_path, monkeypatch):
     async def scenario():
         async with runtime(load, tmp_path, monkeypatch) as s:
-            ctx = await admit(s, "later")
-            try:
-                await publish(s, inventory("node", "later"))
-                with pytest.raises(OperationError, match="NODE_NOT_FOUND"):
-                    ctx.binding.require_node("later")
-                with pytest.raises(OperationError, match="NODE_NOT_FOUND"):
-                    await s.manager.acquire(ctx.binding, ctx)
-            finally:
-                await ctx.cleanup.aclose()
+            old = s.registry.current
+            await publish(s, inventory('node', 'later'))
+            with pytest.raises(OperationError, match='NODE_NOT_FOUND'):
+                await s.manager.reserve_connect(old, 'later', context('later'))
+            assert not s.connector.calls
     asyncio.run(scenario())
 
 

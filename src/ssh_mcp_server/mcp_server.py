@@ -7,6 +7,7 @@ import hmac
 import json
 import re
 from typing import Any
+from uuid import uuid4
 
 from mcp import types
 from mcp.shared.exceptions import McpError
@@ -23,7 +24,8 @@ from ssh_mcp_server.policy import CompiledCommandPolicy
 from ssh_mcp_server.errors import OperationError, public_message, safe_diagnostic
 from ssh_mcp_server.models import (
     CommandData, ConfigSnapshot, ExecuteCommandInput, ListNodesData, ListNodesInput,
-    SecurityRecord, ToolResult,
+    SecurityRecord, ToolResult, ConnectNodeInput, ConnectNodeData,
+    CloseSessionInput, CloseSessionData, InvocationBinding, InventoryGeneration,
 )
 from ssh_mcp_server.operations import OperationOutcome, OperationRunner
 
@@ -82,7 +84,7 @@ class McpAdapter:
                 "发现可操作节点：省略全部筛选参数（无参数或 {}）时，按配置顺序返回全部节点的公开元数据。"
                 "name、group 精确匹配且区分大小写；多个筛选条件按 AND 组合，tags 中所有标签均须匹配（ALL），"
                 "空 tags 数组不限制标签。all 和 * 在 name/group 中均为普通字面值，不是通配符；无匹配时返回空列表。"
-                "客户端应先调用 list_nodes 获取节点 name，再调用 execute_command(name, command)；"
+                "客户端应先调用 list_nodes 获取节点 name，再 connect_node 获得 session_id，使用 ID 执行和关闭；"
                 "本工具不验证 SSH 连通性，也不返回连接信息或凭据。"
             ),
             inputSchema=_tool_schema(),
@@ -92,18 +94,32 @@ class McpAdapter:
             ),
         )
         self.command_tool = types.Tool(
-            name="execute_command", description="同步执行节点默认 shell 命令。",
+            name="execute_command", description="使用显式 session_id，在独立无 PTY exec 通道执行原始命令。",
             inputSchema={"type": "object", "additionalProperties": False,
-                         "required": ["name", "command"], "properties": {
-                             "name": {"type": "string", "minLength": 1, "maxLength": 128},
+                         "required": ["session_id", "command"], "properties": {
+                             "session_id": {"type": "string", "minLength": 1, "maxLength": 128},
                              "command": {"type": "string", "minLength": 1},
                          }},
             outputSchema=ToolResult[CommandData].model_json_schema(),
         )
+        self.connect_tool = types.Tool(
+            name="connect_node", description="显式连接配置节点并创建新的逻辑 session_id。",
+            inputSchema={"type": "object", "additionalProperties": False,
+                         "required": ["name"], "properties": {
+                             "name": {"type": "string", "minLength": 1, "maxLength": 128}}},
+            outputSchema=ToolResult[ConnectNodeData].model_json_schema())
+        self.close_tool = types.Tool(
+            name="close_session", description="关闭逻辑 ID；force 局部取消该 ID 的在途命令，远端结果可能未知。",
+            inputSchema={"type": "object", "additionalProperties": False,
+                         "required": ["session_id"], "properties": {
+                             "session_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                             "force": {"type": "boolean", "default": False}}},
+            outputSchema=ToolResult[CloseSessionData].model_json_schema())
         self.server.request_handlers[types.ListToolsRequest] = self._list_tools
         self.server.request_handlers[types.CallToolRequest] = self._call_tool
         for kind, handler in tuple(self.server.request_handlers.items()):
-            self.server.request_handlers[kind] = self._guard(handler)
+            if kind is not types.CallToolRequest:
+                self.server.request_handlers[kind] = self._guard(handler)
         self.manager = StreamableHTTPSessionManager(
             self.server, json_response=True, stateless=True,
             security_settings=self._security(snapshot),
@@ -141,90 +157,111 @@ class McpAdapter:
         )
 
     async def _list_tools(self, request: types.ListToolsRequest) -> types.ServerResult:
-        return types.ServerResult(types.ListToolsResult(tools=[self.tool, self.command_tool]))
+        return types.ServerResult(types.ListToolsResult(tools=[
+            self.tool, self.connect_tool, self.command_tool, self.close_tool]))
 
     async def _call_tool(self, request: types.CallToolRequest) -> types.ServerResult:
-        params = request.params
-        name = params.name
-        args = params.arguments
-        tool_name = name if name in {"list_nodes", "execute_command"} else "unknown"
-        safe_inputs: dict[str, object] = {}
-        if tool_name == "list_nodes" and isinstance(args, dict):
-            for key in ("name", "group", "tags"):
-                if key not in args:
-                    continue
-                try:
-                    ListNodesInput.model_validate({key: args[key]})
-                except ValidationError:
-                    continue
-                safe_inputs[key] = args[key]
-        if tool_name == "execute_command" and isinstance(args, dict):
-            try:
-                ListNodesInput.model_validate({"name": args.get("name")})
-                safe_inputs["name"] = args["name"]
-            except (ValidationError, KeyError):
-                pass
-            command = args.get("command")
-            if type(command) is str and command:
-                safe_inputs["command"] = command
-        state = CommandState(self.snapshot.limits.max_output_bytes)
-
-        async def invoke(context: Any) -> OperationOutcome:
-            if params.model_extra or params.task is not None:
-                raise OperationError("INVALID_ARGUMENT")
-            if name == "execute_command":
-                try:
-                    command_input = ExecuteCommandInput.model_validate(args)
-                except ValidationError:
-                    raise OperationError("INVALID_ARGUMENT") from None
-                if self.commands is None:
-                    raise OperationError("INTERNAL_ERROR")
-                return await self.commands.execute(command_input.name, command_input.command, context, state)
-            if name != "list_nodes":
-                raise OperationError("INVALID_ARGUMENT")
-            try:
-                filters = ListNodesInput.model_validate({} if args is None else args)
-            except ValidationError:
-                raise OperationError("INVALID_ARGUMENT") from None
-            catalog = context.binding.generation.catalog if context.binding is not None else self.catalog
-            result = catalog.list_nodes(filters)
-            if not isinstance(result, ListNodesData):
-                raise TypeError
-            return OperationOutcome(data=result)
-
-        envelope = await self.runner.run(
-            tool_name, "execute" if tool_name == "execute_command" else "list", safe_inputs, invoke,
-            node_name=safe_inputs.get("name") if tool_name == "execute_command" else None,
-            timeout_s=self.snapshot.limits.command_timeout_s if tool_name == "execute_command" else None,
-            on_timeout=(lambda context: state.result(context, code=(
-                "OUTPUT_LIMIT_EXCEEDED" if state.limit_confirmed else "OPERATION_TIMEOUT"
-            ))) if tool_name == "execute_command" else None,
-        )
+        """Every tools/call business and serialization failure stays in its envelope."""
+        envelope = None
         try:
-            result_type = ToolResult[CommandData] if tool_name == "execute_command" else ToolResult[ListNodesData]
+            envelope, result_type = await self._dispatch_tool(request)
             envelope = result_type.model_validate(envelope.model_dump())
             payload = envelope.model_dump(mode="json", exclude_none=False)
             text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-            result = types.CallToolResult(
-                content=[types.TextContent(type="text", text=text)],
-                structuredContent=payload, isError=not envelope.ok,
-            )
         except Exception:
-            payload = {
-                "ok": False, "operation_id": envelope.operation_id,
-                "data": None,
-                "error": {
-                    "code": "INTERNAL_ERROR",
-                    "message": public_message("INTERNAL_ERROR"),
-                },
-                "audit_warning": envelope.audit_warning,
-            }
+            payload = {"ok": False,
+                "operation_id": envelope.operation_id if envelope is not None else str(uuid4()),
+                "data": None, "error": {"code": "INTERNAL_ERROR",
+                    "message": public_message("INTERNAL_ERROR")},
+                "audit_warning": envelope.audit_warning if envelope is not None else False}
             text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-            result = types.CallToolResult(
-                content=[types.TextContent(type="text", text=text)],
-                structuredContent=payload, isError=True,
-            )
-        return types.ServerResult(result)
+        return types.ServerResult(types.CallToolResult(
+            content=[types.TextContent(type="text", text=text)],
+            structuredContent=payload, isError=not payload["ok"]))
+
+    async def _dispatch_tool(self, request):
+        params, safe_inputs = request.params, {}
+        name, args = params.name, request.params.arguments or {}
+        known = {"list_nodes", "connect_node", "execute_command", "close_session"}
+        tool_name = name if name in known else "unknown"
+        models = {"list_nodes": ListNodesInput, "connect_node": ConnectNodeInput,
+                  "execute_command": ExecuteCommandInput, "close_session": CloseSessionInput}
+        data_models = {"list_nodes": ListNodesData, "connect_node": ConnectNodeData,
+                       "execute_command": CommandData, "close_session": CloseSessionData}
+        parsed = admission = None
+        sessions = self.runner.sessions
+
+        async def prepare(context):
+            nonlocal parsed, admission
+            # Missing ID has priority over legacy name, task extras and command shape.
+            if name in {"execute_command", "close_session"}:
+                if "session_id" not in args:
+                    raise OperationError("SESSION_ID_REQUIRED")
+                if type(args["session_id"]) is not str:
+                    raise OperationError("INVALID_ARGUMENT")
+                if not 1 <= len(args["session_id"]) <= 128:
+                    raise OperationError("SESSION_UNAVAILABLE")
+            if params.model_extra or params.task is not None or name not in known:
+                raise OperationError("INVALID_ARGUMENT")
+            try:
+                parsed = models[name].model_validate(args)
+            except ValidationError:
+                raise OperationError("INVALID_ARGUMENT") from None
+            for key in ("name", "group", "tags", "command"):
+                value = getattr(parsed, key, None)
+                if value is not None:
+                    safe_inputs[key] = list(value) if key == "tags" else value
+            if name == "close_session":
+                context.force = parsed.force
+            def generation():
+                return (self.runner.registry.current if self.runner.registry is not None else
+                        sessions.generation() if sessions is not None else
+                        InventoryGeneration(1, self.catalog, {}, ()))
+            if name == "list_nodes":
+                if sessions is not None:
+                    async with sessions.state_lock:
+                        context.binding = InvocationBinding(generation(), None, None)
+                else:
+                    context.binding = InvocationBinding(generation(), None, None)
+            elif sessions is None:
+                raise OperationError("INTERNAL_ERROR")
+            elif name == "connect_node":
+                admission = await sessions.reserve_connect(generation, parsed.name, context)
+            elif name == "execute_command":
+                admission = await sessions.reserve_execute(parsed.session_id, context, generation)
+            else:
+                admission = await sessions.reserve_close(parsed.session_id, parsed.force, context, generation)
+            return admission
+
+        async def invoke(context):
+            if name == "list_nodes":
+                result = context.binding.generation.catalog.list_nodes(parsed)
+                if not isinstance(result, ListNodesData):
+                    raise TypeError
+                return OperationOutcome(data=result)
+            if name == "connect_node":
+                return OperationOutcome(data=await sessions.activate_connect(admission))
+            if name == "close_session":
+                return OperationOutcome(data=await sessions.activate_close(admission))
+            return await self.commands.execute(admission, parsed.command)
+
+        async def finalize(context, token, outcome):
+            if token is None or sessions is None:
+                return
+            from .sessions import SessionOperation
+            if isinstance(token, SessionOperation) and outcome is not None:
+                await sessions.complete_operation(token)
+            else:
+                await sessions.rollback(token)
+
+        timeout = {"connect_node": self.snapshot.limits.connect_timeout_s,
+                   "execute_command": self.snapshot.limits.command_timeout_s,
+                   "close_session": self.snapshot.limits.shutdown_grace_s}.get(name)
+        envelope = await self.runner.run(tool_name, {
+            "list_nodes": "list", "connect_node": "connect", "execute_command": "execute",
+            "close_session": "close"}.get(name, "unknown"), safe_inputs, invoke,
+            timeout_s=timeout, prepare=prepare, finalize=finalize)
+        return envelope, ToolResult[data_models.get(name, ListNodesData)]
 
     def asgi(self, snapshot: ConfigSnapshot, sink: AuditSink) -> ASGIApp:
         manager = self.manager

@@ -68,7 +68,7 @@ def test_official_sdk_real_http_auth_origin_and_lifecycle(http_service, origin, 
                         assert initialized.serverInfo.version == "0.1.0"
                         assert session_id() is None
                         tools = await session.list_tools()
-                        assert [tool.name for tool in tools.tools] == ["list_nodes", "execute_command"]
+                        assert [tool.name for tool in tools.tools] == ["list_nodes", "connect_node", "execute_command", "close_session"]
                         schema = tools.tools[0].inputSchema
                         assert set(schema["properties"]) == {"name", "group", "tags"}
                         assert schema["additionalProperties"] is False
@@ -90,7 +90,7 @@ def test_official_sdk_real_http_auth_origin_and_lifecycle(http_service, origin, 
                     async with ClientSession(read, write) as session:
                         await session.initialize()
                         assert get_id() is None
-                        assert [t.name for t in (await session.list_tools()).tools] == ['list_nodes', 'execute_command']
+                        assert [t.name for t in (await session.list_tools()).tools] == ['list_nodes', 'connect_node', 'execute_command', 'close_session']
                         await session.send_ping()
             assert len(requests) == len(responses) and set(requests) == {'POST'}
             path = runtime.snapshot.logging.path
@@ -378,16 +378,16 @@ def test_command_http_schema_and_stable_invalid_arguments(http_service):
                         await session.initialize()
                         tools = (await session.list_tools()).tools
                         schema = next(t.inputSchema for t in tools if t.name == "execute_command")
-                        assert set(schema["required"]) == {"name", "command"}
+                        assert set(schema["required"]) == {"session_id", "command"}
                         assert schema["additionalProperties"] is False
                         for args in ({"name": "x", "command": "", "host": "DIAGNOSTIC_SENTINEL"},
                                      {"name": "x", "command": 42}, {"name": "x"}):
                             result = await session.call_tool("execute_command", args)
                             assert result.isError
-                            assert result.structuredContent["error"]["code"] == "INVALID_ARGUMENT"
+                            assert result.structuredContent["error"]["code"] == "SESSION_ID_REQUIRED"
                             assert json.loads(result.content[0].text) == result.structuredContent
                             no_leaks(result.content[0].text)
-                        result = await session.call_tool("execute_command", {"name": "missing", "command": "echo"})
+                        result = await session.call_tool("connect_node", {"name": "missing"})
                         assert result.isError and result.structuredContent["error"]["code"] == "NODE_NOT_FOUND"
     asyncio.run(scenario())
 
@@ -404,11 +404,14 @@ def test_command_surrogate_audit_does_not_trip_http(http_service, monkeypatch, d
     monkeypatch.setattr(sys, "stdout", console)
     async def scenario():
         sent = []
-        async def execute(self, name, command, context, state):
+        async def execute(self, operation, command):
             sent.append(command)
             return OperationOutcome(data=CommandData(stdout="ok", stderr="", exit_code=0,
                 duration_ms=0, timed_out=False, output_limited=False))
         monkeypatch.setattr(CommandService, "execute", execute)
+        from ssh_mcp_server import app
+        from test_commands import Sessions, Channel
+        monkeypatch.setattr(app, 'AsyncSSHConnectionFactory', lambda store, limits: Sessions(Channel()))
         async with http_service(config={"groups": [{"name": "g", "nodes": [{
             "name": "测试节点", "host": "test.example.invalid", "username": "TEST_USER",
             "password": {"value": FAKE_PASSWORD}}]}],
@@ -417,11 +420,12 @@ def test_command_surrogate_audit_does_not_trip_http(http_service, monkeypatch, d
                 async with streamable_http_client(runtime.url, http_client=client) as (read, write, session_id):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
+                        logical_id = (await session.call_tool('connect_node', {'name': '测试节点'})).structuredContent['data']['session_id']
                         for index, command in enumerate(("中" + chr(0xd800) + FAKE_PASSWORD,
                                                          "low" + chr(0xdc00) + "\\ud800", "正常命令")):
                             request = {"jsonrpc": "2.0", "id": index + 20, "method": "tools/call",
                                        "params": {"name": "execute_command", "arguments": {
-                                           "name": "测试节点", "command": command}}}
+                                           "session_id": logical_id, "command": command}}}
                             response = await client.post(runtime.url, headers={**protocol_headers(session_id()),
                                 "Content-Type": "application/json"}, content=json.dumps(request, ensure_ascii=True))
                             assert response.status_code == 200
@@ -517,7 +521,8 @@ def assert_discovery_success(result, expected):
 def assert_discovery_failure(result, code):
     envelope = assert_discovery_envelope(result)
     assert result.isError is True and envelope["ok"] is False and envelope["data"] is None
-    messages = {"INVALID_ARGUMENT": "工具参数无效。", "NODE_NOT_FOUND": "指定节点不存在。"}
+    from ssh_mcp_server.errors import public_message
+    messages = {key: public_message(key) for key in ('INVALID_ARGUMENT', 'NODE_NOT_FOUND', 'SESSION_ID_REQUIRED')}
     assert envelope["error"] == {"code": code, "message": messages[code]}
 
 
@@ -562,11 +567,11 @@ def test_list_nodes_discovery_schema_and_filter_matrix(http_service, discovery_i
 
     async def scenario():
         async with discovery_session(http_service, config) as (session, tools, calls, _):
-            assert [tool.name for tool in tools] == ["list_nodes", "execute_command"]
+            assert [tool.name for tool in tools] == ["list_nodes", "connect_node", "execute_command", "close_session"]
             tool = tools[0]
             for fragment in ("省略", "无参数", "{}", "配置顺序", "全部", "公开元数据", "name", "group",
                              "精确", "区分大小写", "AND", "ALL", "空 tags", "all", "*", "字面值",
-                             "空列表", "先调用 list_nodes", "name", "execute_command",
+                             "空列表", "先调用 list_nodes", "name", "session_id",
                              "不验证 SSH", "不返回连接信息或凭据"):
                 assert fragment in tool.description
             schema = tool.inputSchema
@@ -671,7 +676,7 @@ def test_list_nodes_unknown_operation_targets_remain_errors(http_service, discov
                         "name": name, "local_path": r"C:\TASK008\file.txt", "remote_path": "/task008/file.txt",
                     }
                     assert_discovery_failure(await session.call_tool(tool, args),
-                                             "NODE_NOT_FOUND" if tool == "execute_command" else "INVALID_ARGUMENT")
+                                             "SESSION_ID_REQUIRED" if tool == "execute_command" else "INVALID_ARGUMENT")
     asyncio.run(scenario())
 
 

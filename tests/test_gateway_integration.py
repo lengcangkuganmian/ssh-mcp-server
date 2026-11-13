@@ -42,7 +42,7 @@ def test_two_tools_http_ssh_audit(ssh_service, http_service, tmp_path, keys, aut
                     async with streamable_http_client(runtime.url, http_client=client) as (read, write, _):
                         async with ClientSession(read, write) as session:
                             await session.initialize()
-                            assert [t.name for t in (await session.list_tools()).tools] == ["list_nodes", "execute_command"]
+                            assert [t.name for t in (await session.list_tools()).tools] == ["list_nodes", "connect_node", "execute_command", "close_session"]
                             results = []
                             async def call(tool, args, error=None):
                                 response = await session.call_tool(tool, args)
@@ -58,8 +58,9 @@ def test_two_tools_http_ssh_audit(ssh_service, http_service, tmp_path, keys, aut
                             listing = await call("list_nodes", {"name": "node", "group": "group", "tags": ["one", "two"]})
                             assert len(listing["data"]["nodes"]) == 1 and not ssh.connections
                             assert not runtime.snapshot.state.known_hosts.exists()
+                            sid = (await call("connect_node", {"name": "node"}))["data"]["session_id"]
                             command = "  中文 " + (FAKE_PASSWORD if auth == "password" else FAKE_PASSPHRASE) + " PATTERN_SENTINEL\n next  "
-                            result = await call("execute_command", {"name": "node", "command": command})
+                            result = await call("execute_command", {"session_id": sid, "command": command})
                             assert result["data"]["stdout"] == "OUTPUT_SENTINEL 中文"
                             assert result["data"]["stderr"] == "ERROR_SENTINEL"
                             assert result["data"]["exit_code"] == 0
@@ -118,7 +119,8 @@ def test_denied_requests_have_no_remote_effects(ssh_service, http_service, tmp_p
                     async with streamable_http_client(runtime.url, http_client=client) as (read, write, _):
                         async with ClientSession(read, write) as session:
                             await session.initialize()
-                            assert (await session.call_tool("execute_command", {"name": "node", "command": "authorized"})).structuredContent["ok"]
+                            sid = (await session.call_tool("connect_node", {"name": "node"})).structuredContent["data"]["session_id"]
+                            assert (await session.call_tool("execute_command", {"session_id": sid, "command": "authorized"})).structuredContent["ok"]
                             assert seen == ["authorized"]
     asyncio.run(scenario())
 
@@ -146,8 +148,9 @@ def test_restart_loads_json_env_and_rules(ssh_service, http_service, tmp_path):
                             await session.initialize()
                             nodes = (await session.call_tool("list_nodes", {})).structuredContent["data"]["nodes"]
                             assert nodes[0]["tags"] == [tag]
-                            assert (await session.call_tool("execute_command", {"name": "node", "command": "allowed"})).structuredContent["ok"]
-                            assert (await session.call_tool("execute_command", {"name": "node", "command": blocked})).isError
+                            sid = (await session.call_tool("connect_node", {"name": "node"})).structuredContent["data"]["session_id"]
+                            assert (await session.call_tool("execute_command", {"session_id": sid, "command": "allowed"})).structuredContent["ok"]
+                            assert (await session.call_tool("execute_command", {"session_id": sid, "command": blocked})).isError
             async with http_service(config_path=path, env_file=env, environ={}, preserve_runtime_paths=True) as first:
                 await inspect(first, "TEST_TOKEN_A", "old", "blocked_a")
                 pin = first.snapshot.state.known_hosts.read_bytes()
@@ -221,7 +224,7 @@ def test_remote_failure_is_safe_over_http(ssh_service, http_service, tmp_path, c
                     async with streamable_http_client(runtime.url, http_client=client) as (read, write, _):
                         async with ClientSession(read, write) as session:
                             await session.initialize()
-                            calls = [("execute_command", {"name": "node", "command": "x"}, "SSH_AUTH_FAILED")]
+                            calls = [("connect_node", {"name": "node"}, "SSH_AUTH_FAILED")]
                             for tool, args, code in calls:
                                 result = await session.call_tool(tool, args)
                                 assert result.isError and result.structuredContent["error"]["code"] == code
@@ -255,8 +258,9 @@ def test_gateway_shutdown_releases_real_resources(ssh_service, http_service, tmp
                         async with streamable_http_client(runtime.url, http_client=client) as (read, write, _):
                             async with ClientSession(read, write) as session:
                                 await session.initialize()
-                                assert (await session.call_tool("execute_command", {"name": "node", "command": "short"})).structuredContent["ok"]
-                                await session.call_tool("execute_command", {"name": "node", "command": "long"})
+                                sid = (await session.call_tool("connect_node", {"name": "node"})).structuredContent["data"]["session_id"]
+                                assert (await session.call_tool("execute_command", {"session_id": sid, "command": "short"})).structuredContent["ok"]
+                                await session.call_tool("execute_command", {"session_id": sid, "command": "long"})
                 client_task = asyncio.create_task(client_work())
                 try:
                     await asyncio.wait_for(entered.wait(), 5)
@@ -269,9 +273,11 @@ def test_gateway_shutdown_releases_real_resources(ssh_service, http_service, tmp
                         client_task.cancel()
                         await asyncio.gather(client_task, return_exceptions=True)
                 manager = runtime.runner.sessions
-                assert not runtime.runner._active and not manager._leases and not manager._handles
-                assert not manager._tasks and not manager._acquirers and manager._reaper.done()
-                assert all(entry.flight is None and entry.handle is None for entry in manager._entries.values())
+                assert not runtime.runner._active and not manager._sessions
+                from inventory_support import settle_manager
+                await settle_manager(manager)
+                assert not manager._tasks and manager._reaper.done()
+                assert all(not pool.physicals for pool in manager._pools.values())
                 assert not runtime.sink.available
                 await asyncio.wait_for(asyncio.gather(*(conn.wait_closed() for conn in ssh.connections)), 5)
                 store = HostKeyStore(runtime.snapshot.state.known_hosts)
@@ -325,11 +331,11 @@ def test_retired_tools_do_not_disturb_inflight_command(ssh_service, http_service
             async with http_service(config=config) as runtime:
                 manager = runtime.runner.sessions
                 acquired = []
-                acquire = manager.acquire
+                acquire = manager.reserve_execute
                 async def observed_acquire(*args, **kwargs):
                     acquired.append(True)
                     return await acquire(*args, **kwargs)
-                monkeypatch.setattr(manager, 'acquire', observed_acquire)
+                monkeypatch.setattr(manager, 'reserve_execute', observed_acquire)
                 results = []
                 header_events = []
                 async def no_session_header(message):
@@ -355,7 +361,7 @@ def test_retired_tools_do_not_disturb_inflight_command(ssh_service, http_service
                                 results.append(payload)
                                 assert result['isError'] and not payload['ok'] and payload['data'] is None
                                 assert set(payload) == {'ok', 'operation_id', 'data', 'error', 'audit_warning'}
-                                assert payload['error'] == {'code': 'INVALID_ARGUMENT', 'message': '工具参数无效。'}
+                                assert payload['error'] == {'code': 'INVALID_ARGUMENT', 'message': __import__('ssh_mcp_server.errors', fromlist=['public_message']).public_message('INVALID_ARGUMENT')}
                                 assert json.loads(result['content'][0]['text']) == payload
                                 assert 'RETIRED_INPUT_SENTINEL' not in response.text
                         assert len(acquired) == acquired_before and len(connections) == connected_before and seen == seen_before
@@ -367,13 +373,14 @@ def test_retired_tools_do_not_disturb_inflight_command(ssh_service, http_service
                         async with ClientSession(read, write) as session:
                             await session.initialize()
                             assert get_id() is None
-                            pending = asyncio.create_task(session.call_tool('execute_command', {'name': 'node', 'command': 'long'}))
+                            sid = (await session.call_tool('connect_node', {'name': 'node'})).structuredContent['data']['session_id']
+                            pending = asyncio.create_task(session.call_tool('execute_command', {'session_id': sid, 'command': 'long'}))
                             try:
                                 await asyncio.wait_for(entered.wait(), 3)
-                                handle = manager._entries['node'].handle
+                                handle = manager._sessions[sid].physical
                                 await retired()
-                                assert manager._entries['node'].handle is handle and handle.usable()
-                                assert not pending.done() and len(manager._leases) == 1
+                                assert manager._sessions[sid].physical is handle and handle.healthy()
+                                assert not pending.done() and manager._sessions[sid].operation is not None
                                 release.set()
                                 result = await pending
                                 results.append(result.structuredContent)
@@ -382,7 +389,7 @@ def test_retired_tools_do_not_disturb_inflight_command(ssh_service, http_service
                                 release.set()
                                 if not pending.done(): pending.cancel()
                                 await asyncio.gather(pending, return_exceptions=True)
-                    assert manager._entries['node'].handle is handle and handle.usable()
+                    assert manager._sessions[sid].physical is handle and handle.healthy()
                 # A fully new SDK/HTTP client can reuse the process pool, without an HTTP ID.
                 async with httpx.AsyncClient(headers={'Authorization': 'Bearer ' + FAKE_TOKEN}, trust_env=False,
                         event_hooks={'request': [no_session_header], 'response': [no_session_header]}) as fresh:
@@ -390,15 +397,14 @@ def test_retired_tools_do_not_disturb_inflight_command(ssh_service, http_service
                         async with ClientSession(read, write) as session:
                             await session.initialize()
                             assert get_id() is None
-                            assert [t.name for t in (await session.list_tools()).tools] == ['list_nodes', 'execute_command']
-                            result = await session.call_tool('execute_command', {'name': 'node', 'command': 'after'})
+                            assert [t.name for t in (await session.list_tools()).tools] == ['list_nodes', 'connect_node', 'execute_command', 'close_session']
+                            result = await session.call_tool('execute_command', {'session_id': sid, 'command': 'after'})
                             results.append(result.structuredContent)
                             assert result.structuredContent['data']['stdout'] == 'healthy'
                 assert seen == ['long', 'after'] and len(connections) == len(ssh.connections) == 1
                 assert header_events
-                assert not manager._leases and not manager._bindings
-                assert manager._global._value == runtime.snapshot.limits.max_concurrent_operations
-                assert manager._entries['node'].quota._value == runtime.snapshot.limits.max_operations_per_node
+                assert manager._sessions[sid].state == 'IDLE'
+                assert len(manager._pools['node'].physicals) == 1
                 rows = [json.loads(line) for line in runtime.snapshot.logging.path.read_text(encoding='utf-8').splitlines()]
                 for result in results:
                     events = [row for row in rows if row.get('operation_id') == result['operation_id']]

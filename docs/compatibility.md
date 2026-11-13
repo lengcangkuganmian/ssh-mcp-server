@@ -1,5 +1,7 @@
 # 兼容性与验证记录
 
+当前公开接口以文末 **TASK-012 四工具契约更新与待验证范围** 为准；历史各节中的“当前”“本次”仅指该节任务和执行时间。历史计数、产物和实测结论保留，不构成 TASK-012 新会话模型的验证证据；TASK-011 两工具及更早文件传输步骤已不再是当前操作说明。
+
 ## Windows 本地基线
 
 2026-11-06 17:21:27 +08:00 的独立初验环境：Windows 11 企业版 10.0.26300 x64，uv 0.13.0，Python 3.14.8，mcp 1.30.0、asyncssh 2.24.1、pydantic 2.14.2。执行时 HEAD 为 `19cf8ce`，实施改动尚未提交；此记录不是对后续提交 `389cbf2` 的重跑。最终复验结果见 [TASK-006 开发历史](../agents/dev_history/TASK-006.md)。
@@ -189,3 +191,27 @@ git diff --check
 3. 独立核验并记录真实 TOFU/换钥流程、native inventory 更新与拒旧恢复；保留原固定服务字段重启边界，不运行历史文件传输步骤。
 
 **待验证而非通过：Pi-Desktop 实际 MCP 接入、实际 Linux/Windows SSH 目标、Linux 真机（包括 inotify、PTY、资源与恢复）**。仅 Windows 本地 NTFS 与隔离 loopback HTTP/SSH 有本次证据。真实 ACL 撤销/内核 overflow、网络共享、宿主强杀/永久内核 IO 等边界仍未验证。HTTP 无状态不保证跨 POST 取消路由或断开后获取结果；旧 lease/flight、16/4 额度和 300 秒连接 idle 均按本阶段保留，TASK-012/013 未提前宣称完成。
+
+## TASK-012 四工具契约更新与待验证范围（2026-11-13）
+
+本条记录对应 `task/TASK-012` 未提交实施工作区的公开文档与样例更新。**本轮验证尚未完成**；此处不声明测试通过数、构建/安装成功、资源无泄漏或真实客户端/目标兼容。后续 runner 应补充实际 commit/工作区状态、环境、命令、退出码、通过/失败/跳过、日志/JUnit 位置及资源断言，不能沿用 TASK-011 或更早结果作为本轮证据。
+
+契约已更新为 `list_nodes → connect_node(name) → 保存 session_id → execute_command(session_id, command) → close_session(session_id, force=false)`。公开 schema 严格禁止额外字段/连接覆盖，execute/close 缺 ID 为业务 `SESSION_ID_REQUIRED`，旧 name-command 入口停止支持。session_id 是固定归属物理 SSH 连接的随机句柄，不是身份隔离、Mcp-Session-Id 或持续 shell；每命令独立 exec、目标默认 shell、无 PTY、stdin EOF，不保留 cd/env。默认每连接 10 ID、每 name 跨 revision 5 连接，包含分配/建连预留、旧代和 closing；健康优先复用、无容量立即失败，50 只是可配置默认值乘积。
+
+每 ID idle 默认 1800 秒，从创建提交/已尝试 exec 的最终资源及审计结算点计时，忙碌清理暂停；keepalive 间隔 15 秒、count 3 不续租。normal close 不取消 BUSY；force 只局部收尾，预算内未确认则 SESSION_CLOSE_FAILED，closing/未关闭物理资源继续占位；不保证远端进程死亡，未知结果不得自动重放。metadata reload 保 ID/idle，连接身份变化禁止旧 ID 新操作，已入场旧任务排空。四工具业务失败为 HTTP 200 的完整 CallToolResult 信封/isError；安全 HTTP 与畸形协议错误保留标准处理。TOFU、过滤、双流输出上限、审计门禁/脱敏及原生父目录监视继续适用。
+
+配置样例采用 `connect_timeout_s=15`、`command_timeout_s=60`、`max_output_bytes=1048576`、`shutdown_grace_s=5`、`max_sessions_per_connection=10`、`max_connections_per_node=5`、`session_idle_timeout_s=1800`、`ssh_keepalive_interval_s=15`。`transfer_timeout_s`、`idle_connection_s`、`max_concurrent_operations`、`max_operations_per_node` 出现即拒启动，legacy 候选同检，不自动映射。默认 HTTP 示例只展示工具并发现节点，不自动选择首节点连接/执行，不读取真实 .env。
+
+| 证据层级 | TASK-012 本轮状态与待验证范围 |
+| --- | --- |
+| 替身/模块与确定性竞态 | 待 runner：四 DTO/schema、严格默认/拒旧、ID 参数顺序、10×5 及改配容量、预留/跨 revision/closing 计数、单 ID BUSY、超过旧 4/16 的不同 ID 并发、假时钟 idle、回滚、审计与迟到 finalizer；不能用替身代替真实协议窗口。 |
+| 真实 loopback HTTP / 官方 MCP SDK | 待 runner：实际 app/uvicorn/TCP 下恰四工具、完整四工具流程、两次 connect 新 ID、跨 HTTP/SDK 客户端复用旧 ID、无 Mcp-Session-Id、原始合法 tools/call 全业务失败 HTTP200/双表示/完整信封、标准 HTTP/协议错误、并发 execute/force 和 B 隔离；不是纯 ASGI 替身。 |
+| 隔离 SSH 协议 fixture | 待 runner：channel-open 确认前、exec 确认前、exec 接受但迟到返回三个窗口，分别覆盖 force/期限/请求取消；确认前取消后零 exec、其他窗口不重放、同 transport 的 B 在途/后续成功、关闭预算/closing 占位及迟到收敛；认证/TOFU、真实 keepalive/断线与 idle 独立、原串/no PTY/EOF。fixture 不证明真实目标 shell 的 cd/env 行为。 |
+| 实际 Windows 原生目录事件 | 待 runner：接入 ID 后 ReadDirectoryChangesW 的实际 replace/metadata 保 ID/idle、身份变化旧目标排空、拒旧恢复、跨代容量及句柄/取消/重建回归；历史 TASK-010/011 NTFS 证据保留，但不替代本轮事件驱动链路，注入 overflow 不称实际内核 overflow。 |
+| 真实 Linux 环境 / inotify / PIPE/PTY | 未提供本轮真实环境，待验证核心、原生事件/取消/资源/恢复及终端；Windows 替身不证明 Linux。继续仅承诺修改后重启生效，不宣称双平台自动监视已验证。 |
+| 真实 Linux SSH 目标 | 未提供授权目标，待核验默认 shell、多行/中文/encoding、独立 cd/env、无 PTY、stdin EOF、认证/TOFU、MaxSessions、keepalive/断线和远端取消边界。 |
+| 真实 Windows SSH 目标 | 未提供授权目标，待核验实际 OpenSSH/默认 shell/版本、命令语法和 encoding、独立 cd/env、无 PTY、stdin EOF、认证/TOFU、通道限制及取消边界，不能由隔离 AsyncSSH fixture 推断。 |
+| Pi-Desktop 实际客户端 | 未提供版本及实际接入证据，待核验初始化/四工具 schema、手动选 name、保存/跨请求使用 ID、错误/部分结果展示、normal/force close、HTTP 重连及禁自动重放；不保证第三方客户端会发送 schema 不完整的请求。 |
+| 全量与产物 | 待 runner：TASK-012 同期模块、真实 HTTP、隔离 SSH、原生事件及适用全量回归/构建。TASK-013 另补组合故障与 wheel/sdist 隔离安装证据，不能用后续任务推迟本轮核心证据。 |
+
+当前受控试用顺序：管理员先修改退役配置并使用授权测试节点启动；客户端初始化后检查恰四工具和每请求 Bearer，list_nodes 后明确选择 name，connect 成功保存 ID，显式执行已授权的默认 shell 无害命令，检查完整信封/双流/退出码，最后 normal close 并检查 closed=true；BUSY 或关闭失败按 README 处理。force、idle/断线、换钥和身份 reload 使用专用受控环境，记录预期、实际及限制，不运行上文历史文件传输步骤。任何实测记录均不提交 endpoint、账号、凭据、原始 ID 或敏感输出。

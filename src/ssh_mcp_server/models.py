@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 from uuid import UUID
 
 from pydantic import (
-    BaseModel, ConfigDict, field_validator, model_serializer, model_validator,
+    BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator,
 )
 
 from ssh_mcp_server.errors import ErrorCode, public_message
@@ -41,11 +41,12 @@ class Limits:
 
     connect_timeout_s: float
     command_timeout_s: float
-    idle_connection_s: float
     shutdown_grace_s: float
     max_output_bytes: int
-    max_concurrent_operations: int
-    max_operations_per_node: int
+    max_sessions_per_connection: int = 10
+    max_connections_per_node: int = 5
+    session_idle_timeout_s: float = 1800
+    ssh_keepalive_interval_s: float = 15
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,20 +128,12 @@ class InventoryGeneration:
 
 
 @dataclass(frozen=True, slots=True, repr=False, eq=False)
-class OperationBinding:
-    """Identity token; release/ownership state belongs to SessionManager."""
+class InvocationBinding:
+    """Frozen inventory and target captured by one admitted invocation."""
 
     generation: InventoryGeneration
     node: ResolvedNode | None
     revision: int | None
-
-    def require_node(self, name: str) -> ResolvedNode:
-        """Resolve only within the admitted generation, including not-found."""
-        from .errors import OperationError
-        node = self.generation.catalog.require_node(name)
-        if self.node is not node:
-            raise OperationError("INTERNAL_ERROR")
-        return node
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -233,16 +226,40 @@ class ListNodesInput(StrictModel):
         return tuple(_label(item) for item in value) if value is not None else None
 
 
-class ExecuteCommandInput(StrictModel):
-    """Strict command invocation without modifying the command string."""
+class ConnectNodeInput(StrictModel):
+    """Connect only to an inventory name."""
 
     name: str
-    command: str
 
     @field_validator("name")
     @classmethod
     def valid_name(cls, value: str) -> str:
         return _label(value)
+
+
+class ConnectNodeData(StrictModel):
+    session_id: str = Field(min_length=1, max_length=128)
+    name: str
+    idle_timeout_s: float
+
+
+class CloseSessionInput(StrictModel):
+    """Opaque IDs are never normalized or interpreted as node names."""
+
+    session_id: str = Field(min_length=1, max_length=128)
+    force: bool = False
+
+
+class CloseSessionData(StrictModel):
+    session_id: str = Field(min_length=1, max_length=128)
+    closed: bool
+
+
+class ExecuteCommandInput(StrictModel):
+    """One independent exec using an explicitly connected logical ID."""
+
+    session_id: str = Field(min_length=1, max_length=128)
+    command: str
 
     @field_validator("command")
     @classmethod
@@ -316,7 +333,9 @@ class OperationContext:
     operation: str
     cleanup: AsyncExitStack
     terminal: bool = False
-    binding: OperationBinding | None = field(default=None, repr=False)
+    binding: InvocationBinding | None = field(default=None, repr=False)
+    session_ref: str | None = None
+    force: bool | None = None
 
     def remaining_s(self, now: float | None = None) -> float | None:
         """Return remaining budget, or None for an unbounded operation."""
@@ -343,6 +362,8 @@ class OperationRecord:
     error_code: str | None = None
     exit_code: int | None = None
     partial: bool | None = None
+    session_ref: str | None = None
+    force: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

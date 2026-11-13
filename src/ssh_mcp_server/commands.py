@@ -9,7 +9,6 @@ from .errors import OperationError
 from .models import CommandData, Limits, OperationContext
 from .operations import OperationOutcome, OperationRunner, _settle
 from .policy import CompiledCommandPolicy
-from .ports import SessionProvider
 
 
 class _OutputLimit(Exception):
@@ -82,95 +81,91 @@ class CommandState:
             timed_out=code == "OPERATION_TIMEOUT", output_limited=code == "OUTPUT_LIMIT_EXCEEDED",
         )
         return OperationOutcome(data=data, error_code=code, exit_code=exit_code,
-                                partial=code in {"OPERATION_TIMEOUT", "OUTPUT_LIMIT_EXCEEDED", "EXECUTION_FAILED"})
+                                partial=code in {"OPERATION_TIMEOUT", "OUTPUT_LIMIT_EXCEEDED", "EXECUTION_FAILED", "OPERATION_CANCELLED"})
 
 
 class CommandService:
-    def __init__(self, catalog: Catalog, sessions: SessionProvider, limits: Limits,
+    def __init__(self, catalog: Catalog, sessions, limits: Limits,
                  policy: CompiledCommandPolicy, runner: OperationRunner) -> None:
         self.sessions, self.limits = sessions, limits
         self.policy, self.runner = policy, runner
 
-    async def execute(self, name: str, command: str, context: OperationContext,
-                      state: CommandState) -> OperationOutcome[CommandData]:
-        if context.binding is None:
-            raise OperationError("INTERNAL_ERROR")
-        node = context.binding.require_node(name)
-        if not self.policy.allows(command):
-            raise OperationError("COMMAND_REJECTED")
-        lease = await self.sessions.acquire(context.binding, context)
-        state.initialize(node.encoding)
-        channel = None
-        readers = []
-        failed = True
-        code = None
-        status = None
+    async def execute(self, operation, command: str):
+        """Start an independently owned worker and await only its result."""
+        context = operation.context
+        state = operation.state = CommandState(self.limits.max_output_bytes)
+        state.initialize(operation.node.encoding)
+        if operation.cancel_reason:
+            outcome = state.result(context, code=operation.cancel_reason)
+            operation.result.set_result(outcome)
+            return outcome
+        operation.worker = self.sessions._track(self._worker(operation, command))
+        def completed(task):
+            if not operation.result.done():
+                # Cancellation before the worker's first scheduling point owns no
+                # channel, but still needs a result and its finished audit.
+                operation.result.set_result(state.result(context, code=(
+                    operation.cancel_reason or "INTERNAL_ERROR")))
+        operation.worker.add_done_callback(completed)
+        return await asyncio.shield(operation.result)
+
+    async def _worker(self, operation, command):
+        context, state = operation.context, operation.state
+        code = status = None
         try:
-            channel = await lease.open_exec(command)
-            readers = [asyncio.create_task(state.read(channel.stdout, 0)),
-                       asyncio.create_task(state.read(channel.stderr, 1))]
-            done, _ = await asyncio.wait(readers, return_when=asyncio.FIRST_EXCEPTION)
-            for reader in done:
-                reader.result()
-            await channel.wait_closed()
-            status = channel.exit_status
-            if status is None or status < 0 or getattr(channel, "exit_signal", None):
-                code, status = "EXECUTION_FAILED", None
-            else:
-                failed = False
-                if status:
+            async with asyncio.timeout_at(context.deadline_monotonic):
+                if operation.cancel_reason:
+                    raise OperationError(operation.cancel_reason)
+                if not self.policy.allows(command):
+                    raise OperationError("COMMAND_REJECTED")
+                if context.remaining_s() == 0:
+                    raise OperationError("OPERATION_TIMEOUT")
+                operation.exec_attempted = True
+                operation.attempt = operation.physical.transport.begin_exec(command, operation)
+                channel = await operation.attempt.wait_started()
+                operation.readers = [asyncio.create_task(state.read(channel.stdout, 0)),
+                                     asyncio.create_task(state.read(channel.stderr, 1))]
+                done, _ = await asyncio.wait(operation.readers, return_when=asyncio.FIRST_EXCEPTION)
+                for reader in done:
+                    reader.result()
+                await channel.wait_closed()
+                status = channel.exit_status
+                if status is None or status < 0 or getattr(channel, "exit_signal", None):
+                    code, status = "EXECUTION_FAILED", None
+                elif status:
                     code = "REMOTE_EXIT_NONZERO"
         except _OutputLimit:
             state.limit_confirmed = True
-            code, status = "OUTPUT_LIMIT_EXCEEDED", None
+            code = "OUTPUT_LIMIT_EXCEEDED"
+        except TimeoutError:
+            code = "OPERATION_TIMEOUT"
         except asyncio.CancelledError:
-            raise
+            code = operation.cancel_reason or "OPERATION_CANCELLED"
+        except OperationError as error:
+            code = error.code
         except Exception:
-            code, status = "EXECUTION_FAILED", None
-        finally:
-            cleanup = asyncio.create_task(self._cleanup(lease, channel, readers, failed, state))
-            _, cancelled = await _settle(cleanup)
-            if cancelled:
-                raise asyncio.CancelledError
-        return state.result(context, code=code, exit_code=status)
-
-    async def _cleanup(self, lease, channel, readers, failed, state) -> None:
-        deadline = time.monotonic() + self._cleanup_budget()
-        if channel is not None:
-            try:
-                if failed:
-                    channel.terminate()
-            except Exception:
-                pass
-            try:
-                channel.close()
-            except Exception:
-                await lease.invalidate()
-        for reader in readers:
+            code = operation.cancel_reason or "EXECUTION_FAILED"
+        if code and operation.attempt is not None:
+            operation.attempt.request_stop(code)
+        for reader in operation.readers:
             if not reader.done():
                 reader.cancel()
-        if readers:
-            done, pending = await asyncio.wait(readers, timeout=max(0, deadline - time.monotonic()))
-            for task in done:
-                if not task.cancelled():
-                    task.exception()
-            if pending:
-                await lease.invalidate()
-                await asyncio.gather(*pending, return_exceptions=True)
-        if channel is not None:
-            try:
-                waiter = asyncio.create_task(channel.wait_closed())
-                done, pending = await asyncio.wait((waiter,), timeout=max(0, deadline - time.monotonic()))
-                if pending:
-                    waiter.cancel()
-                    await lease.invalidate()
-                    await asyncio.gather(waiter, return_exceptions=True)
-                else:
-                    waiter.result()
-            except Exception:
-                await lease.invalidate()
+        operation.resources = self.sessions._track(self._settle_resources(operation))
+        budget = time.monotonic() + self.limits.shutdown_grace_s
+        if self.runner.shutdown_deadline is not None:
+            budget = min(budget, self.runner.shutdown_deadline)
+        try:
+            async with asyncio.timeout_at(budget):
+                await asyncio.shield(operation.resources)
+        except (TimeoutError, asyncio.CancelledError):
+            await self.sessions.mark_unsettled(operation)
         state.finalize()
+        outcome = state.result(context, code=code, exit_code=status)
+        if not operation.result.done():
+            operation.result.set_result(outcome)
 
-    def _cleanup_budget(self) -> float:
-        deadline = self.runner.shutdown_deadline
-        return 1.0 if deadline is None else max(0.0, min(1.0, deadline - time.monotonic()))
+    async def _settle_resources(self, operation):
+        if operation.readers:
+            await asyncio.gather(*operation.readers, return_exceptions=True)
+        if operation.attempt is not None:
+            await operation.attempt.wait_settled()

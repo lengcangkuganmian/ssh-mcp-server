@@ -133,8 +133,9 @@ async def main():
 
 try:
     asyncio.run(main())
-except BaseException:
-    status("helper_error", True)
+except BaseException as error:
+    import traceback
+    status("helper_error", {"type": type(error).__name__, "traceback": traceback.format_exc()})
     os._exit(3)
 # Avoid an interpreter-level retry of a deliberately broken borrowed stdout.
 # Production I/O and aclose have already settled; this is only test harness exit.
@@ -209,9 +210,12 @@ def read_line(process, timeout=10):
     reader.start()
     try:
         value = values.get(timeout=timeout)
-        assert value.endswith(b"\n"), value
+        assert value.endswith(b"\n"), (value, process.poll(), process.args)
         return json.loads(value.decode("utf-8"))
     finally:
+        # Queue.put wakes the parent before the reader thread necessarily exits.
+        # Observe that finite return before treating a live reader as blocked.
+        reader.join(timeout=1)
         if reader.is_alive():
             process.kill()
             process.wait(timeout=5)
@@ -386,3 +390,28 @@ def test_P1_real_pipe_concurrent_long_rows(tmp_path, destination):
         if destination == "both":
             stored = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()]
             assert stored == [first, *rows]
+
+
+def test_pipe_reader_queue_publication_does_not_kill_live_helper(monkeypatch):
+    """A delivered row may precede reader-thread termination by one schedule."""
+    import io
+    from types import SimpleNamespace
+    gate = threading.Event()
+    original_thread = threading.Thread
+    killed = []
+    class PublishingThread(original_thread):
+        def run(self):
+            super().run()
+            assert gate.wait(3)
+        def join(self, timeout=None):
+            gate.set()
+            return super().join(timeout)
+    monkeypatch.setattr(threading, 'Thread', PublishingThread)
+    process = SimpleNamespace(stdout=io.BytesIO(b'{"event":"started"}\n'),
+        kill=lambda: killed.append(True), wait=lambda **kwargs: 0,
+        poll=lambda: None, args=['TEST_ONLY_HELPER'])
+    try:
+        assert read_line(process) == {'event': 'started'}
+        assert not killed
+    finally:
+        gate.set()

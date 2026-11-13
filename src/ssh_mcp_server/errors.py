@@ -20,6 +20,9 @@ ErrorCode = Literal[
     "HOST_KEY_STORE_FAILED", "OPERATION_TIMEOUT", "OUTPUT_LIMIT_EXCEEDED",
     "REMOTE_EXIT_NONZERO", "EXECUTION_FAILED", "AUDIT_UNAVAILABLE",
     "SERVICE_STOPPING", "INTERNAL_ERROR",
+    "SESSION_ID_REQUIRED", "SESSION_UNAVAILABLE", "SESSION_BUSY",
+    "SESSION_CLOSING", "SESSION_CLOSE_FAILED", "NODE_CAPACITY_EXCEEDED",
+    "NODE_CHANGED", "OPERATION_CANCELLED",
 ]
 
 _MESSAGES = {
@@ -48,7 +51,15 @@ _MESSAGES = {
     "WATCH_DEGRADED": "目录监视已停用；修复后重启。",
     "WATCH_SHUTDOWN_INCOMPLETE": "目录通知取消未完成；需结束进程回收。",
     "STARTUP_INTERNAL": "内部启动失败。",
-    "INVALID_ARGUMENT": "工具参数无效。",
+    "INVALID_ARGUMENT": "工具参数无效；请先 connect_node 获取 session_id，并按工具结构调用。",
+    "SESSION_ID_REQUIRED": "必须提供 session_id；请先调用 connect_node。",
+    "SESSION_UNAVAILABLE": "逻辑连接不可用；请显式重新连接。",
+    "SESSION_BUSY": "逻辑连接正在执行操作。",
+    "SESSION_CLOSING": "逻辑连接正在关闭。",
+    "SESSION_CLOSE_FAILED": "逻辑连接尚未完成关闭；资源仍在清理。",
+    "NODE_CAPACITY_EXCEEDED": "节点连接容量已满。",
+    "NODE_CHANGED": "节点连接配置已变化；请重新连接。",
+    "OPERATION_CANCELLED": "操作已取消；远端进程可能仍在运行。",
     "NODE_NOT_FOUND": "指定节点不存在。",
     "COMMAND_REJECTED": "操作被策略拒绝。",
     "SSH_CONNECT_FAILED": "无法连接目标节点。",
@@ -71,7 +82,9 @@ _FIELDS = frozenset(
     "max_concurrent_operations max_operations_per_node mode blacklist "
     "whitelist path max_bytes backup_count redact_patterns name defaults "
     "nodes username password private_key passphrase tags description "
-    "os_type encoding value env config env_file token destination inventory_file".split()
+    "os_type encoding value env config env_file token destination inventory_file "
+    "max_sessions_per_connection max_connections_per_node session_idle_timeout_s "
+    "ssh_keepalive_interval_s".split()
 )
 PUBLIC_CODES = frozenset(get_args(ErrorCode))
 
@@ -87,6 +100,13 @@ class StartupError(Exception):
             for part in location
         )
         self.message = _MESSAGES[self.code]
+        if self.code == "CONFIG_FIELD_REMOVED":
+            self.message = {
+                "transfer_timeout_s": "limits.transfer_timeout_s 已移除；请删除该键。",
+                "idle_connection_s": "limits.idle_connection_s 已移除；请显式选择 session_idle_timeout_s 或省略使用 1800 秒。",
+                "max_concurrent_operations": "limits.max_concurrent_operations 已移除；请删除该键，不映射为连接数。",
+                "max_operations_per_node": "limits.max_operations_per_node 已移除；请删除该键，不映射为连接数。",
+            }.get(self.location[-1] if self.location else None, "已移除的 limits 字段；请删除该键。")
         super().__init__(self.format())
 
     def format(self) -> str:

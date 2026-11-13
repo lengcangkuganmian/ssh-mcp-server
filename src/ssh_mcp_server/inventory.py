@@ -6,10 +6,10 @@ from typing import Callable
 
 from .audit import JsonlAuditSink
 from .catalog import Catalog
-from .errors import OperationError, StartupError, safe_diagnostic
-from .models import InventoryCandidate, InventoryGeneration, OperationBinding, ReloadRecord
+from .errors import StartupError, safe_diagnostic
+from .models import InventoryCandidate, InventoryGeneration, ReloadRecord
 from .operations import _settle
-from .ssh import PreparedInventory, SessionManager
+from .sessions import PreparedInventory, SessionManager
 
 
 class InventoryRegistry:
@@ -26,16 +26,6 @@ class InventoryRegistry:
     @property
     def current(self) -> InventoryGeneration:
         return self._current
-
-    async def admit(self, node_name: str | None) -> OperationBinding:
-        """Reserve exactly one generation before started or business queueing."""
-        async with self.sessions._lock:
-            if self._stopping or self.sessions._stopping:
-                raise OperationError("SERVICE_STOPPING")
-            return self.sessions.hold_binding(self._current, node_name)
-
-    async def release(self, binding: OperationBinding) -> None:
-        await self.sessions.release_binding(binding)
 
     def begin_stopping(self) -> None:
         self._stopping = True
@@ -64,7 +54,7 @@ class InventoryRegistry:
                 self.sessions.install_inventory(plan)
                 self._accepted_candidate = candidate
                 self._current = new
-                self.sessions.drain_inventory()
+            self.sessions.drain_inventory()
         # Audit failure does not roll back or replay the committed publication.
         await self.record("published", old=old.number)
         return True

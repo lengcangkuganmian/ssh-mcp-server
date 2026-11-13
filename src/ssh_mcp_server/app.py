@@ -21,7 +21,8 @@ from .inventory import InventoryRegistry
 from .reload import InventoryReloader
 from .operations import OperationRunner, _settle
 from .known_hosts import HostKeyStore
-from .ssh import SessionManager
+from .sessions import SessionManager
+from .ssh import AsyncSSHConnectionFactory
 from .policy import CompiledCommandPolicy
 
 _TOKEN = re.compile(r"[A-Za-z0-9._~+/-]+=*")
@@ -150,7 +151,7 @@ async def serve(snapshot: ConfigSnapshot) -> None:
             except AuditUnavailable:
                 raise StartupError("AUDIT_STARTUP_FAILED") from None
             catalog = Catalog(snapshot.nodes)
-            sessions = SessionManager(catalog, store, snapshot.limits)
+            sessions = SessionManager(catalog, AsyncSSHConnectionFactory(store, snapshot.limits), snapshot.limits)
             await sessions.start()
             bootstrap = snapshot.inventory_bootstrap
             initial = InventoryCandidate(

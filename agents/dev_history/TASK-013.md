@@ -104,3 +104,12 @@
 - 7项skip与基线一致：2项真实Linux PTY、POSIX配置路径、Linux原生通知/取消资源/controller、POSIX flock权限；无新增skip，不能当作实测通过。
 - 仍待验证环境：真实Linux本机、外部Linux/Windows SSH目标、Pi-Desktop实际接入。server request cancel是明确故障注入，不证明TCP断开自然取消；fixture无shell，不外推远端默认shell或进程必然停止；installed CLI只测help/version，不宣称Ctrl+C/宿主强杀收尾。
 - 七条技术验收在任务允许的分层证据范围内均满足，无剩余实现/测试阻塞。任务保持待验收；等待用户确认后才合并master、删除任务分支、标已完成。本轮不推送远程。
+
+## 2026-11-13 17:01 +08:00 — 用户验收与合并
+
+- 用户明确回复「合并」，确认验收并授权合并。
+- 已核对工作区干净、任务状态待验收，任务分支最终提交为 `203ea36`。
+- 切换master，以 `--no-ff` 合并task/TASK-013，合并提交 `fee75ea`（`merge: TASK-013 accepted`），无冲突。
+- 使用 `git diff --exit-code task/TASK-013 HEAD -- .` 核对，合并后完整文件树与已验收任务分支完全一致，退出0。沿用最终1335 passed、7既有平台skip及构建/双产物安装通过的证据，不重复运行未变更代码测试。
+- 删除已合并任务分支task/TASK-013；TASKS.md状态更新为已完成，更新时间保持本次验收日期2026-11-13。
+- 本次仅本地合并和流程记录收尾，未发布、打标签或推送远程；已交付dist产物不变。真实Linux本机/外部Linux与Windows SSH目标/Pi-Desktop的待验证边界不变。

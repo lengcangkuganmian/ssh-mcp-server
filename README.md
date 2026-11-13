@@ -306,7 +306,7 @@ both 不提供跨介质原子提交：文件可能已有完整行而控制台没
 - 操作审计默认写入轮转 JSONL `runtime/operations.jsonl`。完成审计失败会设置 `audit_warning` 并熔断新工具调用；修复日志存储后重启，不自动重放操作。命令输出可能包含敏感信息；命令过滤是管理策略，不是安全沙箱。超时或关闭连接不保证远端进程已终止。
 - `.gitignore` 已覆盖 `.env`、`config.json`、`runtime/`、`secrets/` 等本地文件，但不会移除已跟踪的秘密；自定义路径需自行保护。
 
-本轮 TASK-012 核心实现 `2d793c4` 已在 Windows 经独立全量复验：1241 passed、0 failed、7 skipped（Linux/POSIX 专属），53.83 秒，覆盖模块、真实 loopback HTTP、隔离 SSH 协议及 Windows 原生事件；0.1.0 wheel/sdist 已构建，TASK-013 隔离安装产物 smoke 尚未执行。自动测试使用的隔离 SSH 服务不代表 Linux 或 Windows 真实目标；真实目标默认 shell、独立 cd/env、编码与认证，Pi-Desktop 实际接入和 Linux 真机均待验证，详见 [兼容性记录](docs/compatibility.md)。
+本轮 TASK-012 审查完成提交 `4dc8df0` 已在 Windows 经最终独立验收：1242 passed、0 failed、7 skipped（Linux/POSIX 专属），55.15 秒，覆盖模块、真实 loopback HTTP、隔离 SSH 协议及 Windows 原生事件；0.1.0 wheel/sdist 构建及 diff 检查通过，验收运行前后全部 96 个 tracked 文件 SHA-256 无变化，TASK-013 隔离安装产物 smoke 尚未执行。自动测试使用的隔离 SSH 服务不代表 Linux 或 Windows 真实目标；真实目标默认 shell、独立 cd/env、编码与认证，Pi-Desktop 实际接入和 Linux 真机均待验证，此前实现阶段 1241 passed / 53.83 秒记录及最终证据详见 [兼容性记录](docs/compatibility.md)。
 
 ## 测试与构建
 

@@ -95,3 +95,16 @@
 - 单独新测试：1 passed，0.16秒；protocol + session_lifecycle + lifecycle：85 passed，6.24秒；对应diffcheck通过。没有发现需要修改生产代码的缺陷。
 - 日志：session scratch `TASK-012-M10-inflight-disconnect.log`、`TASK-012-M10-protocol-lifecycle.log`。
 - 审查报告的唯一必要证据缺口已补齐，无剩余阻塞问题。按本次一次独立审查约定，不再启动广泛复审；进入最终验收复跑。
+
+## 2026-11-13 — 最终技术验收
+
+- 执行者：独立test-runner；受检提交 `4dc8df0`，分支 task/TASK-012，仅TASKS待验收状态未提交。
+- `uv run --locked python -m pytest -ra`：收集1249项，**1242 passed、0 failed、7 skipped，55.15秒**，退出0；新增在途真实断线回归包含在全量中，未单独重复运行。
+- `uv build`：退出0，成功生成dist/ssh_mcp_server-0.1.0.tar.gz（84225字节）和dist/ssh_mcp_server-0.1.0-py3-none-any.whl（76620字节），未改版本或发布。
+- `git diff --check`：退出0，输出为空；96个已跟踪文件SHA-256前后0项内容变化，受检代码稳定。
+- 环境：Windows、Python3.14.8、uv0.13.0、pytest9.2.0。
+- 7项skip：2项实际Linux PTY；POSIX配置路径；Linux原生目录通知、原生取消/资源、原生控制器/重建；POSIX flock/权限。均既有平台限制，无新增跳过。
+- 日志：session scratch `TASK-012-acceptance-pytest.log`、`TASK-012-acceptance-build.log`、`TASK-012-acceptance-diffcheck.log`；快照 `TASK-012-acceptance-before.json`、`TASK-012-acceptance-after.json`。
+- 上述八条验收证据索引逐条对应通过的测试，唯一审查缺口已补上真实在途断线；八条技术验收均满足，无剩余实现/测试阻塞。
+- 真实外部Linux/Windows目标及Pi-Desktop未实测；Linux本地平台能力待相应runner；产物隔离安装与额外组合故障按TASK-013实施，不宣称本任务已验证这些环境。
+- 任务状态为待验收。按AGENTS.md开发流程，呈现可审阅结果后等待用户验收确认，才合并master/删除任务分支/标已完成；本轮不推送远程。

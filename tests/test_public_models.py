@@ -82,33 +82,23 @@ def test_public_error_accepts_only_fixed_codes_and_messages():
         ToolResult(ok=True, operation_id="bad", data=None, error=None, audit_warning=False)
 
 
-@pytest.mark.parametrize("path", [r"C:\folder\file", "D:/中文 空格/file", r"\\server\share\file", r"\\server\share"])
-def test_transfer_input_accepts_absolute_windows_paths(path):
-    from ssh_mcp_server.models import TransferInput
-    request = TransferInput(name="node", local_path=path, remote_path="/target")
-    assert request.local_path == path
-    assert request.protocol == "sftp" and not request.recursive and not request.overwrite
-
-
-@pytest.mark.parametrize("changes", [
-    {"local_path": "relative"}, {"local_path": "C:relative"},
-    {"local_path": r"\rooted"}, {"local_path": r"\\server"},
-    {"local_path": "C:\\bad\x00path"}, {"local_path": r"\\?\C:\file"},
-    {"remote_path": ""}, {"remote_path": "bad\x00path"},
-    {"recursive": 1}, {"overwrite": "true"}, {"protocol": None},
-    {"protocol": "SCP"}, {"name": " node"}, {"extra": True},
-])
-def test_transfer_input_rejects_invalid_values(changes):
-    from ssh_mcp_server.models import TransferInput
-    args = {"name": "node", "local_path": r"C:\file", "remote_path": "/file"}
-    args.update(changes)
-    with pytest.raises(ValidationError):
-        TransferInput.model_validate(args)
-
-
-def test_transfer_data_rejects_negative_counts():
-    from ssh_mcp_server.models import TransferData
-    with pytest.raises(ValidationError):
-        TransferData(direction="upload", protocol="sftp", files_transferred=-1,
-                     directories_created=0, bytes_transferred=0, skipped_links=0,
-                     partial=False, duration_ms=0)
+def test_retired_runtime_surface_and_public_codes_are_absent():
+    import importlib.util
+    import ssh_mcp_server.models as models
+    import ssh_mcp_server.operations as operations
+    from ssh_mcp_server.ssh import AsyncSSHSessionLease
+    for name in ('transfer', 'local_io'):
+        assert importlib.util.find_spec('ssh_mcp_server.' + name) is None
+    for name in ('TransferInput', 'TransferData'):
+        assert not hasattr(models, name)
+    assert not hasattr(operations, 'TransferCounts')
+    for name in ('open_sftp', 'open_scp', '_retire_and_wait'):
+        assert not hasattr(AsyncSSHSessionLease, name)
+    retired = {'LOCAL_IO_FAILED', 'REMOTE_IO_FAILED', 'PATH_NOT_FOUND', 'TARGET_EXISTS',
+               'PATH_TYPE_CONFLICT', 'RECURSIVE_REQUIRED', 'UNSUPPORTED_FILE_TYPE',
+               'PROTOCOL_UNAVAILABLE', 'SCP_PATH_UNSUPPORTED', 'CONFIG_FIELD_REMOVED'}
+    assert not PUBLIC_CODES & retired
+    assert not set(models.OperationRecord.__dataclass_fields__) & {
+        'files_transferred', 'directories_created', 'bytes_transferred', 'skipped_links'}
+    schema = ToolResult[ListNodesData].model_json_schema()
+    assert not set(schema['$defs']) & {'TransferInput', 'TransferData'}

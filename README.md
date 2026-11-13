@@ -1,6 +1,6 @@
 # ssh-mcp-server 0.1.0
 
-面向 AI Agent 的 SSH MCP 网关，通过 Streamable HTTP 提供节点查询、远程命令和文件传输。TASK-001 至 TASK-007 已完成；当前首版试用目标为 Windows，要求 Python >= 3.14 和 [uv](https://docs.astral.sh/uv/)。
+面向 AI Agent 的 SSH MCP 网关，通过无状态 Streamable HTTP JSON 提供节点查询和远程命令。当前为 **TASK-011 两工具 name-command 中间版本**，仅有 `list_nodes` 和 `execute_command(name, command)`；未接入 TASK-012 的显式逻辑会话或最终四工具。版本仍为 0.1.0，要求 Python >= 3.14 和 [uv](https://docs.astral.sh/uv/)。Windows 本地隔离测试不代表真实 Pi-Desktop、远端或 Linux 已验证。
 
 ## 快速开始
 
@@ -65,13 +65,15 @@ service 根对象必须恰选 `inventory_file` 或旧格式 `groups`，同时存
 | `inventory_file` | 无默认值，如 `"./config.inventory.json"` | 推荐 split 来源；相对于 service 文件目录，启动固定路径 |
 | `http` | `host: "127.0.0.1"`、`port: 8765`、`allowed_origins: []` | 监听地址、端口和允许的 Origin |
 | `state` | `known_hosts: "./runtime/known_hosts"` | TOFU 主机公钥状态路径 |
-| `limits` | `connect_timeout_s: 15`、`command_timeout_s: 60`、`transfer_timeout_s: 300` | 连接、命令和传输时限，单位秒 |
+| `limits` | `connect_timeout_s: 15`、`command_timeout_s: 60` | 连接、命令时限，单位秒 |
 | `limits` | `idle_connection_s: 300`、`shutdown_grace_s: 5` | 空闲连接时间和关停宽限，单位秒 |
 | `limits` | `max_output_bytes: 1048576`、`max_concurrent_operations: 16`、`max_operations_per_node: 4` | 命令输出总字节上限、全局和单节点并发上限 |
 | `filter` | `mode: "blacklist"`、`blacklist: []`、`whitelist: []` | 命令正则策略 |
 | `logging` | `destination: "file"`、`path: "./runtime/operations.jsonl"`、`max_bytes: 10485760`、`backup_count: 5`、`redact_patterns: []` | 审计目的地、文件路径、轮转字节数、备份数和脱敏正则 |
 
 端口为 1 至 65535 的整数；时间限制须为有限正数，并发数、输出上限及日志轮转大小须为正整数，备份数为非负整数。`allowed_origins` 每项为无通配符的绝对 HTTP(S) Origin，不含路径、末尾斜线、查询或片段；请求 Origin 必须与其中一项原串精确相等。默认空列表拒绝带 Origin 的请求，不发送 Origin 的客户端可使用；不提供 CORS 预检支持。
+
+**退役配置迁移：**`limits.transfer_timeout_s` 已移除，无论值为 300、0、false、null 或其他类型，只要键存在就拒绝启动。固定错误为 `limits.transfer_timeout_s: CONFIG_FIELD_REMOVED: limits.transfer_timeout_s 已移除；请删除该键。` 管理员须自行删除该键并重启，不会自动修改配置或回显旧值。legacy 热重载候选也会拒绝此键，继续最后有效目录；移除后可恢复发布。split inventory 的未知服务字段仍按严格结构拒绝。本阶段保留内部连接 idle=300 秒、全局/单节点额度=16/4，命令总期限仍包括等待和隐式建连。
 
 ### 分组、节点和秘密
 
@@ -111,7 +113,7 @@ service 根对象必须恰选 `inventory_file` 或旧格式 `groups`，同时存
 
 ### 路径和命令策略
 
-`--config` 默认 `./config.json`、`--env-file` 默认 `./.env`，相对路径均以**启动 CWD**为基准，不向父目录搜索；默认 `.env` 可缺失，显式指定则不可缺失。`inventory_file`、`state.known_hosts`、`logging.path` 相对于 **service 文件目录**；私钥相对于 **inventory 文件目录**。路径不扩展 `~`、环境占位符或 glob；split 路径启动后固定为绝对词法入口，每次重新打开而非缓存 inode/文件句柄。legacy 首次 resolve 后监视实际文件，改 symlink 别名指向须重启。console 不访问未选用的日志路径。状态目录须可创建/写入，file/both 还要求日志目录可写；默认状态在 service 目录的 `runtime/`。此任务不扩展传输 `local_path` 的 Windows 绝对路径契约。
+`--config` 默认 `./config.json`、`--env-file` 默认 `./.env`，相对路径均以**启动 CWD**为基准，不向父目录搜索；默认 `.env` 可缺失，显式指定则不可缺失。`inventory_file`、`state.known_hosts`、`logging.path` 相对于 **service 文件目录**；私钥相对于 **inventory 文件目录**。路径不扩展 `~`、环境占位符或 glob；split 路径启动后固定为绝对词法入口，每次重新打开而非缓存 inode/文件句柄。legacy 首次 resolve 后监视实际文件，改 symlink 别名指向须重启。console 不访问未选用的日志路径。状态目录须可创建/写入，file/both 还要求日志目录可写；默认状态在 service 目录的 `runtime/`。
 
 `filter` 的 `mode` 为 `blacklist` 或 `whitelist`。黑名单用正则 `search` 匹配完整命令中的任意位置，命中即拒绝；白名单用 `fullmatch` 匹配整个命令，至少命中一条才允许。空黑名单允许所有命令，空白名单拒绝所有命令。两组表达式都会在启动时检查，示例为配置根对象中的一个节：
 
@@ -126,8 +128,8 @@ service 根对象必须恰选 `inventory_file` 或旧格式 `groups`，同时存
 - Windows 使用父目录 `ReadDirectoryChangesW`（OVERLAPPED 非阻塞通知）；Linux 实现非阻塞 inotify。通知只表示目标可能变化，唯一 worker 重新读目标；0.2 秒去抖（最长 1 秒）、相隔至少 0.5 秒的相等 bytes、完整离线校验后原子发布不可变 generation。每 2 秒内容重扫兜底，mtime/大小相同也比较内容；无效 JSON、重复键、非法继承/认证/encoding/私钥或暂时缺失不部分应用，继续旧代。
 - 注册监视后立即重扫，防止启动间隙丢变更；父目录身份改变时暂停发布、最多 10 秒有限重建，成功后重新稳定采样。后端不能初始化、任务异常或恢复失败时，记录固定 `WATCH_UNAVAILABLE` / `WATCH_DEGRADED` 并**静态保留最后有效版本，修复后重启**，不以永久纯轮询掩盖原生失败；没有 CLI、信号、IPC、HTTP/MCP 手动 reload 入口。
 - 在健康本地文件系统及有限 IO 下，事件触发目标为稳定内容后约 2 秒加校验时间，丢通知兜底约 4 秒加校验时间；不是硬实时 SLA。推荐同目录临时文件写完并关闭，再原子 replace 目标。两个相等且合法的中间 JSON 无法保证不是最终版本，不承诺编辑事务。网络共享、恶意父级链接替换及永久内核 IO 不在保证内。
-- 新入场操作只用完整旧/新代；入场发生在 started 审计前，等待审计、传输锁、额度或连接的旧操作仍使用旧目标/凭据/编码。metadata 变更复用健康连接；连接字段变更/删除排空旧 revision，跨代同名共享额度。坏连接的传输清理仅重连原目标，无法清理时 best-effort/partial，不访问同名新目标，不重放 payload、commit 或命令。
-- 服务字段（HTTP、Token/Origin、limits/filter、state/known_hosts、logging）只启动加载。split 运行期从不重开 service；legacy 必须读同一物理 JSON，但只校验/应用 groups，已知服务节即使类型改坏也不生效或重置默认；严格 JSON、重复键及未知根字段仍拒绝，新增 inventory_file/切换模式须重启。
+- 新入场命令只用完整旧/新代；入场发生在 started 审计前，等待审计、额度或连接的旧命令仍使用旧目标/凭据/编码。metadata 变更复用健康连接；连接字段变更/删除排空旧 revision，跨代同名共享额度。旧命令清理和迟到 lease 释放不得影响同名新目标；不自动重放命令。
+- 服务字段（HTTP、Token/Origin、limits/filter、state/known_hosts、logging）只启动加载。split 运行期从不重开 service；legacy 只校验/应用 groups，已知服务节即使类型改坏也不生效或重置默认，**退役键例外**：存在 limits.transfer_timeout_s 时检测并拒绝整个候选。严格 JSON、重复键及未知根字段仍拒绝，新增 inventory_file/切换模式须重启。
 - `.env` 与进程环境在启动时独立复制、保持既有大写键匹配和进程空值覆盖语义；后续文件监视不采纳环境变化。已接受的同字节内容不会再次导入私钥；仅改 key 文件或 touch inventory 不轮换 key，请修改 inventory 到新引用/内容。此前 key/read 失败的未接受候选约每 5 秒重试；确定性非法内容按内容去重，同类重复诊断至多每 60 秒一条。
 - 成功候选的新秘密在发布前经整条审计记录 barrier 加入脱敏；Bearer 和所有历代秘密保留至退出，被覆盖声明、key 路径及可解码 key 正文也保留。不能追溯脱敏发布前已写记录，也不能预知未来未成功配置的秘密。秘密并集随轮换增长，受控重启可回收；不要将日志脱敏误认为命令真实输出会改写。reload 不读写/删除 trust pins，后续真实握手仍按端点执行既有 TOFU。
 - 退出先封闭 admission/发布门、取消原生通知并观察完成、join worker，再结算操作/SSH/审计和 trust 锁。Windows `CancelIoEx` 仅是请求；若共享 deadline 内仍未完成，明确 `WATCH_SHUTDOWN_INCOMPLETE`，保留内核仍引用的 buffer/OVERLAPPED/handles 至进程退出，**不是无泄漏成功**。有限本地/审计线程 IO 须接管 join，可能超过 grace；永久 IO 仍需外部进程管理器结束。
@@ -140,6 +142,8 @@ service 根对象必须恰选 `inventory_file` 或旧格式 `groups`，同时存
 
 在 MCP 客户端中选择 Streamable HTTP，配置 URL `http://127.0.0.1:8765/mcp` 和请求头 `Authorization: Bearer <服务Token>`。客户端需在每次请求携带 Token；此 Token 可访问全部已配置节点，请只提供给可信客户端。
 
+本阶段使用 `stateless=True`、`json_response=True`。正常初始化、通知和后续 POST 不要求或返回 `Mcp-Session-Id`；仍使用官方 SDK 初始化与协议协商，每次请求独立检查 Bearer、Origin、Host。换 TCP 连接或全新客户端不丢失进程级 SSH 池/审计/inventory；客户端退出不关闭这些资源。GET 可返回独立 SSE，DELETE 返回 405；历史 session 头不具有授权或状态意义。无状态 SDK 不保证跨 POST 取消通知能定位另一请求；保留命令期限、任务取消和进程关停清理。断开后结果可能未知，不保证可取回结果或远端进程终止，切勿自动重放。
+
 也可在另一个 PowerShell 窗口运行仓库示例。该示例从**当前进程环境**读取 Token，不会读取服务的 `.env`，请输入与服务相同的值：
 
 ```powershell
@@ -147,7 +151,7 @@ $env:SSH_MCP_BEARER_TOKEN = Read-Host 'Service token'
 uv run --locked python examples/http_client.py
 ```
 
-示例只读发现全部节点，省略筛选参数，不会自动执行命令或传输；空目录会返回空列表。服务地址已修改时，可在运行示例前设置 `$env:SSH_MCP_URL`。
+示例只读发现全部节点，省略筛选参数，不会自动执行命令；空目录会返回空列表，并检查 SDK session ID 为 None。服务地址已修改时，可在运行示例前设置 `$env:SSH_MCP_URL`。
 
 官方 SDK 的以下两种调用等价，均按配置中的组顺序、再按组内节点顺序返回全部公开节点：
 
@@ -160,23 +164,19 @@ result = await session.call_tool("list_nodes", {})   # 显式空筛选对象
 
 ## 工具试用
 
-通过 MCP 客户端先调用 `list_nodes` 发现节点并检查成功信封，再选用 `data.nodes` 返回的 `name` 替换下例中的 `my-node`，不要使用主机地址或组名代替节点名。路径须按自己的环境调整。命令示例适用于 POSIX shell，实际命令须适配目标默认 shell，且应先在授权的测试目标上试用。
+通过 MCP 客户端先调用 `list_nodes` 发现节点并检查成功信封，再选用 `data.nodes` 返回的 `name` 替换下例中的 `my-node`，不要使用主机地址或组名代替节点名。命令示例适用于 POSIX shell，实际命令须适配目标默认 shell，且应先在授权的测试目标上试用。
 
 | 工具 | 参数示例 | 作用 |
 | --- | --- | --- |
 | `list_nodes` | 无参数或 `{}` | 按配置顺序查询全部公开节点；可按 `name`、`group`、`tags` 筛选 |
 | `execute_command` | `{"name":"my-node","command":"pwd"}` | 在远端同步执行命令 |
-| `upload` | `{"name":"my-node","local_path":"C:\\transfer\\test.txt","remote_path":"/tmp/test.txt"}` | 上传本地文件 |
-| `download` | `{"name":"my-node","local_path":"C:\\transfer\\download.txt","remote_path":"/tmp/test.txt"}` | 下载远端文件 |
-
-传输的 `local_path` 是**服务所在 Windows 主机**上的驱动器或 UNC 绝对路径，不是客户端机器的路径。`remote_path` 由远端解释；单文件路径为目标文件的完整路径。可选 `protocol` 为 `sftp`（默认）或 `scp`；传目录须设置 `recursive: true`，覆盖已有文件须显式设置 `overwrite: true`。上传下载依赖远端服务能力，SCP 还需要 SFTP 提供目录和提交元数据。
 
 ### list_nodes 发现契约
 
 - 省略全部筛选（无参数或 `{}`）返回**全部** PublicNode；`name`、`group` 精确匹配且区分大小写，不做子串匹配。不同筛选按 **AND** 组合；`tags` 中所有标签必须精确匹配（**ALL**），也区分大小写。`tags: []` 不限制标签，但不移除其他筛选。
 - `name="all"`、`name="*"`、`group="all"`、`group="*"` 都是普通字面值，只匹配实际配置的确切名称，不是通配符，也不代表全部。例如 `{"name":"alpha","group":"Z组","tags":["ops","linux"]}` 要同时满足三个条件。
 - 合法但未知的 name/group/tag、AND 交集为空、或空目录，均成功返回 `nodes: []`，不是错误。空字符串和首尾空白非法；显式 `null`、错误类型、未知参数（包括 `all: true/false`）及连接覆盖字段仍返回 `INVALID_ARGUMENT`。**省略筛选不等于 `name=""`。**
-- 查询中的未知名称返回成功空列表，但 `execute_command`、`upload`、`download` 指向未知节点名时返回 `NODE_NOT_FOUND`（`ok=false`、`isError=true`）。
+- 查询中的未知名称返回成功空列表，但 `execute_command` 指向未知节点名时返回 `NODE_NOT_FOUND`（`ok=false`、`isError=true`）。已退役的 upload/download 即使带完整旧参数也只返回 `INVALID_ARGUMENT`，无专用 handler、文件 I/O 或 SSH acquire 入口。
 - 每个 PublicNode 只有 `name`、`group`、`tags`（数组）、`description`，以及设置时才存在的 `os_type`（`linux` 或 `windows`）；没有 OS 时该字段省略。不会返回 host、port、username、password、private_key、passphrase、private_key_bytes、encoding 或内部 ResolvedNode。管理员仍应保证公开 tags/description 等元数据本身不含秘密，不应依赖自动脱敏。
 - 结果保持配置顺序，不分页、无默认节点数上限、不静默裁剪；`limits.max_output_bytes` 只限制命令输出，不限制节点发现。较大目录由客户端完整读取后按需处理；这不承诺任意规模响应容量、客户端 UI 展示长度或模型上下文窗口，受限客户端须另行评估。
 - group 只是节点公开元数据，不提供独立组目录，也不枚举空组。
@@ -189,33 +189,12 @@ result = await session.call_tool("list_nodes", {})   # 显式空筛选对象
 
 `ok` 表示操作是否成功，`data` 是结果或空值，失败时 `error` 包含 `code` 和 `message`；`audit_warning` 独立表示完成审计失败。命令结果含 `stdout`、`stderr`、`exit_code`、`timed_out`、`output_limited` 等；非零或缺失退出码、超时和输出超限均为失败，超时或超限可能返回部分输出。时限包括排队和连接；不自动重试已发送的命令。
 
-远端路径使用正斜杠，不支持反斜杠；SCP 路径还限制 shell 元字符。目录传输的目标路径是精确目录根，启用 `recursive` 后保留空目录；覆盖只替换普通文件，目录合并，不转换冲突类型。源链接可能被跳过，目标链接被拒绝，远端 Windows reparse 类型不一定都能识别。失败时可能已经提交部分文件，检查结果中的 `partial` 和计数。
 
 ### 首次试用验证
 
 1. 按快速开始使用空 `groups` 启动，在另一个窗口运行上面的示例客户端，确认 `ok` 为 `true` 且 `data.nodes` 为空。
 2. 配置真实 inventory 节点；已验证的 Windows 本地原生监视会自动采纳（修改启动环境/服务字段仍重启，未验证平台按重启保证）。用 MCP 客户端无参数或 `{}` 调用 `list_nodes`，检查 `ok=true`，从返回列表选择 `name` 替换下例的 `my-node`；空列表先检查配置，不执行操作。此时仍未验证 SSH 连接。
 3. 在授权的测试目标调用 `execute_command`，例如 `{"name":"my-node","command":"pwd"}`，确认 `ok`、退出码和输出；Windows 或其他 shell 请改用其无害命令。
-4. 在服务主机上创建独立的临时目录和测试文件，生成可直接用于 MCP 客户端的参数。将 `$remote` 的 `/tmp` 替换成目标上已存在、可写且授权的测试目录，远端路径映射须按目标确认：
-
-```powershell
-$trial = Join-Path $env:TEMP ("ssh-mcp-trial-" + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $trial | Out-Null
-$source = Join-Path $trial 'source.txt'
-$download = Join-Path $trial 'download.txt'
-Set-Content -Path $source -Value 'ssh mcp transfer test' -Encoding utf8
-$remote = '/tmp/ssh-mcp-trial-' + [guid]::NewGuid().ToString('N') + '.txt'
-@{name='my-node'; local_path=$source; remote_path=$remote} | ConvertTo-Json -Compress
-@{name='my-node'; local_path=$download; remote_path=$remote} | ConvertTo-Json -Compress
-```
-
-5. 分别将输出的第一、第二个 JSON 作为 `upload`、`download` 参数，确认两次 `ok` 为 `true`。接着比较哈希，两行 `Hash` 应一致：
-
-```powershell
-Get-FileHash -Algorithm SHA256 $source, $download | Format-Table Path, Hash
-```
-
-完成后删除本地临时目录和远端测试文件；仅清理本次创建且已确认的路径。若 MCP 客户端和服务不在同一台机器，以上 PowerShell 操作必须在服务主机执行。
 
 ## 审计目的地与运行
 
@@ -255,12 +234,11 @@ both 不提供跨介质原子提交：文件可能已有完整行而控制台没
 - HTTP 401：检查客户端 Bearer Token 是否与服务一致；缺失或格式错误也会被拒绝。
 - HTTP 403：检查请求的 `Origin` 是否与 `http.allowed_origins` 中某项精确一致；默认空列表拒绝带 Origin 的请求。
 - SSH 认证失败：核验目标地址、账号和凭据；网关不使用 SSH agent 或用户默认私钥。
-- 文件传输失败：检查远端 SFTP/SCP 能力、路径和权限；默认不覆盖目标文件，链接及路径类型冲突也会被拒绝。
 - 默认使用 TOFU 主机密钥信任，首次连接有中间人风险。`runtime/known_hosts` 是本项目的 JSON 状态，不是 OpenSSH known_hosts 文件，不能直接共用；服务对该状态持独占锁，第二实例不能共享它。换钥时先停服、独立核验目标身份并备份状态，删除对应端点的 pin 后重启；不要删除锁文件强行解锁。
-- 操作审计默认写入轮转 JSONL `runtime/operations.jsonl`。完成审计失败会设置 `audit_warning` 并熔断新工具调用；修复日志存储后重启，不自动重放操作。命令输出可能包含敏感信息；命令过滤是管理策略，不是安全沙箱。超时或关闭连接不保证远端进程已终止，传输失败也可能留下部分结果。
+- 操作审计默认写入轮转 JSONL `runtime/operations.jsonl`。完成审计失败会设置 `audit_warning` 并熔断新工具调用；修复日志存储后重启，不自动重放操作。命令输出可能包含敏感信息；命令过滤是管理策略，不是安全沙箱。超时或关闭连接不保证远端进程已终止。
 - `.gitignore` 已覆盖 `.env`、`config.json`、`runtime/`、`secrets/` 等本地文件，但不会移除已跟踪的秘密；自定义路径需自行保护。
 
-本地自动测试使用隔离 SSH 服务，不代表所有 Linux 或 Windows SSH 目标已实测。目标默认 shell、编码、路径映射及 SFTP/SCP 能力仍需在真实目标上验证，详见 [兼容性记录](docs/compatibility.md)。
+本地自动测试使用隔离 SSH 服务，不代表所有 Linux 或 Windows SSH 目标已实测。真实目标的默认 shell、编码与认证，以及 Pi-Desktop 客户端和 Linux 真机均待验证，详见 [兼容性记录](docs/compatibility.md)。
 
 ## 测试与构建
 

@@ -21,12 +21,12 @@ def auth():
     return {"Authorization": "Bearer " + FAKE_TOKEN}
 
 
-def protocol_headers(session_id):
-    return {
-        **auth(), "Mcp-Session-Id": session_id,
-        "MCP-Protocol-Version": types.LATEST_PROTOCOL_VERSION,
-        "Accept": "application/json, text/event-stream",
-    }
+def protocol_headers(session_id=None):
+    headers = {**auth(), "MCP-Protocol-Version": types.LATEST_PROTOCOL_VERSION,
+               "Accept": "application/json, text/event-stream"}
+    if session_id is not None:
+        headers["Mcp-Session-Id"] = session_id
+    return headers
 
 
 def no_leaks(text):
@@ -35,24 +35,40 @@ def no_leaks(text):
 
 
 @pytest.mark.parametrize("origin", [None, "https://agent.example"])
-def test_official_sdk_real_http_auth_origin_and_lifecycle(http_service, origin):
+def test_official_sdk_real_http_auth_origin_and_lifecycle(http_service, origin, monkeypatch):
     async def scenario():
+        from ssh_mcp_server.mcp_server import McpAdapter
+        ports, requests, responses = [], [], []
+        original = McpAdapter.asgi
+        def observed(adapter, snapshot, sink):
+            application = original(adapter, snapshot, sink)
+            async def wrapper(scope, receive, send):
+                if scope['type'] == 'http': ports.append(scope['client'][1])
+                await application(scope, receive, send)
+            return wrapper
+        monkeypatch.setattr(McpAdapter, 'asgi', observed)
+        async def request_hook(request):
+            requests.append(request.method)
+            assert 'mcp-session-id' not in request.headers
+        async def response_hook(response):
+            responses.append(response.status_code)
+            assert 'mcp-session-id' not in response.headers
+            if response.status_code == 200:
+                assert response.headers['content-type'].startswith('application/json')
         async with http_service(origins=(() if origin is None else (origin,))) as runtime:
             headers = auth()
             if origin:
                 headers["Origin"] = origin
-            async with httpx.AsyncClient(headers=headers, trust_env=False, timeout=3) as client:
+            async with httpx.AsyncClient(headers=headers, trust_env=False, timeout=3,
+                    limits=httpx.Limits(max_keepalive_connections=0),
+                    event_hooks={'request': [request_hook], 'response': [response_hook]}) as client:
                 async with streamable_http_client(runtime.url, http_client=client) as (read, write, session_id):
                     async with ClientSession(read, write) as session:
                         initialized = await session.initialize()
                         assert initialized.serverInfo.version == "0.1.0"
+                        assert session_id() is None
                         tools = await session.list_tools()
-                        assert [tool.name for tool in tools.tools] == ["list_nodes", "execute_command", "upload", "download"]
-                        for tool in tools.tools[2:]:
-                            assert tool.inputSchema["additionalProperties"] is False
-                            assert set(tool.inputSchema["required"]) == {"name", "local_path", "remote_path"}
-                            invalid = await session.call_tool(tool.name, {"name": "node", "local_path": "relative", "remote_path": "/x"})
-                            assert invalid.isError and invalid.structuredContent["error"]["code"] == "INVALID_ARGUMENT"
+                        assert [tool.name for tool in tools.tools] == ["list_nodes", "execute_command"]
                         schema = tools.tools[0].inputSchema
                         assert set(schema["properties"]) == {"name", "group", "tags"}
                         assert schema["additionalProperties"] is False
@@ -66,10 +82,17 @@ def test_official_sdk_real_http_auth_origin_and_lifecycle(http_service, origin):
                                 assert set(data["data"]["nodes"][0]) == {"name", "group", "tags", "description"}
                             no_leaks(json.dumps(data))
                         await session.send_ping()
-                        sid = session_id()
-                # Official client closes its real session with DELETE.
-                expired = await client.get(runtime.url, headers={**protocol_headers(sid), "Accept": "text/event-stream"})
-                assert expired.status_code == 404
+                        assert session_id() is None
+            assert len(set(ports)) >= 6
+            async with httpx.AsyncClient(headers=headers, trust_env=False,
+                    event_hooks={'request': [request_hook], 'response': [response_hook]}) as fresh:
+                async with streamable_http_client(runtime.url, http_client=fresh) as (read, write, get_id):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        assert get_id() is None
+                        assert [t.name for t in (await session.list_tools()).tools] == ['list_nodes', 'execute_command']
+                        await session.send_ping()
+            assert len(requests) == len(responses) and set(requests) == {'POST'}
             path = runtime.snapshot.logging.path
         rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
         operations = [row for row in rows if row.get("tool") == "list_nodes"]
@@ -122,7 +145,8 @@ def test_session_never_replaces_token_for_each_protocol_request(http_service):
                 async with streamable_http_client(runtime.url, http_client=client) as (read, write, session_id):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
-                        sid = session_id()
+                        assert session_id() is None
+                        sid = 'retired-test-id'
                         async with httpx.AsyncClient(trust_env=False, timeout=3) as raw:
                             requests = [
                                 ("POST", types.InitializeRequest(params=types.InitializeRequestParams(
@@ -148,8 +172,8 @@ def test_session_never_replaces_token_for_each_protocol_request(http_service):
                             async with raw.stream("GET", runtime.url, headers={
                                 **protocol_headers(sid), "Accept": "text/event-stream",
                             }) as response:
-                                assert response.status_code == 409  # SDK client owns this session's GET.
-                                assert await response.aread() == b"Request failed."
+                                assert response.status_code == 200
+                                assert 'mcp-session-id' not in response.headers
                             async with raw.stream("GET", runtime.url, headers={
                                 **protocol_headers(sid), "Accept": "text/event-stream", "Last-Event-ID": "unknown",
                             }) as response:
@@ -157,7 +181,10 @@ def test_session_never_replaces_token_for_each_protocol_request(http_service):
                             wrong_session = await raw.post(runtime.url, headers={
                                 **protocol_headers("missing-session"),
                             }, json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
-                            assert wrong_session.status_code == 404
+                            assert wrong_session.status_code == 200
+                            assert 'mcp-session-id' not in wrong_session.headers
+                            assert (await raw.delete(runtime.url, headers=protocol_headers(sid))).status_code == 405
+                            assert (await session.call_tool('list_nodes', {})).structuredContent['ok']
     asyncio.run(scenario())
 
 
@@ -256,10 +283,21 @@ def test_raw_session_open_get_reconnect_and_shutdown(http_service):
                     **initialize, "jsonrpc": "2.0", "id": 1,
                 })
                 assert response.status_code == 200
-                sid = response.headers["mcp-session-id"]
-                await client.post(runtime.url, headers=protocol_headers(sid), json={
+                assert 'mcp-session-id' not in response.headers
+                negotiated = response.json()['result']['protocolVersion']
+                sid = None
+                headers = {**protocol_headers(), 'MCP-Protocol-Version': negotiated}
+                initialized = await client.post(runtime.url, headers=headers, json={
                     "jsonrpc": "2.0", "method": "notifications/initialized",
                 })
+                assert initialized.status_code == 202 and 'mcp-session-id' not in initialized.headers
+                async with httpx.AsyncClient(trust_env=False) as fresh:
+                    for index, payload in enumerate(({'method': 'tools/list'},
+                            {'method': 'tools/call', 'params': {'name': 'list_nodes', 'arguments': {}}})):
+                        reply = await fresh.post(runtime.url, headers=headers, json={
+                            'jsonrpc': '2.0', 'id': index + 20, **payload})
+                        assert reply.status_code == 200 and 'result' in reply.json()
+                        assert 'mcp-session-id' not in reply.headers
                 for reconnect in (False, True):
                     headers = {**protocol_headers(sid), "Accept": "text/event-stream"}
                     if reconnect:
@@ -524,11 +562,11 @@ def test_list_nodes_discovery_schema_and_filter_matrix(http_service, discovery_i
 
     async def scenario():
         async with discovery_session(http_service, config) as (session, tools, calls, _):
-            assert [tool.name for tool in tools] == ["list_nodes", "execute_command", "upload", "download"]
+            assert [tool.name for tool in tools] == ["list_nodes", "execute_command"]
             tool = tools[0]
             for fragment in ("省略", "无参数", "{}", "配置顺序", "全部", "公开元数据", "name", "group",
                              "精确", "区分大小写", "AND", "ALL", "空 tags", "all", "*", "字面值",
-                             "空列表", "先调用 list_nodes", "name", "execute_command", "upload", "download",
+                             "空列表", "先调用 list_nodes", "name", "execute_command",
                              "不验证 SSH", "不返回连接信息或凭据"):
                 assert fragment in tool.description
             schema = tool.inputSchema
@@ -622,7 +660,7 @@ def test_list_nodes_invalid_filters_are_stable_and_redacted(http_service, discov
 
 
 def test_list_nodes_unknown_operation_targets_remain_errors(http_service, discovery_diagnostics):
-    """H12: all three operations fail before SSH or touching local paths."""
+    """Unknown command targets fail before SSH; retired tools are invalid arguments."""
     config = {"groups": [{"name": "ordinary", "defaults": discovery_defaults(), "nodes": [{"name": "ordinary"}]}]}
 
     async def scenario():
@@ -632,7 +670,8 @@ def test_list_nodes_unknown_operation_targets_remain_errors(http_service, discov
                     args = {"name": name, "command": "echo"} if tool == "execute_command" else {
                         "name": name, "local_path": r"C:\TASK008\file.txt", "remote_path": "/task008/file.txt",
                     }
-                    assert_discovery_failure(await session.call_tool(tool, args), "NODE_NOT_FOUND")
+                    assert_discovery_failure(await session.call_tool(tool, args),
+                                             "NODE_NOT_FOUND" if tool == "execute_command" else "INVALID_ARGUMENT")
     asyncio.run(scenario())
 
 
@@ -723,3 +762,21 @@ def test_list_nodes_1024_complete_dual_representation(http_service, capsys, capl
     assert_discovery_no_leaks(captured.out + captured.err + caplog.text)
     with capsys.disabled():
         print("\n" + "\n".join(measurements))
+
+
+def test_sdk_body_limit_413_preserves_safe_protocol_boundary(http_service):
+    from mcp.server.streamable_http_manager import DEFAULT_MAX_REQUEST_BODY_SIZE
+    async def scenario():
+        async with http_service(config={'groups': []}) as runtime:
+            async with httpx.AsyncClient(headers=protocol_headers(), trust_env=False, timeout=10) as client:
+                minimal = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'ping',
+                                      'params': {'secret': 'DIAGNOSTIC_SENTINEL'}}).encode()
+                for size, status in ((DEFAULT_MAX_REQUEST_BODY_SIZE, 200),
+                                     (DEFAULT_MAX_REQUEST_BODY_SIZE + 1, 413)):
+                    body = minimal + b' ' * (size - len(minimal))
+                    response = await client.post(runtime.url, headers={'Content-Type': 'application/json'}, content=body)
+                    assert response.status_code == status and 'mcp-session-id' not in response.headers
+                    no_leaks(response.text)
+                    if status == 413: assert response.text == 'Request too large.'
+                assert (await client.post(runtime.url, json={'jsonrpc': '2.0', 'id': 2, 'method': 'ping'})).status_code == 200
+    asyncio.run(scenario())

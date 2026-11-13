@@ -396,3 +396,16 @@ def test_L1_broken_stderr_preserves_cli_status(monkeypatch, code):
         raise StartupError(code)
     monkeypatch.setattr(app, "prepare", fail)
     assert cli.run([]) == 2
+
+
+@pytest.mark.parametrize('value', [300, 0, False, None, 'REMOVED_SECRET', {'REMOVED_SECRET': []}, ['REMOVED_SECRET']])
+def test_removed_field_cli_refuses_before_runtime(write_config, monkeypatch, capsys, fake_server, tmp_path, value):
+    monkeypatch.setenv('SSH_MCP_BEARER_TOKEN', FAKE_TOKEN)
+    write_config({'groups': [], 'limits': {'transfer_timeout_s': value}})
+    before = set(tmp_path.rglob('*'))
+    assert cli.run([]) == 2
+    output = capsys.readouterr()
+    assert not fake_server and not output.out
+    assert output.err.strip() == 'limits.transfer_timeout_s: CONFIG_FIELD_REMOVED: limits.transfer_timeout_s 已移除；请删除该键。'
+    assert 'REMOVED_SECRET' not in output.err
+    assert set(tmp_path.rglob('*')) == before

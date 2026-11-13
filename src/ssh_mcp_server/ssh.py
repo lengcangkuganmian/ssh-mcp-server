@@ -132,13 +132,6 @@ def _connection_identity(node: ResolvedNode) -> tuple:
             node.private_key_bytes, node.passphrase, node.encoding)
 
 
-def validate_scp_path(path: str) -> None:
-    """Restrict quoted shell arguments to unambiguous path characters."""
-    if (not path or path.startswith('-') or any(
-            not (c.isalnum() or c in '/._-: ') for c in path)):
-        raise OperationError("SCP_PATH_UNSUPPORTED")
-
-
 class AsyncSSHSessionLease:
     """A generation-specific connection reference and two operation tokens."""
 
@@ -167,74 +160,6 @@ class AsyncSSHSessionLease:
             if cancelled:
                 raise asyncio.CancelledError
             raise
-
-    async def open_sftp(self):
-        """Open metadata or SFTP data channel on this lease."""
-        try:
-            return await self.connection.start_sftp_client(sftp_version=3)
-        except BaseException as error:
-            if isinstance(error, asyncssh.ChannelOpenError) and self._handle.usable():
-                raise OperationError("PROTOCOL_UNAVAILABLE") from None
-            _, cancelled = await _settle(asyncio.create_task(self._retire_and_wait()))
-            if cancelled:
-                raise asyncio.CancelledError
-            raise
-
-    async def open_scp(self, direction: str, path: str):
-        """Open native SCP without shell metacharacters in its quoted argument."""
-        if direction not in {"f", "t"}:
-            raise OperationError("SCP_PATH_UNSUPPORTED")
-        validate_scp_path(path)
-        async def open_process():
-            return await self.connection.create_process(
-                f'scp -{direction} "{path}"', encoding=None, request_pty=False,
-            )
-        opener = asyncio.create_task(open_process())
-        try:
-            return await asyncio.shield(opener)
-        except BaseException as error:
-            if isinstance(error, asyncssh.ChannelOpenError) and self._handle.usable():
-                raise
-
-            async def converge():
-                deadline = time.monotonic() + 1
-                if self._manager.shutdown_deadline is not None:
-                    deadline = min(deadline, self._manager.shutdown_deadline)
-                # Remove this generation before joining a possibly late opener.
-                async with self._manager._lock:
-                    closing = self._manager._retire(
-                        self._entry, self._handle, block=False, abort=True,
-                    )
-                if not opener.done():
-                    opener.cancel()
-                await asyncio.gather(opener, return_exceptions=True)
-                if not opener.cancelled() and opener.exception() is None:
-                    process = opener.result()
-                    try:
-                        process.close()
-                        async with asyncio.timeout_at(deadline):
-                            await process.wait_closed()
-                    except Exception:
-                        pass
-                if closing is not None:
-                    await _joined(closing)
-            _, cancelled = await _settle(asyncio.create_task(converge()))
-            if cancelled:
-                raise asyncio.CancelledError
-            raise
-
-    async def _retire_and_wait(self) -> None:
-        """Retire exactly this lease generation and observe its close task."""
-        async def retire():
-            async with self._manager._lock:
-                closing = self._manager._retire(
-                    self._entry, self._handle, block=False, abort=True,
-                )
-            if closing is not None:
-                await _joined(closing)
-        _, cancelled = await _settle(asyncio.create_task(retire()))
-        if cancelled:
-            raise asyncio.CancelledError
 
     async def invalidate(self) -> None:
         async with self._manager._lock:

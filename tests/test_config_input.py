@@ -135,7 +135,7 @@ def test_positive_integers(load, section, field, value):
 
 
 @pytest.mark.parametrize("field", [
-    "connect_timeout_s", "command_timeout_s", "transfer_timeout_s",
+    "connect_timeout_s", "command_timeout_s",
     "idle_connection_s", "shutdown_grace_s",
 ])
 @pytest.mark.parametrize("value", [True, "15", 0, -0.1, None])
@@ -289,3 +289,43 @@ def test_C1_destination_defaults_and_modes(load, logging, expected):
 def test_C1_console_still_validates_unused_file_settings(load, field, value):
     with pytest.raises(StartupError):
         load({"groups": [], "logging": {"destination": "console", field: value}})
+
+
+@pytest.mark.parametrize('value', [300, 0, False, None, 'REMOVED_SECRET', {'REMOVED_SECRET': []}, ['REMOVED_SECRET']])
+@pytest.mark.parametrize('mode', ['legacy', 'split'])
+@pytest.mark.parametrize('future', [False, True])
+def test_removed_field_is_rejected_by_presence_before_inventory_io(write_config, environment, value, mode, future):
+    data = {'groups': []} if mode == 'legacy' else {'inventory_file': './does-not-exist.json'}
+    data['limits'] = {'command_timeout_s': 30, 'transfer_timeout_s': value}
+    if future: data['limits']['future_limit'] = 'REMOVED_SECRET'
+    path = write_config(data)
+    with pytest.raises(StartupError) as caught:
+        load_config(path, environment)
+    error = caught.value
+    assert error.code == 'CONFIG_FIELD_REMOVED'
+    assert error.location == ('limits', 'transfer_timeout_s')
+    assert str(error) == 'limits.transfer_timeout_s: CONFIG_FIELD_REMOVED: limits.transfer_timeout_s 已移除；请删除该键。'
+    assert 'REMOVED_SECRET' not in repr(error)
+
+
+@pytest.mark.parametrize('value', [300, 0, False, None, 'REMOVED_SECRET', {}, []])
+def test_legacy_candidate_rejects_removed_field_but_split_remains_strict(tmp_path, value):
+    import json
+    from ssh_mcp_server.config import parse_inventory
+    from ssh_mcp_server.models import InventorySource
+    data = json.dumps({'groups': [], 'limits': {'transfer_timeout_s': value}}).encode()
+    for mode, code in [('legacy', 'CONFIG_FIELD_REMOVED'), ('split', 'CONFIG_SCHEMA_INVALID')]:
+        source = InventorySource(tmp_path / 'candidate.json', tmp_path, mode)
+        with pytest.raises(StartupError) as caught:
+            parse_inventory(data, source, {})
+        assert caught.value.code == code and 'REMOVED_SECRET' not in str(caught.value)
+    source = InventorySource(tmp_path / 'candidate.json', tmp_path, 'legacy')
+    assert parse_inventory(b'{"groups": [], "limits": false}', source, {}).nodes == ()
+
+
+def test_removed_limit_absent_from_runtime_and_strict_input(load):
+    from ssh_mcp_server.config import LimitsInput
+    from pydantic import ValidationError
+    assert not hasattr(load({'groups': []}).limits, 'transfer_timeout_s')
+    assert 'transfer_timeout_s' not in LimitsInput.model_json_schema()['properties']
+    with pytest.raises(ValidationError): LimitsInput.model_validate({'transfer_timeout_s': 300})

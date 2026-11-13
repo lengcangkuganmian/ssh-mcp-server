@@ -8,7 +8,6 @@
   "limits": {
     "connect_timeout_s": 15,
     "command_timeout_s": 60,
-    "transfer_timeout_s": 300,
     "idle_connection_s": 300,
     "shutdown_grace_s": 5,
     "max_output_bytes": 1048576,

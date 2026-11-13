@@ -57,3 +57,41 @@
 - 全部跳过为既有Linux/POSIX专属能力；Windows原生事件与loopback HTTP/隔离SSH协议通过，真实外部Linux/Windows目标、Pi-Desktop及安装产物隔离验证未宣称实测（后者属于TASK-013）。
 - 完整日志位于session scratch：TASK-012-final-complete-pytest.log、TASK-012-final-complete-build.log、TASK-012-independent-pytest.log、TASK-012-independent-build.log、TASK-012-independent-diffcheck.log；实施报告 TASK-012-implementation-report.md。
 - 已安排一次独立只读审查，重点检查状态与资源归属、容量、取消、revision、审计门禁及业务信封。
+
+## 2026-11-13 — 八条验收证据索引
+
+以下测试均包含在独立运行的1241 passed中；最终验收状态在审查及验收阶段记录。
+
+| 标准 | 实现与测试证据 |
+| --- | --- |
+| 1 四工具、新ID、健康认证/TOFU、只接受ID | `test_session_http.py:96` 官方SDK四工具/两次新ID/更换HTTP客户端；`:43` 原始HTTP缺错ID/旧name-only/extra零远端副作用；`test_ssh_integration.py:61/:156` 显式认证及TOFU提交门禁。 |
+| 2 可配10×5容量、预留/回滚/closing/跨revision | `test_sessions.py:163` 默认10×5/自定2×3；`:387` 60并发在认证屏障时50预留/10立即拒绝；`:193/:220/:242/:414` flight审批/取消/半连接；`test_inventory_sessions.py:86/:110` 跨代/同名重加；`test_session_protocol.py:184` 物理wait_closed仍占额。 |
+| 3 同ID立即BUSY、跨ID无旧4/16限制、独立exec | `test_session_lifecycle.py:66` 18个同节点worker在释放屏障前同时入场，同ID拒忙及normal close无取消；`test_session_protocol.py:130` 原串/独立通道/EOF/无PTY/双流大输出。 |
+| 4 每ID1800 idle、最终结算重计、15 keepalive、断线与HTTP独立 | `test_sessions.py:312` 假时钟A/B/恰到期/BUSY暂停；`test_session_lifecycle.py:154` finished审计暂停idle；`test_session_protocol.py:154/:184` 真实保活/断线/物理关闭占额；`test_sessions.py:369` 同步dead及旧回调隔离；SDK重连同标准1。 |
+| 5 normal/force、三窗口、B隔离、closing保额 | `test_session_protocol.py:24` channel-open/exec确认/accepted迟到返回 × force/timeout/request，共9例真实协议；`test_session_http.py:128/:254` 真实HTTP force及部分输出；`test_session_lifecycle.py:130/:256` started期零exec/顽固reader保额；`test_sessions.py:345` close资格失败与joiner竞争。 |
+| 6 metadata保留、身份变化禁入与旧任务排空、跨代/迟到/秘密/native | `test_inventory_sessions.py:26/:61/:86/:110/:133` 8身份字段、metadata、删重加及代际回收；`test_inventory_integration.py:26/:133/:232` Windows原生替换+双隔离SSH、冻结清理归属、拒旧恢复；`test_inventory_reload.py:274/:293` 三审计目的地秘密并集及发布barrier；既有原生监视/TOFU回归。 |
+| 7 业务HTTP200完整信封、部分结果、过滤/TOFU/审计、force可返回 | `test_session_http.py:43/:187/:229/:254` 原始HTTP错误矩阵/真实SSH失败/handler-DTO-序列化兜底/部分输出；`test_session_lifecycle.py:97/:187/:223` started回滚零副作用、finished保真warning及后续门禁；`test_commands.py` 真实有界输出/退出/过滤回归；HTTP安全及协议错误保持既有测试。 |
+| 8 严格新配置、拒旧迁移、文档样例、同期核心测试 | `test_public_models.py:107`；`test_config_input.py:337/:355` 四退役字段/新旧并存/严格默认；`test_cli.py:415` 安全迁移；`test_examples.py:12/:37` 配置样例及只读SDK；README与compatibility已更新实际验证层级。 |
+
+- 所有测试位置以实施报告记录时为准；新增修复可能移动行号，测试名保持可定位。
+- 三协议窗口检查A最多一次exec、确认前停止零exec；B在途及后续均使用同一transport。未收敛时明确closing并保额，放开屏障后opener/channel/process/readers/worker/terminal收敛。
+- 不将隔离协议证据解释为真实远端shell、Linux本地原生能力或Pi-Desktop实测；安装产物smoke按TASK-013交付。
+
+## 2026-11-13 — 独立审查与一次定向补齐
+
+- 执行者：code-reviewer-gccode-61sol-xhigh，唯一一次独立只读审查。
+- 未发现可静态证明的严重生产代码缺陷；无次要问题或风格建议。
+- 发现1项必要验收证据缺口：现有真实断线测试仅空闲ID，迁移中删除旧在途命令真实断线场景，导致验收4/设计M10的在途断线结算缺少直接证据。
+- 决策：定向补回显式ID场景，同physical的A/B在途后由真实SSH服务端断线，检查两命令结果、finished恰一次、旧ID失效、不换绑/不重放、显式connect新physical以及旧资源/容量归零。若测试暴露具体缺陷同步最小修复。
+- 不再次启动广泛审查，补齐后由test-runner做针对性与全量验收验证。
+
+## 2026-11-13 — 审查问题定向补齐完成
+
+- 执行者：原核心fixer续接，唯一修改 `tests/test_session_protocol.py`，没有生产代码变动或新增skip。
+- 新增 `test_real_disconnect_stops_both_inflight_IDs_and_releases_old_physical`（:219），真实SSH服务端断开A/B共用transport，两命令均在途且客户端已读stdout/stderr前缀。
+- 严格验证两结果/cancel_reason为EXECUTION_FAILED、部分输出保真、无伪造退出码，finished尝试各一次且started/finished各一条；旧ID拒绝，不隐式connect或换绑。
+- 旧finished/finalizers仍在收尾时显式connect新physical成功；旧opener/channel/process/readers/worker/resources/finalizer/ID/reservation/物理额度全部释放，新对象不受旧清理影响；最终关闭新ID后容量归零。
+- 服务端精确exec序列 A-inflight、B-inflight、explicit-new各一次，物理连接仅2条，证明不重放。
+- 单独新测试：1 passed，0.16秒；protocol + session_lifecycle + lifecycle：85 passed，6.24秒；对应diffcheck通过。没有发现需要修改生产代码的缺陷。
+- 日志：session scratch `TASK-012-M10-inflight-disconnect.log`、`TASK-012-M10-protocol-lifecycle.log`。
+- 审查报告的唯一必要证据缺口已补齐，无剩余阻塞问题。按本次一次独立审查约定，不再启动广泛复审；进入最终验收复跑。

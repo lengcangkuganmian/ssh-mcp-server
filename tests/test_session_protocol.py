@@ -214,3 +214,160 @@ def test_real_last_ID_deleted_but_physical_wait_closed_keeps_capacity(ssh_servic
                     release.set()
                     await asyncio.gather(closing, return_exceptions=True)
     asyncio.run(scenario())
+
+
+def test_real_disconnect_stops_both_inflight_IDs_and_releases_old_physical(ssh_service, load):
+    """A server-side transport loss stops both workers without replay or rebinding."""
+    async def scenario():
+        commands = ('A-inflight', 'B-inflight')
+        prefixes = {command: (f'{command}-stdout-中文', f'{command}-stderr')
+                    for command in commands}
+        entered = {command: asyncio.Event() for command in commands}
+        finish_entered, finish_release = asyncio.Event(), asyncio.Event()
+        seen, handlers, finish_attempts = [], [], []
+
+        async def process(proc):
+            handlers.append(asyncio.current_task())
+            seen.append(proc.command)
+            assert await proc.stdin.read() == ''
+            if proc.command in prefixes:
+                stdout, stderr = prefixes[proc.command]
+                proc.stdout.write(stdout)
+                proc.stderr.write(stderr)
+                entered[proc.command].set()
+                await proc.wait_closed()
+            else:
+                assert proc.command == 'explicit-new'
+                proc.stdout.write('new-physical-ok')
+                proc.exit(0)
+
+        class CompletionBarrierSink(Sink):
+            async def append(self, record):
+                if (record.tool == 'execute_command' and record.event == 'finished'
+                        and record.inputs.get('command') in commands):
+                    finish_attempts.append(record)
+                    if len(finish_attempts) == 2:
+                        finish_entered.set()
+                    await finish_release.wait()
+                await super().append(record)
+
+        async with ssh_service(process_factory=process) as server:
+            snapshot = configuration(load, server.port)
+            snapshot = replace(snapshot, limits=replace(snapshot.limits,
+                command_timeout_s=10, shutdown_grace_s=0.1,
+                max_sessions_per_connection=2, max_connections_per_node=2))
+            async with manager_for(snapshot) as (manager, _):
+                sink = CompletionBarrierSink()
+                runner = OperationRunner(sink, sessions=manager)
+                adapter = McpAdapter(snapshot, Catalog(snapshot.nodes), runner)
+                ids = [(await tool(adapter, 'connect_node', {'name': 'node'}))['data']['session_id']
+                       for _ in commands]
+                logicals = [manager._sessions[sid] for sid in ids]
+                physical = logicals[0].physical
+                assert logicals[1].physical is physical and len(server.connections) == 1
+                requests = [asyncio.create_task(tool(adapter, 'execute_command', {
+                    'session_id': sid, 'command': command})) for sid, command in zip(ids, commands)]
+                try:
+                    async with asyncio.timeout(2):
+                        await asyncio.gather(*(event.wait() for event in entered.values()))
+                        operations = [logical.operation for logical in logicals]
+                        while any(tuple(''.join(parts) for parts in operation.state.parts)
+                                  != prefixes[command]
+                                  for operation, command in zip(operations, commands)):
+                            await asyncio.sleep(0)
+                    assert all(logical.state == 'BUSY' for logical in logicals)
+                    assert all(not operation.result.done() and operation.attempt.accepted
+                               for operation in operations)
+                    assert all(not request.done() for request in requests)
+                    old_server = server.connections[0]
+                    old_server.abort()  # Real fixture-owned SSH transport loss, no manager callback.
+                    async with asyncio.timeout(2):
+                        await old_server.wait_closed()
+                        await finish_entered.wait()
+                    for operation, command in zip(operations, commands):
+                        outcome = operation.result.result()
+                        assert outcome.error_code == 'EXECUTION_FAILED'
+                        assert operation.cancel_reason == 'EXECUTION_FAILED'
+                        assert (outcome.data.stdout, outcome.data.stderr) == prefixes[command]
+                        assert outcome.data.exit_code is None
+                        assert not outcome.data.timed_out and not outcome.data.output_limited
+                        assert outcome.data.remote_process_may_continue
+                        assert not operation.terminal.done()
+                    assert all(logical.state == 'CLOSING' for logical in logicals)
+                    assert physical in manager._pools['node'].physicals
+                    invariants(manager)
+
+                    for sid in ids:
+                        rejected = await tool(adapter, 'execute_command', {
+                            'session_id': sid, 'command': 'must-not-replay'})
+                        assert rejected['error']['code'] == 'SESSION_UNAVAILABLE'
+                        assert (await tool(adapter, 'close_session', {
+                            'session_id': sid, 'force': True}))['error']['code'] == 'SESSION_UNAVAILABLE'
+                    assert len(server.connections) == 1 and seen == list(commands)
+
+                    # Reconnect explicitly while old finished/finalizers still own A/B.
+                    fresh_id = (await tool(adapter, 'connect_node', {'name': 'node'}))['data']['session_id']
+                    fresh = manager._sessions[fresh_id]
+                    assert fresh.physical is not physical and fresh.physical.healthy()
+                    assert fresh.physical.revision is physical.revision
+                    assert len(manager._pools['node'].physicals) == 2
+                    assert len(server.connections) == 2
+                    result = await tool(adapter, 'execute_command', {
+                        'session_id': fresh_id, 'command': 'explicit-new'})
+                    assert result['ok'] and result['data']['stdout'] == 'new-physical-ok'
+
+                    finish_release.set()
+                    async with asyncio.timeout(2):
+                        results = await asyncio.gather(*requests)
+                        await asyncio.gather(*(asyncio.shield(operation.terminal)
+                                               for operation in operations))
+                        await asyncio.gather(*handlers)
+                        await settle_manager(manager)
+                        await physical.transport.wait_closed()
+                    for request, operation, command, result in zip(requests, operations, commands, results):
+                        assert not request.cancelled() and result['operation_id'] == operation.context.operation_id
+                        assert result['error']['code'] == 'EXECUTION_FAILED' and not result['audit_warning']
+                        assert (result['data']['stdout'], result['data']['stderr']) == prefixes[command]
+                        records = [record for record in sink.records
+                                   if record.operation_id == result['operation_id']]
+                        assert [record.event for record in records] == ['started', 'finished']
+                        attempts = [record for record in finish_attempts
+                                    if record.operation_id == result['operation_id']]
+                        assert len(attempts) == 1 and attempts[0] is records[1]
+                        assert records[1].error_code == 'EXECUTION_FAILED'
+                        assert records[1].success is False and records[1].partial is True
+                        assert operation.finished and operation.context.terminal
+                        assert operation.worker.done() and operation.resources.done()
+                        assert operation.finalizer.done() and operation.attempt.opener.done()
+                        assert operation.attempt.settled.done() and operation.attempt.channel_lost
+                        assert len(operation.readers) == 2 and all(reader.done() for reader in operation.readers)
+                        async with asyncio.timeout(2):
+                            await operation.attempt.channel.wait_closed()
+                            await operation.attempt.process.wait_closed()
+                    assert physical.flight.task.done() and physical.close_task.done()
+                    assert not physical.ids and not physical.reservations
+                    assert physical.transport.connection.is_closed()
+                    assert all(logical.operation is None and logical.close_task.done()
+                               for logical in logicals)
+                    assert all(sid not in manager._sessions for sid in ids)
+                    assert manager._sessions == {fresh_id: fresh}
+                    assert manager._pools['node'].physicals == [fresh.physical]
+                    assert not fresh.physical.reservations and fresh.state == 'IDLE'
+                    assert not runner._active and manager._tasks == {manager._reaper}
+                    assert fresh.physical.healthy() and not server.connections[1].is_closed()
+                    assert seen == ['A-inflight', 'B-inflight', 'explicit-new']
+                    invariants(manager)
+                    assert (await tool(adapter, 'close_session', {'session_id': fresh_id}))['ok']
+                    await settle_manager(manager)
+                    assert not manager._sessions and not manager._pools['node'].physicals
+                finally:
+                    finish_release.set()
+                    for connection in server.connections:
+                        connection.abort()
+                    for request in requests:
+                        if not request.done():
+                            request.cancel()
+                    await asyncio.wait_for(asyncio.gather(*requests, return_exceptions=True), 3)
+                    if handlers:
+                        await asyncio.wait_for(asyncio.gather(*handlers, return_exceptions=True), 3)
+    asyncio.run(scenario())

@@ -1,6 +1,6 @@
 # ssh-mcp-server 0.1.0
 
-面向 AI Agent 的 SSH MCP 网关，通过无状态 Streamable HTTP JSON 提供四个工具：`list_nodes`、`connect_node`、`execute_command` 和 `close_session`。使用流程为 **list_nodes → connect_node(name) → 保存 session_id → execute_command(session_id, command) → close_session(session_id, force=false)**。版本仍为 0.1.0，要求 Python >= 3.14 和 [uv](https://docs.astral.sh/uv/)。本文描述 TASK-012 最终接口；本轮运行验证尚未完成，历史 Windows 本地隔离测试不能证明新生命周期、真实 Pi-Desktop、远端或 Linux 已验证，证据范围见 [兼容性记录](docs/compatibility.md)。
+面向 AI Agent 的 SSH MCP 网关，通过无状态 Streamable HTTP JSON 提供四个工具：`list_nodes`、`connect_node`、`execute_command` 和 `close_session`。使用流程为 **list_nodes → connect_node(name) → 保存 session_id → execute_command(session_id, command) → close_session(session_id, force=false)**。版本仍为 0.1.0，要求 Python >= 3.14 和 [uv](https://docs.astral.sh/uv/)。本文描述 TASK-012 最终接口；运行验证的证据范围见 [兼容性记录](docs/compatibility.md)。
 
 ## 快速开始
 
@@ -146,7 +146,7 @@ legacy 热重载候选也按键存在性检测这四项，拒绝时保留最后�
 
 **兼容迁移（停服进行一次）：**备份旧 JSON；只将 `groups` 移到 `config.inventory.json`，在原文件添加 `"inventory_file":"./config.inventory.json"` 并删除 groups，然后重启。inventory 移目录时重写相对私钥路径，保持目标不变；state/logging 仍留 service。**不要为迁移复制、移动、删除 known_hosts 或其锁。** 旧单文件结构仍可使用，但也必须删除上述退役 limits 键；无自动迁移器。
 
-**平台验证边界：**历史已记录的原生监视证据来自 Windows 本地 NTFS；TASK-012 接入新会话后的原生事件回归尚待验证。Linux inotify/核心尚无真实 Linux runner 证据，Linux 运维保证仅为修改后重启生效，不宣称双平台自动热重载已满足。实现存在不等于可靠性已验证；原生权限、网络文件系统、真实内核 overflow 等未测项见 [兼容性记录](docs/compatibility.md)。
+**平台验证边界：**TASK-012 接入新会话后的 Windows 本地 NTFS 原生替换、身份/metadata 更新及原生监视资源回归已随独立全量通过。Linux inotify/核心尚无真实 Linux runner 证据，Linux 运维保证仅为修改后重启生效，不宣称双平台自动热重载已满足。实现存在不等于可靠性已验证；原生权限、网络文件系统、真实内核 overflow 等未测项见 [兼容性记录](docs/compatibility.md)。
 
 ## 接入 MCP
 
@@ -306,7 +306,7 @@ both 不提供跨介质原子提交：文件可能已有完整行而控制台没
 - 操作审计默认写入轮转 JSONL `runtime/operations.jsonl`。完成审计失败会设置 `audit_warning` 并熔断新工具调用；修复日志存储后重启，不自动重放操作。命令输出可能包含敏感信息；命令过滤是管理策略，不是安全沙箱。超时或关闭连接不保证远端进程已终止。
 - `.gitignore` 已覆盖 `.env`、`config.json`、`runtime/`、`secrets/` 等本地文件，但不会移除已跟踪的秘密；自定义路径需自行保护。
 
-本轮 TASK-012 尚待 runner 完成模块、真实 loopback HTTP、隔离 SSH 协议及 Windows 原生事件回归。历史自动测试使用的隔离 SSH 服务不代表 Linux 或 Windows 真实目标；真实目标默认 shell、独立 cd/env、编码与认证，Pi-Desktop 实际接入和 Linux 真机均待验证，详见 [兼容性记录](docs/compatibility.md)。
+本轮 TASK-012 核心实现 `2d793c4` 已在 Windows 经独立全量复验：1241 passed、0 failed、7 skipped（Linux/POSIX 专属），53.83 秒，覆盖模块、真实 loopback HTTP、隔离 SSH 协议及 Windows 原生事件；0.1.0 wheel/sdist 已构建，TASK-013 隔离安装产物 smoke 尚未执行。自动测试使用的隔离 SSH 服务不代表 Linux 或 Windows 真实目标；真实目标默认 shell、独立 cd/env、编码与认证，Pi-Desktop 实际接入和 Linux 真机均待验证，详见 [兼容性记录](docs/compatibility.md)。
 
 ## 测试与构建
 

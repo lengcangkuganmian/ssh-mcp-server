@@ -194,7 +194,9 @@ git diff --check
 
 ## TASK-012 四工具契约更新与待验证范围（2026-11-13）
 
-本条记录对应 `task/TASK-012` 未提交实施工作区的公开文档与样例更新。**本轮验证尚未完成**；此处不声明测试通过数、构建/安装成功、资源无泄漏或真实客户端/目标兼容。后续 runner 应补充实际 commit/工作区状态、环境、命令、退出码、通过/失败/跳过、日志/JUnit 位置及资源断言，不能沿用 TASK-011 或更早结果作为本轮证据。
+本条记录更新 `task/TASK-012` 核心实现提交 `2d793c4` 的本轮实测范围。独立测试代理在 Windows、Python 3.14.8、uv 0.13.0 下执行 `uv run --locked python -m pytest`，退出 0：**1241 passed、0 failed、7 skipped，53.83 秒**（共 1248 项）；验证前后代码无变化。`uv build` 成功生成 0.1.0 wheel/sdist，`git diff --check` 通过；构建成功不代表产物已安装运行，也不表示发布新版本。实施自身最终自测为 1241 passed、7 skipped，51.99 秒，与独立复验分别记录。
+
+本会话证据根为 `C:\Users\charleskang\.pi-desktop\scratch\81d947f6-8586-456e-9f7a-ed6a0275a17d`：独立全量日志 `TASK-012-independent-pytest.log`，实施报告 `TASK-012-implementation-report.md`，实施最终日志 `TASK-012-final-complete-pytest.log` / `TASK-012-final-complete-build.log`。7 项 skip 均为 Linux/POSIX 专属：两个 Linux PTY、POSIX 配置路径、Linux 原生事件、Linux 原生取消/资源、Linux 原生控制器/重建、POSIX flock/权限；没有将这些跳过项计为通过。
 
 契约已更新为 `list_nodes → connect_node(name) → 保存 session_id → execute_command(session_id, command) → close_session(session_id, force=false)`。公开 schema 严格禁止额外字段/连接覆盖，execute/close 缺 ID 为业务 `SESSION_ID_REQUIRED`，旧 name-command 入口停止支持。session_id 是固定归属物理 SSH 连接的随机句柄，不是身份隔离、Mcp-Session-Id 或持续 shell；每命令独立 exec、目标默认 shell、无 PTY、stdin EOF，不保留 cd/env。默认每连接 10 ID、每 name 跨 revision 5 连接，包含分配/建连预留、旧代和 closing；健康优先复用、无容量立即失败，50 只是可配置默认值乘积。
 
@@ -202,16 +204,17 @@ git diff --check
 
 配置样例采用 `connect_timeout_s=15`、`command_timeout_s=60`、`max_output_bytes=1048576`、`shutdown_grace_s=5`、`max_sessions_per_connection=10`、`max_connections_per_node=5`、`session_idle_timeout_s=1800`、`ssh_keepalive_interval_s=15`。`transfer_timeout_s`、`idle_connection_s`、`max_concurrent_operations`、`max_operations_per_node` 出现即拒启动，legacy 候选同检，不自动映射。默认 HTTP 示例只展示工具并发现节点，不自动选择首节点连接/执行，不读取真实 .env。
 
-| 证据层级 | TASK-012 本轮状态与待验证范围 |
+| 证据层级 | TASK-012 本轮实测与待验证范围 |
 | --- | --- |
-| 替身/模块与确定性竞态 | 待 runner：四 DTO/schema、严格默认/拒旧、ID 参数顺序、10×5 及改配容量、预留/跨 revision/closing 计数、单 ID BUSY、超过旧 4/16 的不同 ID 并发、假时钟 idle、回滚、审计与迟到 finalizer；不能用替身代替真实协议窗口。 |
-| 真实 loopback HTTP / 官方 MCP SDK | 待 runner：实际 app/uvicorn/TCP 下恰四工具、完整四工具流程、两次 connect 新 ID、跨 HTTP/SDK 客户端复用旧 ID、无 Mcp-Session-Id、原始合法 tools/call 全业务失败 HTTP200/双表示/完整信封、标准 HTTP/协议错误、并发 execute/force 和 B 隔离；不是纯 ASGI 替身。 |
-| 隔离 SSH 协议 fixture | 待 runner：channel-open 确认前、exec 确认前、exec 接受但迟到返回三个窗口，分别覆盖 force/期限/请求取消；确认前取消后零 exec、其他窗口不重放、同 transport 的 B 在途/后续成功、关闭预算/closing 占位及迟到收敛；认证/TOFU、真实 keepalive/断线与 idle 独立、原串/no PTY/EOF。fixture 不证明真实目标 shell 的 cd/env 行为。 |
-| 实际 Windows 原生目录事件 | 待 runner：接入 ID 后 ReadDirectoryChangesW 的实际 replace/metadata 保 ID/idle、身份变化旧目标排空、拒旧恢复、跨代容量及句柄/取消/重建回归；历史 TASK-010/011 NTFS 证据保留，但不替代本轮事件驱动链路，注入 overflow 不称实际内核 overflow。 |
-| 真实 Linux 环境 / inotify / PIPE/PTY | 未提供本轮真实环境，待验证核心、原生事件/取消/资源/恢复及终端；Windows 替身不证明 Linux。继续仅承诺修改后重启生效，不宣称双平台自动监视已验证。 |
-| 真实 Linux SSH 目标 | 未提供授权目标，待核验默认 shell、多行/中文/encoding、独立 cd/env、无 PTY、stdin EOF、认证/TOFU、MaxSessions、keepalive/断线和远端取消边界。 |
-| 真实 Windows SSH 目标 | 未提供授权目标，待核验实际 OpenSSH/默认 shell/版本、命令语法和 encoding、独立 cd/env、无 PTY、stdin EOF、认证/TOFU、通道限制及取消边界，不能由隔离 AsyncSSH fixture 推断。 |
+| 替身/模块与确定性竞态 | 已随独立全量通过：四 DTO/schema 与默认/拒旧（`tests/test_public_models.py:107`、`tests/test_config_input.py:337`、`:355`）；10×5 / 改配 2×3 容量（`tests/test_sessions.py:163`）；60 个并发 connect 在认证屏障前保留 50 个预留、10 个立即拒绝（`:387`）；18 个不同 ID 的 worker 全部进入屏障才释放、同 ID BUSY、normal close 不取消（`tests/test_session_lifecycle.py:66`）。假时钟独立 idle/精确到期/最后连接 closing 占位（`tests/test_sessions.py:312`）、finished 审计暂停 idle（`tests/test_session_lifecycle.py:154`）、顽固 reader 保额与 B 推进（`:256`）均为模块替身证据，不冒充真实协议窗口。 |
+| 真实 loopback HTTP / 官方 MCP SDK | 已通过实际 HTTP/SDK 四工具流程、两次 connect 返回不同 ID、换 HTTP/SDK 客户端继续使用原 ID、无 Mcp-Session-Id（`tests/test_session_http.py:96`）。原始合法 tools/call 的缺/错 ID、旧入口、额外字段、容量及非零退出保留 HTTP200/双表示/完整信封（`:43`）；三窗口 force 与 B 隔离（`:128`）、已读前缀与取消信封（`:254`）、超时/输出上限/过滤/认证/TOFU 失败（`:187`）通过。handler/DTO/序列化错误兜底为明确故障注入（`:229`）；既有 HTTP 安全与畸形协议测试随全量通过，不将业务 HTTP200 推广为安全/协议错误的状态码。 |
+| 隔离 SSH 协议 fixture | `tests/test_session_protocol.py:24` 实测三个窗口（channel-open 确认前、exec 确认前、exec 已接受但迟到返回）× force/timeout/request 共 **9 个参数化用例**。fixture 持有真实 SSH 确认屏障：channel 确认前停止后零 exec，其他窗口至多一次、无自动重放；同一原 transport 的 B 在途与后续命令成功，迟到 opener/channel/process/readers/worker 结算，未确认终态保留 closing/额度。`:184` 另以真实连接的 wait_closed 屏障验证最后 ID 删除后物理额度继续占用；`:154` 在实际静默 SSH fixture 观察 keepalive 报文、不续 ID idle，并实际断线验证拒绝；`:130` 验证原串、no PTY、stdin EOF、双流和独立 exec channel。fixture 确认/回包观察使用测试专属 hooks，不证明外部 Linux/Windows shell 的 cd/env 或远端进程死亡。 |
+| 实际 Windows 原生目录事件 | 已通过本轮实际文件原生替换与双隔离 SSH 目标链路：`tests/test_inventory_integration.py:26` 的 split/legacy 下，身份变化拒绝旧 ID 新操作，旧 BUSY 命令仍在 A 排空，新 connect/命令到 B；`:133` 保留旧 cleanup 归属；`:232` 用实际原生 replace 验证拒旧恢复及 metadata 保 ID/physical/trust。metadata 保 idle、跨 revision/closing 容量和迟到 finalizer 另由模块测试 `tests/test_inventory_sessions.py:61`、`:86`、`:110` 证明。Windows ReadDirectoryChangesW、父目录重建及真实子进程取消/资源回归随全量通过（`tests/test_inventory_watch_native.py:187`、`:234`，`tests/test_inventory_watcher.py:242`）；注入 overflow 不称实际内核 overflow。 |
+| 审计 PIPE 基线回归 | 已查明既有 PIPE EOF 是夹具 reader 向队列发布后尚未退出、父线程误判并 kill helper 的竞态，发生在 25 秒 watchdog 之前，非 watchdog 超时。`tests/test_audit_console_process.py:207` 有限 join 后才判断阻塞；`:395` 确定性回归保持 reader 发布后未退出，断言不误杀 helper。真实长行 PIPE console/both 与该回归随最终全量通过；未修改历史 TASK-010 的当时记录或削弱产品审计保证。 |
+| 真实 Linux 环境 / inotify / PIPE/PTY | 未提供本轮真实环境，待验证核心、原生事件/取消/资源/恢复及终端；7 项平台 skip 不提供 Linux 实测证据，Windows 替身不证明 Linux。继续仅承诺修改后重启生效，不宣称双平台自动监视已验证。 |
+| 真实 Linux SSH 目标 | 未提供授权外部目标，待核验默认 shell、多行/中文/encoding、独立 cd/env、无 PTY、stdin EOF、认证/TOFU、MaxSessions、keepalive/断线和远端取消边界；隔离 SSH 协议测试不替代实机。 |
+| 真实 Windows SSH 目标 | 未提供授权外部目标，待核验实际 OpenSSH/默认 shell/版本、命令语法和 encoding、独立 cd/env、无 PTY、stdin EOF、认证/TOFU、通道限制及取消边界，不能由隔离 AsyncSSH fixture 推断。 |
 | Pi-Desktop 实际客户端 | 未提供版本及实际接入证据，待核验初始化/四工具 schema、手动选 name、保存/跨请求使用 ID、错误/部分结果展示、normal/force close、HTTP 重连及禁自动重放；不保证第三方客户端会发送 schema 不完整的请求。 |
-| 全量与产物 | 待 runner：TASK-012 同期模块、真实 HTTP、隔离 SSH、原生事件及适用全量回归/构建。TASK-013 另补组合故障与 wheel/sdist 隔离安装证据，不能用后续任务推迟本轮核心证据。 |
+| 全量与产物 | 本轮模块、真实 loopback HTTP、隔离 SSH 协议、Windows 原生事件及适用全量已获独立复验：1241 passed、0 failed、7 skipped，53.83 秒；0.1.0 wheel/sdist 构建与 diff 检查通过。**TASK-013 的 wheel/sdist 隔离安装产物 smoke 尚未执行**，后续组合故障与产物运行证据另补；本轮构建不构成安装运行验证。 |
 
 当前受控试用顺序：管理员先修改退役配置并使用授权测试节点启动；客户端初始化后检查恰四工具和每请求 Bearer，list_nodes 后明确选择 name，connect 成功保存 ID，显式执行已授权的默认 shell 无害命令，检查完整信封/双流/退出码，最后 normal close 并检查 closed=true；BUSY 或关闭失败按 README 处理。force、idle/断线、换钥和身份 reload 使用专用受控环境，记录预期、实际及限制，不运行上文历史文件传输步骤。任何实测记录均不提交 endpoint、账号、凭据、原始 ID 或敏感输出。

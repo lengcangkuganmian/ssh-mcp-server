@@ -78,3 +78,11 @@
 - 未测：Pi-Desktop实际接入、外部Linux/Windows SSH目标、Linux真机、真实ACL/kernel overflow/网络共享/宿主强杀/永久内核IO。隔离安装smoke未执行（脚本已同步且合成契约通过），不构成本任务阻塞，不冒充TASK-012/013完成。
 - 最终证据根：C:\Users\charleskang\.pi-desktop\scratch\11cb99ff-4809-4885-ae7d-060607e5286c；task011-acceptance-report.json、task011-acceptance.xml、task011-acceptance-commands.result.json、各命令日志、节点表与归档成员表。
 - 无实施阻塞。状态保持待验收，分支task/TASK-011；提交feat: TASK-011 completed and verified。等待用户确认后才合并master/删除任务分支/标记已完成；本轮不推送、不发布、不升级版本。
+
+## 2026-11-13 13:32 +08:00 — 用户确认验收并合并
+
+- 用户明确指令：合并。合并前工作区干净，任务分支HEAD为已验收提交34e948a。
+- 切换实际主分支master，执行git merge --no-ff task/TASK-011；无冲突，合并提交c9ff7c4（父提交a259e59、34e948a）。
+- 已核对合并提交文件树与任务分支完全一致，34e948a为master祖先；未修改业务代码，不重复运行测试，保留上一节最终1173 passed/7平台skip证据与未测边界。
+- 使用git branch -d安全删除task/TASK-011；TASKS.md状态改为已完成，更新时间2026-11-13（同日无需改变日期值）。
+- 本次只更新任务状态与本历史，不推送远程、不打标签、不发布、不升级版本。

@@ -46,3 +46,11 @@
 - 独立核对混合断言迁移与fixture网络限制，未见通用覆盖丢失；pyproject/uv.lock、inventory/reload/inventory_watch与master不变。
 - 七跳过为Linux PTY两项、POSIX配置路径、Linux原生事件/资源/controller三项、POSIX flock一项。Pi/外部远端/Linux真机、真实ACL/kernel overflow/网络共享等未测；安装smoke未执行，非本任务必需，不冒充证据。
 - 证据：scratch/task011-independent.xml、task011-independent-*.log/json/diff及成员表。下一步提交实施，状态审查中，进行一次只读审查。
+
+## 2026-11-13 — 一次代码审查通过
+
+- 审查者：code-reviewer-gccode-61sol-xhigh；只读审查82259bd相对master a259e59的完整业务/测试/文档diff和实际调用链。
+- 结论：关键问题0、次要问题0、可选建议0；无需修复，不开启重复广泛审查。
+- 核对：stateless与进程生命周期分离；真实SDK/TCP证据；unknown退役名不能入业务；迁移字段存在性/解析顺序/安全消息；混合命令/TOFU/三端审计/旧代/exec窗口覆盖保留；原生事件非纯轮询；文档/样例/产物契约两工具中间版准确。
+- 审查为静态证据，不冒充测试执行；Pi/远端/Linux及未执行安装smoke的边界保留，不把TASK-012内容当本任务缺陷。
+- 下一步：提交审查阶段，进入待验收；test-runner重新运行当前分支的全量/锁检查/构建/新归档检查，主agent仅整理最终证据。

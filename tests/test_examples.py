@@ -2,7 +2,9 @@
 import ast
 import json
 import shutil
-
+import re
+import textwrap
+from dataclasses import asdict
 import pytest
 
 from conftest import FAKE_PASSPHRASE, ROOT
@@ -12,7 +14,14 @@ from ssh_mcp_server.app import prepare
 def test_example_config_inheritance(tmp_path, keys):
     config = tmp_path / "config.example.json"
     shutil.copyfile(ROOT / "config.example.json", config)
-    assert 'transfer_timeout_s' not in json.loads(config.read_text(encoding='utf-8'))['limits']
+    limits = {'connect_timeout_s': 15, 'command_timeout_s': 60,
+              'max_output_bytes': 1048576, 'shutdown_grace_s': 5,
+              'max_sessions_per_connection': 10, 'max_connections_per_node': 5,
+              'session_idle_timeout_s': 1800, 'ssh_keepalive_interval_s': 15}
+    raw_service = json.loads(config.read_text(encoding='utf-8'))
+    assert raw_service['limits'] == limits
+    retired = {'transfer_timeout_s', 'idle_connection_s', 'max_concurrent_operations', 'max_operations_per_node'}
+    assert not retired & raw_service['limits'].keys()
     shutil.copyfile(ROOT / "config.inventory.example.json", tmp_path / "config.inventory.json")
     key_dir = tmp_path / "secrets"
     key_dir.mkdir()
@@ -21,6 +30,20 @@ def test_example_config_inheritance(tmp_path, keys):
     env.write_text("SSH_MCP_BEARER_TOKEN=TEST_TOKEN\nEXAMPLE_NODE_PASSWORD=TEST_PASSWORD\n"
                    f"EXAMPLE_KEY_PASSPHRASE={FAKE_PASSPHRASE}\n", encoding="utf-8")
     snapshot = prepare(config, env, env_file_explicit=True, environ={})
+    assert asdict(snapshot.limits) == limits
+    # Every retired key is rejected by the real loader, not merely absent in the sample.
+    from ssh_mcp_server.errors import StartupError
+    for field in retired:
+        raw_service['limits'][field] = None
+        config.write_text(json.dumps(raw_service), encoding='utf-8')
+        with pytest.raises(StartupError) as failure:
+            prepare(config, env, env_file_explicit=True, environ={})
+        assert failure.value.code == 'CONFIG_FIELD_REMOVED'
+        del raw_service['limits'][field]
+    config.write_text(json.dumps(raw_service), encoding='utf-8')
+    raw_service.pop('limits')
+    config.write_text(json.dumps(raw_service), encoding='utf-8')
+    assert asdict(prepare(config, env, env_file_explicit=True, environ={}).limits) == limits
     key, password, windows = snapshot.nodes
     assert key.tags == ("example", "linux") and key.private_key is not None
     assert password.tags == () and password.private_key is None and password.passphrase is None
@@ -28,6 +51,11 @@ def test_example_config_inheritance(tmp_path, keys):
     assert (snapshot.limits.max_sessions_per_connection, snapshot.limits.max_connections_per_node,
             snapshot.limits.session_idle_timeout_s, snapshot.limits.ssh_keepalive_interval_s) == (10, 5, 1800, 15)
     assert windows.group == "example-windows" and windows.private_key is None
+    assert key.host == 'linux.example.invalid' and password.host == 'password.example.invalid'
+    assert key.private_key_bytes and key.passphrase == FAKE_PASSPHRASE
+    assert key.description == 'REPLACE_ME_DESCRIPTION' and password.description == ''
+    assert key.encoding == password.encoding == 'utf-8' and windows.encoding == 'gbk'
+    assert windows.tags == () and windows.passphrase is None
     raw = json.loads((tmp_path / "config.inventory.json").read_text(encoding="utf-8"))
     assert raw["groups"][1]["defaults"]["password"]["value"].startswith("REPLACE_ME_")
     assert all(line.split("=", 1)[1].startswith("REPLACE_ME_") for line in
@@ -100,3 +128,94 @@ def test_example_client_real_http(http_service, monkeypatch, capsys, empty):
                              if "os_type" in node else {"name", "group", "tags", "description"})
     for secret in (FAKE_TOKEN, FAKE_PASSWORD, "example.invalid", "TEST_ONLY_USER"):
         assert secret not in captured.out + captured.err
+
+
+@pytest.mark.http_integration
+@pytest.mark.ssh_integration
+@pytest.mark.parametrize('fail_after_execute', [False, True], ids=['success', 'finally-close'])
+def test_readme_four_tool_snippet_real_http(http_service, ssh_service, fail_after_execute):
+    """Execute the shipped fenced block verbatim against inert SSH, never a shell."""
+    import asyncio
+    import hashlib
+    import uuid
+    import httpx
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+    from conftest import FAKE_PASSWORD, FAKE_TOKEN
+
+    blocks = re.findall(r'^```python\n(.*?)^```', (ROOT / 'README.md').read_text(encoding='utf-8'), re.M | re.S)
+    snippets = [block for block in blocks if '"connect_node"' in block]
+    assert len(snippets) == 1
+    compiled = compile('async def readme_example(session):\n' + textwrap.indent(snippets[0], '    '), '<README-four-tools>', 'exec')
+    namespace = {'print': lambda *_: None}
+    exec(compiled, namespace)
+    calls, commands = [], []
+
+    async def handler(process):
+        assert process.command == 'pwd' and process.get_terminal_type() is None and not process.env
+        assert await process.stdin.read() == ''
+        commands.append(process.command)
+        process.stdout.write('/TEST_ONLY_README\n')
+        process.exit(0)
+        await process.wait_closed()
+
+    async def scenario():
+        async with ssh_service(process_factory=handler) as ssh:
+            config = {'groups': [{'name': 'readme', 'nodes': [{'name': 'my-node', 'host': '127.0.0.1',
+                      'port': ssh.port, 'username': 'TEST_ONLY_USER', 'password': {'value': FAKE_PASSWORD}}]}],
+                      'filter': {'mode': 'whitelist', 'whitelist': ['pwd']}}
+            async with http_service(config=config) as runtime:
+                async with httpx.AsyncClient(headers={'Authorization': 'Bearer ' + FAKE_TOKEN}, trust_env=False) as client:
+                    async with streamable_http_client(runtime.url, http_client=client) as (read, write, get_id):
+                        async with ClientSession(read, write) as session:
+                            await session.initialize()
+                            class Observed:
+                                async def call_tool(self, name, arguments=None):
+                                    result = await session.call_tool(name, arguments)
+                                    payload = result.structuredContent
+                                    assert set(payload) == {'ok', 'operation_id', 'data', 'error', 'audit_warning'}
+                                    if json.loads(result.content[0].text) != payload:
+                                        raise AssertionError('README result representations differ')
+                                    assert result.isError is (not payload['ok'])
+                                    assert payload['ok'] is True and payload['error'] is None
+                                    assert payload['audit_warning'] is False
+                                    assert str(uuid.UUID(payload['operation_id'])) == payload['operation_id']
+                                    calls.append((name, arguments, payload['data']))
+                                    if name == 'execute_command':
+                                        assert payload['data']['stdout'] == '/TEST_ONLY_README\n'
+                                        assert payload['data']['exit_code'] == 0
+                                        if fail_after_execute:
+                                            raise RuntimeError('TEST_ONLY_CLIENT_FAILURE')
+                                    return result
+                            if fail_after_execute:
+                                with pytest.raises(RuntimeError, match='TEST_ONLY_CLIENT_FAILURE'):
+                                    await namespace['readme_example'](Observed())
+                            else:
+                                await namespace['readme_example'](Observed())
+                            assert get_id() is None
+                assert [call[0] for call in calls] == ['list_nodes', 'connect_node', 'execute_command', 'close_session']
+                session_id = calls[1][2]['session_id']
+                if (calls[2][1] != {'session_id': session_id, 'command': 'pwd'}
+                        or calls[3][1] != {'session_id': session_id, 'force': False}
+                        or calls[3][2] != {'session_id': session_id, 'closed': True}):
+                    raise AssertionError('README logical ID propagation/close contract')
+                manager = runtime.runner.sessions
+                counts = (len(manager._sessions), sum(len(pool.physicals) for pool in manager._pools.values()),
+                          len(runtime.runner._active), len(runtime.runner._admissions))
+                assert counts == (0, 0, 0, 0)
+                assert len(ssh.connections) == len(commands) == 1
+                await asyncio.wait_for(ssh.connections[0].wait_closed(), 5)
+                assert ssh.connections[0].is_closed()
+            owned_tasks = len(manager._tasks)
+            assert owned_tasks == 0
+            rows = [json.loads(line) for line in runtime.snapshot.logging.path.read_text(encoding='utf-8').splitlines()]
+            selected = [row for row in rows if row.get('tool')]
+            assert [row['tool'] for row in selected] == [name for name, _, _ in calls for _ in range(2)]
+            assert [row['event'] for row in selected] == ['started', 'finished'] * 4
+            reference = hashlib.sha256(session_id.encode()).hexdigest()
+            for index in range(0, len(selected), 2):
+                assert selected[index]['operation_id'] == selected[index + 1]['operation_id']
+            assert all(row['session_ref'] == reference for row in selected if row['tool'] in {'execute_command', 'close_session'})
+            if session_id in json.dumps(rows):
+                raise AssertionError('README audit contains a raw logical ID')
+    asyncio.run(scenario())

@@ -29,3 +29,18 @@
 - 全七条验收有新增/复用测试名、具体命令及分层兼容记录映射。原生事件禁周期兜底取证，未收敛 closing 保额与释放后归零分开验证。
 - 无必须用户确认的歧义或总体设计偏离，不涉及 UI，按设计需确认=否继续实施。
 - 实施按互不重叠文件拆分：核心组合故障 tests/cross_module_support.py、test_cross_module_faults.py、ssh_protocol_support.py 及条件性 src 最小修复；交付包 scripts/verify_artifacts.py、test_artifact_contract.py、test_examples.py、README.md、docs/compatibility.md。不改依赖/版本/历史。
+
+## 2026-11-13 — 实施与独立验证完成
+
+- 核心 fixer：新增 `tests/cross_module_support.py`、`tests/test_cross_module_faults.py`，扩展 `tests/ssh_protocol_support.py`；C1–C9共63个真实组合实例，原协议接口与9组合保留。未复现生产缺陷，src无修改。
+- 核心定向：新增+原协议76 passed；设计B回归170 passed；设计C回归361 passed、6既有平台skip；离线uv构建成功。未新增skip或删除有效旧断言。
+- 交付 fixer：更新 `scripts/verify_artifacts.py`、`tests/test_artifact_contract.py`、`tests/test_examples.py`、README.md、docs/compatibility.md；保持默认客户端只读及既有配置，保留历史兼容记录。
+- 交付定向：46 passed；两新venv分别安装输入wheel与输入sdist独立重建wheel，CLI/help/version、installed origin、四工具、实际SSH、审计与cleanup均通过。仅修验证器及新测试假设，没有改变产品语义。
+- 详细实施报告位于session scratch：`TASK-013-core-implementation-report.md`、`TASK-013-delivery-report.md`；两个fixer已停止写入。
+- 独立 test-runner 对统一稳定工作区执行一次全量：`uv run --locked --offline python -m pytest -ra`（附JUnit/basetemp），**1335 passed、0 failed、7 skipped，98.77秒**，共1342项。新增组合63/63、产物契约41/41、样例5/5包含在内。
+- `uv lock --check --offline`、全新scratch目录 `uv build --offline`、验证器双产物安装、`git diff --check`均退出0；安装26/26阶段通过，offline=true，每环境SSH/exec=1/1，sessions/physicals/reservations/owned_tasks=0/0/0/0，临时输入实际删除。
+- 受检HEAD为ace617c（实施未提交工作区）；前后100个tracked/非忽略新增文件路径与SHA256零差异。版本/锁/PROJECT_RULES/CHANGELOG/总体设计/已完成任务设计历史diff为空。
+- 独立wheel SHA256：`817f2188ea9bde1eb6094c360b3e1eca002ffcdbc9e0faf5211940ec73066dd6`；sdist：`46a7e739432c1dacc5e2619b40db08d3a0046200bb60536c3b3858d75d745f0f`；sdist rebuilt wheel与输入wheel相同。产物元数据0.1.0 / Python>=3.14，无退役传输运行模块。
+- 独立完整报告：scratch `TASK-013-independent-report.md`；安装结果：`TASK-013-independent-artifact-evidence/run-aa6a25fea64e437184e98ef961f11f08/result.json`；完整full/lock/build/artifacts/diff-check日志与JUnit同前缀。
+- 7项skip仍为既有Linux/POSIX：2项PTY、POSIX配置路径、Linux原生通知/取消资源/controller、POSIX flock/权限。真实Linux本机、外部Linux/Windows SSH目标及Pi-Desktop仍待验证，不冒充通过。
+- 下一阶段仅一次独立只读审查，聚焦跨模块证据、真实协议/原生来源、审计故障与资源归属、双环境安装隔离及安全失败报告；若有具体问题定向修复并复测，不重启广泛审查。

@@ -1,6 +1,6 @@
 # 兼容性与验证记录
 
-当前公开接口以文末 **TASK-012 四工具契约更新与待验证范围** 为准；历史各节中的“当前”“本次”仅指该节任务和执行时间。历史计数、产物和实测结论保留，不构成 TASK-012 新会话模型的验证证据；TASK-011 两工具及更早文件传输步骤已不再是当前操作说明。
+当前四工具契约沿用文末 **TASK-012 四工具契约更新与待验证范围**；最新独立交付工作包证据见 **TASK-013 安装产物与公开样例实施验证**。TASK-013 本节不是组合测试/全量或最终独立验收报告。历史各节中的“当前”“本次”仅指该节任务和执行时间，计数/产物/实测原样保留；TASK-011 两工具及更早文件传输步骤不再是当前操作说明。
 
 ## Windows 本地基线
 
@@ -221,3 +221,50 @@ git diff --check
 | 全量与产物 | 本轮模块、真实 loopback HTTP、隔离 SSH 协议、Windows 原生事件及适用全量已获最终独立验收（`4dc8df0`）：1242 passed、0 failed、7 skipped，55.15 秒；0.1.0 wheel/sdist 构建与 diff 检查通过，验收前后全部 96 个 tracked 文件 SHA-256 无变化。此前实现阶段的 1241 passed / 53.83 秒见本节历史记录。**TASK-013 的 wheel/sdist 隔离安装产物 smoke 尚未执行**，后续组合故障与产物运行证据另补；本轮构建不构成安装运行验证。 |
 
 当前受控试用顺序：管理员先修改退役配置并使用授权测试节点启动；客户端初始化后检查恰四工具和每请求 Bearer，list_nodes 后明确选择 name，connect 成功保存 ID，显式执行已授权的默认 shell 无害命令，检查完整信封/双流/退出码，最后 normal close 并检查 closed=true；BUSY 或关闭失败按 README 处理。force、idle/断线、换钥和身份 reload 使用专用受控环境，记录预期、实际及限制，不运行上文历史文件传输步骤。任何实测记录均不提交 endpoint、账号、凭据、原始 ID 或敏感输出。
+
+## TASK-013 安装产物与公开样例实施验证（2026-11-13）
+
+本节只记录**独立交付工作包的开发实跑**，不是 TASK-013 组合故障工作包或最终验收。受检 HEAD `ace617c8d3a4581050d8cda349f216013f92d956`，分支 `task/TASK-013`，`dirty=true`；安装验证受检 tracked 内容 SHA-256 为 `88f4091973649ea9c6750b4b5f56947230fb0a15492ea0a3b6cfb5738aae54b9`，锁 SHA-256 为 `5fcdc3bcade69e3dcc262a761a7b47b738c0c555633861729e863ab057269e8d`。该内容摘要取自安装前、追加本节前的工作区，不表示最终代码不再变化；实际运行产物由下表三份哈希精确绑定。Windows / CPython 3.14.8、uv 0.13.0、pytest 9.2.0，沿用 mcp 1.30.0 / AsyncSSH 2.24.1；版本仍 0.1.0，依赖/锁未修改，未访问外部 SSH 或读取实际 `.env`/凭据。
+
+证据根（下列路径均相对此根）为 `C:\Users\charleskang\.pi-desktop\scratch\011a84bf-a595-4f87-914a-418b53b1c5c7`：
+
+- 定向命令：`uv run --locked --offline python -m pytest tests/test_artifact_contract.py tests/test_examples.py -ra -p no:cacheprovider -o junit_family=xunit1 --junitxml <scratch>\TASK-013-delivery-targeted-3.xml --basetemp <scratch>\TASK-013-delivery-targeted-3`；退出 0，**46 passed、0 failed、0 skipped，1.82 秒**。日志 `TASK-013-delivery-targeted-3.log` / XML。不是 1242 项历史全量的重跑。
+- 公开文档与安全断言补齐后的最终定向复跑：同两文件、同参数，证据改为 `TASK-013-delivery-final.log` / `TASK-013-delivery-final.xml` 和独立 basetemp `TASK-013-delivery-final`；退出 0，**46 passed、0 failed、0 skipped，1.95 秒**。这仍是本工作包开发验证，不是全量/最终独立验收。
+- 实际构建：`uv build --offline --out-dir <scratch>\TASK-013-delivery-dist-76800e509274489c83b54c5ca7b4db57`，退出 0；日志 `TASK-013-delivery-build-11.log`。每次开发安装尝试均使用新的 scratch 构建目录，不拿历史 dist 作证。
+- 实际双安装：`uv run --locked --offline python scripts\verify_artifacts.py --offline --wheel <上述dist>\ssh_mcp_server-0.1.0-py3-none-any.whl --sdist <上述dist>\ssh_mcp_server-0.1.0.tar.gz --output-dir <scratch>\TASK-013-delivery-artifacts`，退出 0；2026-11-13 16:26:26–16:26:36 +08:00，**两环境均 passed**，无 timeout。结果为 `TASK-013-delivery-artifacts\run-bb6d341a336b49a5a86a53878b8ee294\result.json`，包含完整安全阶段命令/cwd/退出码/时间及相对日志。
+
+| 实际归档 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| 输入 wheel | 76762 | `3d86ab0b8b38251d35d1626c02abfac7a7bac7d4e8d38246e823deee24426cd0` |
+| 输入 sdist | 84337 | `509fb6fc7a7cfbe767f8c46516a6f2f4a1299ce047b4c539dbeb948ec474511a` |
+| 从该 sdist 独立重建 wheel | 76762 | `3d86ab0b8b38251d35d1626c02abfac7a7bac7d4e8d38246e823deee24426cd0` |
+
+三归档均通过安全成员、版本/Requires-Python、entrypoint 检查，包含 sessions/commands/ssh/inventory/reload/inventory_watch，且无 transfer/local_io 源码、pyc 或扩展模块。sdist 解包到本 run 的 `sdist-source\ssh_mcp_server-0.1.0`，重建命令 cwd 为该目录，不从仓库重建。runtime-only locked export 后，两新 venv 各自 sync + `--no-deps` 非 editable 安装；所有 uv 子命令明确 `--offline --no-config`，本次缓存足够，未静默联网。
+
+| 每环境实际证据 | 原 wheel：wheel-env | sdist-derived wheel：sdist-env |
+| --- | --- | --- |
+| 空 workdir 绝对 CLI help / 精确 version | true / `ssh-mcp-server 0.1.0` | true / `ssh-mcp-server 0.1.0` |
+| `-I` installed-origin | 本 run `wheel-env\Lib\site-packages\ssh_mcp_server\__init__.py`，distribution 同前缀，不在源码树 | 本 run `sdist-env\Lib\site-packages\ssh_mcp_server\__init__.py`，distribution 同前缀，不在源码树 |
+| four_tools / ssh_exec / audit / cleanup | 全部 true | 全部 true |
+| 实际 SSH 连接 / 固定 exec 次数 | 1 / 1 | 1 / 1 |
+| 最终 session / physical / reservation / owned-task | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+
+### 证据分层与不能外推的结论
+
+| 层级 | 本工作包实际证据或待验证状态 |
+| --- | --- |
+| 替身/确定性注入 | `test_artifact_helper_four_tool_sequence_and_strict_schema` AST 只执行纯 helper 函数：两工具、额外参数/旧 name-command、force 与双表示漂移均拒绝。`test_artifact_commands_keep_two_isolated_noneditable_environments` 在 Popen 边界用替身检查双 venv/workdir、sdist cwd、runtime-only/no-deps、绝对 CLI、-I、清洗环境与 offline 传播。失败/timeout、tree kill/wait、缺缓存以及未安装 not_run 为纯单测，**pytest 内未真正安装**，不冒充真实超时/索引故障实测。 |
+| 实际 loopback HTTP / 官方 SDK | 两 installed helper 实际 initialize→严格四工具 schema→发现唯一公开节点→客户端 A connect→全新客户端 B 用原 ID execute/close；双向 hooks 与 get_id 均无 Mcp-Session-Id。401 与已关 ID 的 raw HTTP200 / SESSION_UNAVAILABLE 为真实请求；双表示完整信封/isError/operation_id 均检查。不代表 Pi-Desktop 已接入，也不证明自然 HTTP 断开会取消 server task。 |
+| 隔离 SSH 协议 | 内嵌 AsyncSSH 仅数值 loopback、自生 host key/TEST_ONLY 凭据、固定 inert command；真实握手/认证、UTF-8 输出/exit0、no PTY/env、stdin EOF、一次连接/exec、真实 TOFU pin，未启动 shell。不能外推外部 OS、默认 shell 的 cd/env 或远端进程死亡。 |
+| 实际审计与资源 | 已解析真实 JSONL，四工具 started/finished 成对、operation_id 与已知 ID 的 SHA-256 session_ref 正确；已关/未知 ID 没有绑定，其 session_ref 为 null，不伪造关联；原 ID/Token/密码/输出不落日志。显式 close 前后检查 operation terminal、worker/readers/opener/settled/process、physical/flight/close、容量和远端 accepted connection 自然关闭；服务退出后 manager/runner、watcher、锁、审计 rename 与 HTTP 端口重绑通过。失败 fallback abort 不计作通过。 |
+| Windows 原生监视 | installed 服务实际创建本机 Windows watcher，退出时 pump/worker done、close_complete=true、HANDLE/event=None、pending=false，未在 pending 保留表中。本工作包**未验证新的 native reload/组合故障场景或 30 轮 handle 增长**；TASK-012 历史 native 证据仍为历史，TASK-013 C1–C9 及最终全量由后续 runner 单独记录。 |
+| 公开样例 | `test_example_config_inheritance` 精确检查八项 limits 与省略后的新默认，四退役键逐一由真实 loader 拒绝；组内继承/覆盖/clear-null、假 key/env 来源保持。原配置/客户端样例无不一致，未修改；默认客户端两参数例只读发现、零 SSH。`test_readme_four_tool_snippet_real_http[success,finally-close]` 原样执行 README 唯一四工具 Python 块，实际 HTTP→隔离 SSH pwd（inert handler，不执行 shell），验证 ID 传播、双表示、finally close、审计及资源归零；后者的客户端异常为明确注入。 |
+| TASK-013 C1–C9 / 最终全量 | **本工作包未运行、不可提前标 passed**；核心代理可能继续修改测试/实现。稳定分支须独立 runner 重新全量、全新构建、双安装及 diff 边界检查；当前定向/安装结果不能代替。 |
+| 实际 Linux 本机 / inotify / PIPE/PTY / 权限 | **待验证：未提供 Linux runner**。本次定向没有平台 skip；既有全量七项平台 skip 为两个 Linux PTY、POSIX 配置路径、Linux 原生事件、Linux 取消资源、Linux controller/rebuild、POSIX flock/权限，未计通过，不能用 Windows 替身冒充 Linux。 |
+| 实际 Linux SSH 目标 | **待验证：未提供授权目标**。默认 shell/版本、命令/多行/cd/env、encoding/双流、EOF/no PTY、认证/TOFU/MaxSessions/keepalive、断线/取消边界逐项缺实机证据。 |
+| 实际 Windows SSH 目标 | **待验证：未提供授权目标**。实际 OpenSSH、默认 shell/版本/语法、encoding、独立 cd/env、双流/EOF/no PTY、认证/TOFU/通道限制及取消边界逐项待核验。 |
+| Pi-Desktop | **待验证：未提供版本和实际接入环境**。初始化/四工具 schema、手动选 name、保存/跨请求复用 ID、错误和部分输出展示、normal/force close、HTTP 重连及禁止自动重放尚无实测；不保证所有第三方客户端兼容。 |
+
+实施早期 installed helper 曾真实失败，失败 result.json 均保留（不是通过）：清洗掉 USER/USERNAME 后 AsyncSSH 在 Windows 的本地用户名初始化失败，现仅注入固定 TEST_ONLY_LOCAL_USER，不恢复用户身份/凭据；另修正 helper 把 Windows pending list 当 dict、把已关 ID 的无绑定审计误判为应有 session_ref 的错误断言。旧验证器两工具/name-command/空 inventory 已按最终四工具替换；没有为迁就 helper 修改生产核心。最终上述两次成功安装（包括 `run-53ecdc1866f1491db6823316ef63845c` 的先行通过和本节记录的更新后复跑）才算安装证据。
+
+限制：CLI 本身只实跑 help/version，HTTP smoke 通过 installed `app.serve` 与仅收集 ready/runner 的 `_Server` 包装运行；**不宣称 Windows CLI Ctrl+C、宿主强杀或永久 IO 的退出保证**。timeout 清理是失败兜底而非资源正常收敛成功；安全日志只保留固定类别/类型、helper 数字行号与安全业务码，不保存任意异常原文/子进程诊断。临时假 env/config/inventory 最终删除，生成 host key 仅在内存；结果和安全日志不包含原始 ID/秘密。没有外部 SSH、WSL/Docker 安装、发布、部署或版本更新。

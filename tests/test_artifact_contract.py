@@ -1,7 +1,15 @@
 """Synthetic archive contracts; never install packages or contact indexes."""
+import ast
+import asyncio
+from contextlib import asynccontextmanager
 import importlib.util
 import io
+import json
+from pathlib import Path
+import subprocess
 import tarfile
+from types import SimpleNamespace
+import uuid
 import zipfile
 
 import pytest
@@ -38,15 +46,309 @@ def test_retired_archive_members_rejected(tmp_path, module, kind):
 def test_clean_minimal_wheel_and_sdist_names_pass(tmp_path):
     path = tmp_path / 'clean.whl'
     with zipfile.ZipFile(path, 'w') as archive:
-        archive.writestr('ssh_mcp_server/commands.py', '')
+        for module in artifacts.RUNTIME_MODULES:
+            archive.writestr('ssh_mcp_server/' + module + '.py', '')
         archive.writestr('ssh_mcp_server-0.1.0.dist-info/METADATA',
             'Name: ssh-mcp-server\nVersion: 0.1.0\nRequires-Python: >=3.14\n')
         archive.writestr('ssh_mcp_server-0.1.0.dist-info/entry_points.txt',
             '[console_scripts]\nssh-mcp-server = ssh_mcp_server:main\n')
     assert artifacts.inspect_wheel(path)['version'] == '0.1.0'
-    sdist = tmp_path / 'clean.tar.gz'
-    with tarfile.open(sdist, 'w:gz') as archive:
-        archive.addfile(tarfile.TarInfo('ssh_mcp_server-0.1.0/src/ssh_mcp_server/commands.py'), io.BytesIO(b''))
-    with tarfile.open(sdist) as archive:
-        artifacts.safe_names(archive.getnames())
+    _, sdist = synthetic_inputs(tmp_path)
+    info, source = artifacts.inspect_sdist(sdist, tmp_path / 'unpacked')
+    assert info['runtime_modules'] == sorted(artifacts.RUNTIME_MODULES)
+    assert source.is_dir()
     compile(artifacts.HELPER, '<artifact-helper>', 'exec')
+
+
+def helper_functions():
+    """Execute only pure definitions, never the installed runtime helper body."""
+    tree = ast.parse(artifacts.HELPER)
+    functions = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                 and node.name in {'envelope', 'exercise_four_tools'}]
+    namespace = {'json': json, 'uuid': uuid,
+                 'TOOLS': ['list_nodes', 'connect_node', 'execute_command', 'close_session']}
+    exec(compile(ast.Module(body=functions, type_ignores=[]), '<pure-helper-functions>', 'exec'), namespace)
+    return namespace
+
+
+@pytest.mark.async_runtime
+@pytest.mark.parametrize('mutation', [None, 'two-tools', 'loose', 'old-name', 'wrong-force', 'text-mismatch'])
+def test_artifact_helper_four_tool_sequence_and_strict_schema(mutation):
+    calls, clients = [], []
+    names = ['list_nodes', 'connect_node', 'execute_command', 'close_session']
+    props = [{'name', 'group', 'tags'}, {'name'}, {'session_id', 'command'}, {'session_id', 'force'}]
+    required = [[], ['name'], ['session_id', 'command'], ['session_id']]
+    tools = [SimpleNamespace(name=name, inputSchema={'type': 'object', 'additionalProperties': False,
+             'required': keys, 'properties': dict.fromkeys(fields, {})})
+             for name, fields, keys in zip(names, props, required)]
+    tools[3].inputSchema['properties']['force'] = {'type': 'boolean', 'default': False}
+    if mutation == 'two-tools':
+        tools = tools[::2]
+    elif mutation == 'loose':
+        tools[2].inputSchema['additionalProperties'] = True
+    elif mutation == 'old-name':
+        tools[2].inputSchema['required'] = ['name', 'command']
+    elif mutation == 'wrong-force':
+        tools[3].inputSchema['properties']['force']['default'] = True
+    data = [{'nodes': [{'name': 'smoke', 'group': 'smoke-group', 'tags': [], 'description': ''}]},
+            {'session_id': 'TEST_ONLY_ID', 'idle_timeout_s': 1800},
+            {'stdout': 'artifact-ok 中文\n', 'stderr': '', 'exit_code': 0, 'timed_out': False, 'output_limited': False},
+            {'session_id': 'TEST_ONLY_ID', 'closed': True}]
+    class Session:
+        async def initialize(self):
+            return SimpleNamespace(serverInfo=SimpleNamespace(version='0.1.0'))
+        async def list_tools(self):
+            return SimpleNamespace(tools=tools)
+        async def call_tool(self, name, arguments):
+            calls.append((len(clients), name, arguments))
+            payload = {'ok': True, 'operation_id': str(uuid.uuid4()), 'data': data[names.index(name)],
+                       'error': None, 'audit_warning': False}
+            return SimpleNamespace(isError=False, structuredContent=payload,
+                content=[SimpleNamespace(text='{}' if mutation == 'text-mismatch' else json.dumps(payload))])
+    @asynccontextmanager
+    async def client():
+        clients.append(Session())
+        yield clients[-1]
+    operation = helper_functions()['exercise_four_tools'](client, '0.1.0')
+    if mutation:
+        with pytest.raises(AssertionError):
+            asyncio.run(operation)
+    else:
+        assert asyncio.run(operation) == 'TEST_ONLY_ID'
+        assert calls == [(1, 'list_nodes', {}), (1, 'connect_node', {'name': 'smoke'}),
+            (2, 'execute_command', {'session_id': 'TEST_ONLY_ID', 'command': 'artifact-smoke'}),
+            (2, 'close_session', {'session_id': 'TEST_ONLY_ID', 'force': False})]
+        assert len(clients) == 2 and clients[0] is not clients[1]
+    compile(artifacts.HELPER, '<artifact-helper>', 'exec')
+
+
+def synthetic_inputs(tmp_path):
+    wheel = tmp_path / 'input.whl'
+    with zipfile.ZipFile(wheel, 'w') as archive:
+        for module in artifacts.RUNTIME_MODULES:
+            archive.writestr('ssh_mcp_server/' + module + '.py', '')
+        archive.writestr('ssh_mcp_server-0.1.0.dist-info/METADATA',
+            'Name: ssh-mcp-server\nVersion: 0.1.0\nRequires-Python: >=3.14\n')
+        archive.writestr('ssh_mcp_server-0.1.0.dist-info/entry_points.txt',
+            '[console_scripts]\nssh-mcp-server = ssh_mcp_server:main\n')
+    sdist = tmp_path / 'input.tar.gz'
+    with tarfile.open(sdist, 'w:gz') as archive:
+        contents = {**{'src/ssh_mcp_server/' + m + '.py': b'' for m in artifacts.RUNTIME_MODULES},
+            'PKG-INFO': b'Name: ssh-mcp-server\nVersion: 0.1.0\nRequires-Python: >=3.14\n',
+            'pyproject.toml': b'[project]\nversion="0.1.0"\nrequires-python=">=3.14"\n[project.scripts]\nssh-mcp-server="ssh_mcp_server:main"\n'}
+        for name, content in contents.items():
+            member = tarfile.TarInfo('ssh_mcp_server-0.1.0/' + name)
+            member.size = len(content)
+            archive.addfile(member, io.BytesIO(content))
+    return wheel, sdist
+
+
+def fake_process_boundary(monkeypatch, wheel, calls, failure=None):
+    """All installation commands terminate at this inert Popen replacement."""
+    class Process:
+        pid = 123456
+        def __init__(self, command, *, cwd, env, **kwargs):
+            self.command, self.cwd, self.returncode = command, Path(cwd), None
+            self.stdout = io.BytesIO()
+            self.waited = False
+            calls.append((self, env))
+        def communicate(self, timeout):
+            cmd = self.command
+            output = ''
+            if cmd[-1] == '--version':
+                output = 'ssh-mcp-server 0.1.0' if 'ssh-mcp-server.exe' in cmd[0] else 'uv 0.13.0'
+            elif cmd[-1] == 'HEAD':
+                output = 'a' * 40
+            elif '--porcelain' in cmd:
+                output = ' M README.md'
+            elif cmd[-1] == '-z':
+                output = 'README.md\0'
+            elif 'build' in cmd:
+                directory = Path(cmd[cmd.index('--out-dir') + 1])
+                directory.mkdir()
+                shutil.copyfile(wheel, directory / 'rebuilt.whl')
+            elif 'sync' in cmd and failure == 'cache':
+                self.returncode = 1
+                return b'not found in the cache PRIVATE_DIAGNOSTIC TEST_ONLY_SECRET', None
+            elif cmd[-1] == '--help':
+                output = 'usage: ssh-mcp-server --config PATH'
+            elif '-I' in cmd:
+                (self.cwd / 'env').write_text('TEST_ONLY_SECRET')
+                (self.cwd / 'inventory.json').write_text('TEST_ONLY_SECRET')
+                if failure == 'timeout':
+                    raise subprocess.TimeoutExpired(cmd, timeout, output=b'TEST_ONLY_SECRET PRIVATE_DIAGNOSTIC')
+                if failure == 'exception':
+                    raise OSError('TEST_ONLY_SECRET PRIVATE_DIAGNOSTIC')
+                prefix = Path(cmd[0]).parent.parent
+                output = json.dumps({'package': str(prefix / 'Lib/site-packages/ssh_mcp_server/__init__.py'),
+                    'distribution': str(prefix / 'Lib/site-packages'), 'version': '0.1.0',
+                    'tools': ['list_nodes', 'connect_node', 'execute_command', 'close_session'],
+                    **{key: True for key in artifacts.CHECKS if not key.startswith('cli_')},
+                    'ssh_connections': 1, 'exec_count': 1, 'sessions': 0, 'physicals': 0,
+                    'reservations': 0, 'owned_tasks': 0})
+            self.returncode = 0
+            return output.encode(), None
+        def poll(self):
+            return self.returncode
+        def kill(self):
+            self.returncode = -9
+        def wait(self, timeout):
+            self.waited = True
+            return self.returncode
+    def stop(process):
+        process.kill()
+        process.wait(15)
+    import shutil
+    monkeypatch.setattr(artifacts.subprocess, 'Popen', Process)
+    monkeypatch.setattr(artifacts, 'stop_process_tree', stop)
+
+
+@pytest.mark.parametrize('offline', [False, True])
+def test_artifact_commands_keep_two_isolated_noneditable_environments(tmp_path, monkeypatch, offline):
+    wheel, sdist = synthetic_inputs(tmp_path)
+    calls = []
+    fake_process_boundary(monkeypatch, wheel, calls)
+    monkeypatch.setenv('PYTHONPATH', 'PRIVATE_SOURCE')
+    monkeypatch.setenv('SSH_MCP_BEARER_TOKEN', 'TEST_ONLY_SECRET')
+    monkeypatch.setenv('SSH_AUTH_SOCK', 'PRIVATE_AGENT')
+    monkeypatch.setenv('UV_PROJECT_ENVIRONMENT', 'PRIVATE_ENV')
+    run = tmp_path / 'run'
+    result = artifacts.verify(run, wheel, sdist, Path('C:/fake/uv.exe'), offline=offline)
+    assert result['status'] == 'passed'
+    commands = [process.command for process, _ in calls]
+    uv = [cmd for cmd in commands if cmd[0].endswith('uv.exe')]
+    assert all(('--offline' in cmd) is offline and '--no-config' in cmd for cmd in uv)
+    export = next(cmd for cmd in uv if 'export' in cmd)
+    assert {'--locked', '--no-dev', '--no-emit-project'} <= set(export)
+    assert all('-e' not in cmd and '--editable' not in cmd for cmd in commands)
+    rebuild = next(process for process, _ in calls if 'build' in process.command)
+    assert rebuild.cwd == run / 'sdist-source/ssh_mcp_server-0.1.0'
+    for name in ('wheel', 'sdist'):
+        prefix = run / (name + '-env')
+        assert any('venv' in cmd and cmd[-1] == str(prefix) for cmd in commands)
+        assert any('sync' in cmd and str(prefix / 'Scripts/python.exe') in cmd for cmd in commands)
+        install = next(cmd for cmd in commands if 'install' in cmd and str(prefix / 'Scripts/python.exe') in cmd)
+        assert '--no-deps' in install
+        assert install[-1] == str(wheel if name == 'wheel' else run / 'sdist-wheel/rebuilt.whl')
+        for option in ('--help', '--version'):
+            assert [str(prefix / 'Scripts/ssh-mcp-server.exe'), option] in commands
+        helper = next(process for process, _ in calls if process.command[0] == str(prefix / 'Scripts/python.exe') and '-I' in process.command)
+        assert helper.cwd == run / (name + '-work')
+        assert helper.command[1:3] == ['-I', str(run / 'smoke.py')]
+        assert all(result['environments'][name][key] is True for key in artifacts.CHECKS)
+        assert not (helper.cwd / 'env').exists() and not (helper.cwd / 'inventory.json').exists()
+    for _, env in calls:
+        assert not {'PYTHONPATH', 'SSH_MCP_BEARER_TOKEN', 'SSH_AUTH_SOCK', 'UV_PROJECT_ENVIRONMENT'} & env.keys()
+        assert env['HOME'] == env['USERPROFILE'] == str(run / 'home')
+        assert env['USERNAME'] == env['USER'] == 'TEST_ONLY_LOCAL_USER'
+
+
+@pytest.mark.parametrize('failure', ['timeout', 'exception'])
+def test_artifact_failure_and_timeout_report_is_safe(tmp_path, monkeypatch, failure):
+    wheel, sdist = synthetic_inputs(tmp_path)
+    calls = []
+    fake_process_boundary(monkeypatch, wheel, calls, failure)
+    run = tmp_path / 'run'
+    result = artifacts.verify(run, wheel, sdist, Path('C:/fake/uv.exe'), offline=True)
+    assert result['status'] == 'failed' and result['failed_stage'] == 'wheel-http'
+    assert result['environments']['wheel']['status'] == 'failed'
+    assert result['environments']['sdist']['status'] == 'not_run'
+    assert result['environments']['wheel']['cleanup'] is False
+    assert result['temporary_inputs_removed'] is True
+    record = result['stages'][-1]
+    assert record['status'] == 'failed' and record['timeout'] is (failure == 'timeout')
+    assert record['exit_code'] == -9 and record['child_reaped'] is True and record['end']
+    process = calls[-1][0]
+    assert process.waited and process.stdout.closed
+    assert not (run / 'wheel-work/env').exists()
+    evidence = (run / 'result.json').read_text() + ''.join(path.read_text() for path in run.glob('*.log'))
+    assert 'TEST_ONLY_SECRET' not in evidence and 'PRIVATE_DIAGNOSTIC' not in evidence
+
+
+@pytest.mark.parametrize('name', ['../escape', '/absolute', 'C:/escape', 'pkg/.env', 'pkg/secrets/key', 'pkg/test.pem'])
+def test_archive_unsafe_or_sensitive_members_rejected(name):
+    with pytest.raises(ValueError):
+        artifacts.safe_names([name])
+
+
+def test_incomplete_installed_summary_is_not_passed(tmp_path):
+    with pytest.raises(AssertionError):
+        artifacts.validate_summary({'cleanup': True}, tmp_path, '0.1.0')
+
+
+@pytest.mark.parametrize('module', sorted(artifacts.RUNTIME_MODULES))
+def test_missing_runtime_module_is_not_accepted(tmp_path, module):
+    with pytest.raises(AssertionError):
+        artifacts.runtime_members(['ssh_mcp_server/' + name + '.py'
+                                   for name in artifacts.RUNTIME_MODULES if name != module])
+
+
+@pytest.mark.parametrize('kind', ['wheel', 'sdist'])
+def test_archive_links_rejected_before_extract(tmp_path, kind):
+    if kind == 'wheel':
+        path = tmp_path / 'link.whl'
+        with zipfile.ZipFile(path, 'w') as archive:
+            member = zipfile.ZipInfo('ssh_mcp_server/link')
+            member.create_system = 3
+            member.external_attr = 0o120777 << 16
+            archive.writestr(member, b'outside')
+        with pytest.raises(ValueError, match='links and special'):
+            artifacts.inspect_wheel(path)
+    else:
+        path = tmp_path / 'link.tar.gz'
+        with tarfile.open(path, 'w:gz') as archive:
+            member = tarfile.TarInfo('ssh_mcp_server-0.1.0/link')
+            member.type, member.linkname = tarfile.SYMTYPE, 'outside'
+            archive.addfile(member)
+        with pytest.raises(ValueError, match='links and special'):
+            artifacts.inspect_sdist(path, tmp_path / 'unpacked')
+        assert not (tmp_path / 'unpacked').exists()
+
+
+def test_process_tree_stop_always_reaps_parent(monkeypatch):
+    calls = []
+    class Process:
+        pid = 123456
+        def poll(self):
+            return None
+        def kill(self):
+            calls.append('kill')
+        def wait(self, timeout):
+            calls.append('wait')
+    def failed_tree(*args, **kwargs):
+        calls.append('tree')
+        raise OSError('PRIVATE_DIAGNOSTIC')
+    if artifacts.os.name == 'nt':
+        monkeypatch.setattr(artifacts.subprocess, 'run', failed_tree)
+    else:
+        monkeypatch.setattr(artifacts.os, 'killpg', failed_tree)
+    with pytest.raises(OSError):
+        artifacts.stop_process_tree(Process())
+    assert calls == ['tree', 'kill', 'wait']
+
+
+def test_archive_failure_keeps_uninstalled_environments_not_run(tmp_path, monkeypatch):
+    wheel, sdist = synthetic_inputs(tmp_path)
+    calls = []
+    fake_process_boundary(monkeypatch, wheel, calls)
+    wheel.write_bytes(b'TEST_ONLY_SECRET PRIVATE_DIAGNOSTIC')
+    result = artifacts.verify(tmp_path / 'run', wheel, sdist, Path('C:/fake/uv.exe'), offline=True)
+    assert result['status'] == 'failed' and result['failed_stage'] == 'inspect-inputs'
+    assert result['stages'][-1]['status'] == 'failed'
+    assert all(state['status'] == 'not_run' and not any(state[key] for key in artifacts.CHECKS)
+               for state in result['environments'].values())
+    assert 'PRIVATE_DIAGNOSTIC' not in json.dumps(result)
+
+
+def test_offline_cache_failure_is_explicit_without_network_fallback(tmp_path, monkeypatch):
+    wheel, sdist = synthetic_inputs(tmp_path)
+    calls = []
+    fake_process_boundary(monkeypatch, wheel, calls, failure='cache')
+    result = artifacts.verify(tmp_path / 'run', wheel, sdist, Path('C:/fake/uv.exe'), offline=True)
+    assert result['status'] == 'failed' and result['failed_stage'] == 'wheel-sync'
+    assert result['stages'][-1]['category'] == 'offline_cache_unavailable'
+    assert all('--offline' in process.command for process, _ in calls if process.command[0].endswith('uv.exe'))
+    assert result['environments']['sdist']['status'] == 'not_run'
+    assert all(result['environments']['wheel'][key] is False for key in artifacts.CHECKS)
+    assert 'PRIVATE_DIAGNOSTIC' not in json.dumps(result)
+    assert not any('install' in process.command for process, _ in calls)

@@ -1,6 +1,6 @@
 # ssh-mcp-server 0.1.0
 
-面向 AI Agent 的 SSH MCP 网关，通过无状态 Streamable HTTP JSON 提供四个工具：`list_nodes`、`connect_node`、`execute_command` 和 `close_session`。使用流程为 **list_nodes → connect_node(name) → 保存 session_id → execute_command(session_id, command) → close_session(session_id, force=false)**。版本仍为 0.1.0，要求 Python >= 3.14 和 [uv](https://docs.astral.sh/uv/)。本文描述 TASK-012 最终接口；运行验证的证据范围见 [兼容性记录](docs/compatibility.md)。
+面向 AI Agent 的 SSH MCP 网关，通过无状态 Streamable HTTP JSON 提供四个工具：`list_nodes`、`connect_node`、`execute_command` 和 `close_session`。使用流程为 **list_nodes → connect_node(name) → 保存 session_id → execute_command(session_id, command) → close_session(session_id, force=false)**。版本仍为 0.1.0，要求 Python >= 3.14 和 [uv](https://docs.astral.sh/uv/)。接口沿用 TASK-012；TASK-013 独立交付工作包的定向样例/安装证据及未验证范围见 [兼容性记录](docs/compatibility.md)。
 
 ## 快速开始
 
@@ -306,7 +306,7 @@ both 不提供跨介质原子提交：文件可能已有完整行而控制台没
 - 操作审计默认写入轮转 JSONL `runtime/operations.jsonl`。完成审计失败会设置 `audit_warning` 并熔断新工具调用；修复日志存储后重启，不自动重放操作。命令输出可能包含敏感信息；命令过滤是管理策略，不是安全沙箱。超时或关闭连接不保证远端进程已终止。
 - `.gitignore` 已覆盖 `.env`、`config.json`、`runtime/`、`secrets/` 等本地文件，但不会移除已跟踪的秘密；自定义路径需自行保护。
 
-本轮 TASK-012 审查完成提交 `4dc8df0` 已在 Windows 经最终独立验收：1242 passed、0 failed、7 skipped（Linux/POSIX 专属），55.15 秒，覆盖模块、真实 loopback HTTP、隔离 SSH 协议及 Windows 原生事件；0.1.0 wheel/sdist 构建及 diff 检查通过，验收运行前后全部 96 个 tracked 文件 SHA-256 无变化，TASK-013 隔离安装产物 smoke 尚未执行。自动测试使用的隔离 SSH 服务不代表 Linux 或 Windows 真实目标；真实目标默认 shell、独立 cd/env、编码与认证，Pi-Desktop 实际接入和 Linux 真机均待验证，此前实现阶段 1241 passed / 53.83 秒记录及最终证据详见 [兼容性记录](docs/compatibility.md)。
+历史 TASK-012 审查完成提交 `4dc8df0` 已在 Windows 经最终独立验收：1242 passed、0 failed、7 skipped（Linux/POSIX 专属），55.15 秒，覆盖模块、真实 loopback HTTP、隔离 SSH 协议及 Windows 原生事件；0.1.0 wheel/sdist 构建及 diff 检查通过，验收运行前后全部 96 个 tracked 文件 SHA-256 无变化；该次未执行 TASK-013 隔离安装 smoke。本工作包新增的安装与样例实跑另见下节，不把该历史全量计数算作本轮结果。自动测试的隔离 SSH 服务不代表 Linux 或 Windows 真实目标；真实目标默认 shell、独立 cd/env、编码与认证，Pi-Desktop 实际接入和 Linux 真机仍待验证；详细证据见 [兼容性记录](docs/compatibility.md)。
 
 ## 测试与构建
 
@@ -330,8 +330,23 @@ uv pip install --python .\ssh-mcp-env\Scripts\python.exe .\dist\ssh_mcp_server-0
 .\ssh-mcp-env\Scripts\ssh-mcp-server.exe --config .\config.json --env-file .\.env
 ```
 
-仓库还提供 wheel 和 sdist 的隔离产物验证脚本，要求 Windows、Python 3.14，输出目录必须位于源码树外；构建及安装可能访问包索引：
+### 双产物可复现隔离验证（TASK-013）
+
+在 Windows / Python 3.14 仓库环境执行，产物和证据均放源码树外的全新临时目录。下例**全程离线**，需要提前由管理员准备好锁定 runtime 依赖和构建后端缓存；缺缓存会失败，不会静默联网或将未安装标成通过：
 
 ```powershell
-uv run --locked python scripts/verify_artifacts.py --wheel .\dist\ssh_mcp_server-0.1.0-py3-none-any.whl --sdist .\dist\ssh_mcp_server-0.1.0.tar.gz --output-dir (Join-Path $env:TEMP 'ssh-mcp-artifacts')
+uv run --locked --offline python -m pytest tests/test_artifact_contract.py tests/test_examples.py -ra
+$evidence = Join-Path ([IO.Path]::GetTempPath()) ('ssh-mcp-artifacts-' + [guid]::NewGuid().ToString('N'))
+$dist = Join-Path $evidence 'dist'
+uv build --offline --out-dir $dist
+$wheel = Join-Path $dist 'ssh_mcp_server-0.1.0-py3-none-any.whl'
+$sdist = Join-Path $dist 'ssh_mcp_server-0.1.0.tar.gz'
+Get-FileHash -Algorithm SHA256 $wheel, $sdist
+uv run --locked --offline python scripts/verify_artifacts.py --offline --wheel $wheel --sdist $sdist --output-dir (Join-Path $evidence 'verification')
 ```
+
+验证器从**本次输入 sdist 独立解包重建 wheel**；从当前 `uv.lock` 导出 `--locked --no-dev --no-emit-project` runtime requirements，在两份全新 venv 分别 sync，再 `--no-deps` 安装原 wheel / sdist-derived wheel（非 editable）。每份均在独立空 workdir 先调用绝对 CLI `--help` / `--version`，随后绝对 Python `-I` 检查 installed-origin 并运行 installed `app.serve` 的真实 HTTP/官方 SDK 四工具。内嵌 AsyncSSH 仅监听数值 loopback、只处理固定 inert command，**不执行本机/远端 shell、不访问外部 SSH、不读取真实配置/凭据**；新 SDK 客户端继续使用旧逻辑 ID，检查无 Mcp-Session-Id、严格 schema、双表示信封、TOFU、实际 JSONL 审计及本次拥有的资源归零。
+
+输出为独立 `run-<uuid>/result.json` 和安全阶段日志：包含 commit/dirty、tracked 内容摘要、锁与三份归档 SHA-256、实际命令/cwd/退出码/timeout，以及每环境 `cli_help`、`cli_version`、`installed_origin`、`four_tools`、`ssh_exec`、`audit`、`cleanup`。失败日志不保存原异常文本或任意子进程诊断；timeout 杀/等本次子进程树，未执行字段保持 false/not_run，临时假配置在 finally 删除。uv 子命令均禁用用户配置；HOME/环境被清洗，保留默认平台缓存位置（可显式使用非秘密 `UV_CACHE_DIR`），不继承 SSH agent、Token、代理或 Python 注入变量。需要在线准备缓存时须单独授权；去掉验证器和外层 uv 的 `--offline` 才是显式在线运行，可能访问包索引。
+
+**本工作包实际开发验证（2026-11-13，非最终验收）：**两测试文件定向通过；两新 venv 的七个检查字段均 true，各一次 SSH 连接/exec，结束时 session/physical/reservation/owned-task 均为 0，CLI 精确版本为 `ssh-mcp-server 0.1.0`。实际计数、产物 hash、result.json 和失败修复记录见兼容性文档最新节。该证据仅覆盖独立交付工作包，不预先宣称 C1–C9 组合测试或最终全量通过；稳定分支仍须由独立 runner 重跑全量、全新构建和双安装。它也不验证 Windows CLI Ctrl+C/宿主强杀、真实 Linux/Windows SSH 默认 shell，或 Pi-Desktop 实际接入。

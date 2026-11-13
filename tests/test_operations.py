@@ -62,7 +62,7 @@ def test_invalid_argument_is_finished_and_fixed():
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("code", [None, "REMOTE_IO_FAILED"])
+@pytest.mark.parametrize("code", [None, "EXECUTION_FAILED"])
 def test_finished_failure_retains_actual_partial_data_without_retry(tmp_path, monkeypatch, capsys, code):
     import json
     from ssh_mcp_server.audit import JsonlAuditSink, Redactor
@@ -211,32 +211,11 @@ def test_session_provider_injection_and_first_shared_shutdown_deadline():
     assert sessions.deadlines == [None, 100.0, 100.0]
 
 
-@pytest.mark.parametrize("code", [None, "REMOTE_IO_FAILED"])
-def test_transfer_counts_are_written_to_finished_audit(code):
-    from ssh_mcp_server.operations import TransferCounts
-
-    async def scenario():
-        sink = Sink()
-        runner = OperationRunner(sink)
-        async def callback(ctx):
-            return OperationOutcome(data={"actual": True}, error_code=code,
-                                    partial=bool(code),
-                                    transfer_counts=TransferCounts(2, 3, 41, 1))
-        result = await runner.run("upload", "upload", {}, callback)
-        assert result.ok == (code is None)
-        started, finished = sink.events
-        assert started.files_transferred is None
-        assert (finished.files_transferred, finished.directories_created,
-                finished.bytes_transferred, finished.skipped_links) == (2, 3, 41, 1)
-        assert finished.partial == bool(code)
-    asyncio.run(scenario())
-
-
 @pytest.mark.parametrize("destination,endpoint", [
     ("file", "file"), ("console", "console"), ("both", "file"), ("both", "console"),
 ])
 @pytest.mark.parametrize("phase", ["started", "finished"])
-@pytest.mark.parametrize("code", [None, "REMOTE_IO_FAILED"])
+@pytest.mark.parametrize("code", [None, "EXECUTION_FAILED"])
 @pytest.mark.parametrize("diagnostic_fault", ["closed", "encoding", "flush"])
 def test_F1_real_destinations_preserve_outcome_and_stop_admission(
         tmp_path, monkeypatch, destination, endpoint, phase, code, diagnostic_fault):

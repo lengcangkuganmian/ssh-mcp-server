@@ -12,6 +12,7 @@ from ssh_mcp_server.app import prepare
 def test_example_config_inheritance(tmp_path, keys):
     config = tmp_path / "config.example.json"
     shutil.copyfile(ROOT / "config.example.json", config)
+    assert 'transfer_timeout_s' not in json.loads(config.read_text(encoding='utf-8'))['limits']
     shutil.copyfile(ROOT / "config.inventory.example.json", tmp_path / "config.inventory.json")
     key_dir = tmp_path / "secrets"
     key_dir.mkdir()
@@ -55,10 +56,28 @@ def test_example_client_real_http(http_service, monkeypatch, capsys, empty):
     ]
 
     async def scenario():
+        from ssh_mcp_server.mcp_server import McpAdapter
+        original = McpAdapter.asgi
+        observed_headers = []
+        def observed(adapter, snapshot, sink):
+            application = original(adapter, snapshot, sink)
+            async def wrapper(scope, receive, send):
+                if scope['type'] == 'http':
+                    assert all(key.lower() != b'mcp-session-id' for key, _ in scope['headers'])
+                    observed_headers.append('request')
+                async def checked(message):
+                    if message['type'] == 'http.response.start':
+                        assert all(key.lower() != b'mcp-session-id' for key, _ in message['headers'])
+                        observed_headers.append('response')
+                    await send(message)
+                await application(scope, receive, checked)
+            return wrapper
+        monkeypatch.setattr(McpAdapter, 'asgi', observed)
         async with http_service(config=config) as runtime:
             monkeypatch.setenv("SSH_MCP_BEARER_TOKEN", FAKE_TOKEN)
             monkeypatch.setenv("SSH_MCP_URL", runtime.url)
             await module.main()
+        assert observed_headers.count('request') == observed_headers.count('response') >= 3
         rows = [json.loads(line) for line in runtime.snapshot.logging.path.read_text(encoding="utf-8").splitlines()]
         operations = [row for row in rows if row.get("tool")]
         assert [row["tool"] for row in operations] == ["list_nodes", "list_nodes"]

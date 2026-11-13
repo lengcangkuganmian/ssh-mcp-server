@@ -24,16 +24,6 @@ T = TypeVar("T")
 
 
 @dataclass(frozen=True, slots=True)
-class TransferCounts:
-    """Committed transfer counters for the finished audit record."""
-
-    files_transferred: int
-    directories_created: int
-    bytes_transferred: int
-    skipped_links: int
-
-
-@dataclass(frozen=True, slots=True)
 class OperationOutcome(Generic[T]):
     """Actual business data and optional stable failure category."""
 
@@ -41,7 +31,6 @@ class OperationOutcome(Generic[T]):
     error_code: str | None = None
     exit_code: int | None = None
     partial: bool | None = None
-    transfer_counts: TransferCounts | None = None
 
     @property
     def ok(self) -> bool:
@@ -95,7 +84,6 @@ class OperationRunner:
         node_name: str | None = None,
         timeout_s: float | None = None,
         on_timeout: Callable[[OperationContext], OperationOutcome[T]] | None = None,
-        on_cancel: Callable[[OperationContext, str], OperationOutcome[T]] | None = None,
     ) -> ToolResult[T]:
         """Persist started before invocation; never replay an actual outcome."""
         operation_id = str(uuid4())
@@ -148,7 +136,7 @@ class OperationRunner:
             except asyncio.CancelledError:
                 cancelled = True
                 code = "SERVICE_STOPPING" if self._stopping else "EXECUTION_FAILED"
-                outcome = on_cancel(context, code) if on_cancel else OperationOutcome(error_code=code)
+                outcome = OperationOutcome(error_code=code)
             except Exception:
                 outcome = OperationOutcome(error_code="INTERNAL_ERROR")
             finally:
@@ -177,7 +165,6 @@ class OperationRunner:
                     duration_ms=max(0, int((time.monotonic() - now) * 1000)),
                     success=outcome.ok, error_code=outcome.error_code,
                     exit_code=outcome.exit_code, partial=outcome.partial,
-                    transfer_counts=outcome.transfer_counts,
                 )
                 finish_task = asyncio.create_task(self.sink.append(record))
                 _, finish_cancelled = await _settle(finish_task)
@@ -225,7 +212,6 @@ class OperationRunner:
         duration_ms: int | None = None, success: bool | None = None,
         error_code: str | None = None, exit_code: int | None = None,
         partial: bool | None = None,
-        transfer_counts: TransferCounts | None = None,
     ) -> OperationRecord:
         return OperationRecord(
             event=event, operation_id=context.operation_id,
@@ -234,10 +220,6 @@ class OperationRunner:
             tool=context.tool, operation=context.operation, inputs=inputs,
             duration_ms=duration_ms, success=success, error_code=error_code,
             exit_code=exit_code, partial=partial,
-            files_transferred=transfer_counts.files_transferred if transfer_counts else None,
-            directories_created=transfer_counts.directories_created if transfer_counts else None,
-            bytes_transferred=transfer_counts.bytes_transferred if transfer_counts else None,
-            skipped_links=transfer_counts.skipped_links if transfer_counts else None,
         )
 
     @staticmethod

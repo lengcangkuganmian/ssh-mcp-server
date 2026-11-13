@@ -195,7 +195,6 @@ class LimitsInput(InputModel):
 
     connect_timeout_s: Duration = 15
     command_timeout_s: Duration = 60
-    transfer_timeout_s: Duration = 300
     idle_connection_s: Duration = 300
     shutdown_grace_s: Duration = 5
     max_output_bytes: PositiveInt = 1048576
@@ -351,6 +350,13 @@ def _decode_input(raw: bytes) -> Any:
     return data
 
 
+def _reject_removed_fields(data: object) -> None:
+    """Reject retired keys by presence, without inspecting their values."""
+    if (type(data) is dict and type(data.get("limits")) is dict
+            and "transfer_timeout_s" in data["limits"]):
+        raise StartupError("CONFIG_FIELD_REMOVED", ("limits", "transfer_timeout_s"))
+
+
 def _validate_input(model: type[InputModel], data: Any) -> Any:
     """Convert strict validation failures to restricted field locations."""
     try:
@@ -461,6 +467,7 @@ def parse_inventory(
     """Validate the complete candidate against a startup-fixed environment."""
     data = _decode_input(raw)
     if source.mode == "legacy":
+        _reject_removed_fields(data)
         allowed = {"http", "state", "limits", "filter", "logging", "groups"}
         if type(data) is not dict or set(data) - allowed:
             raise StartupError("CONFIG_SCHEMA_INVALID")
@@ -528,7 +535,9 @@ def load_config(
         raise StartupError("TOKEN_MISSING", ("token",))
     path = resolve_path(config_path, Path.cwd(), ("config",))
     raw = _read_file(path, "CONFIG_READ_FAILED")
-    config = _validate_input(ConfigInput, _decode_input(raw))
+    data = _decode_input(raw)
+    _reject_removed_fields(data)
+    config = _validate_input(ConfigInput, data)
     base = path.parent
     if config.inventory_file is not None:
         inventory_path = resolve_path(

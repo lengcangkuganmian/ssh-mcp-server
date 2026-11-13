@@ -608,3 +608,92 @@ def test_command_real_failure_reuse_or_rebuild(ssh_service, load, monkeypatch, m
                 await held_context.cleanup.aclose()
                 assert manager._global._value == snapshot.limits.max_concurrent_operations
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('failure', ['cancel', 'timeout'])
+@pytest.mark.parametrize('opening', ['channel', 'accepted'])
+def test_real_exec_pending_open_converges_without_replay(ssh_service, load, monkeypatch, failure, opening):
+    """Normal opener cancellation closes the old transport, then explicit calls rebuild."""
+    from ssh_mcp_server.commands import CommandService, CommandState
+    from inventory_support import BindingRunner
+    from ssh_mcp_server.policy import CompiledCommandPolicy
+    from test_operations import Sink
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+        calls, executed, openers, active = [], [], [], set()
+        hold = False
+        original = asyncssh.SSHClientConnection.create_process
+        confirmation = asyncssh.SSHServerConnection.send_channel_open_confirmation
+        def confirm(connection, *args):
+            if hold:
+                entered.set()
+                return
+            return confirmation(connection, *args)
+        monkeypatch.setattr(asyncssh.SSHServerConnection, 'send_channel_open_confirmation', confirm)
+        async def create(connection, command, **kwargs):
+            nonlocal hold
+            calls.append(command)
+            if command != 'uncertain': return await original(connection, command, **kwargs)
+            openers.append(asyncio.current_task())
+            hold = opening == 'channel'
+            process = await original(connection, command, **kwargs)
+            entered.set()
+            await release.wait()  # cancellation deliberately propagates normally
+            return process
+        monkeypatch.setattr(asyncssh.SSHClientConnection, 'create_process', create)
+        async def process(proc):
+            current = asyncio.current_task()
+            active.add(current)
+            try:
+                executed.append(proc.command)
+                await proc.stdin.read()
+                proc.stdout.write('ok')
+                proc.exit(0)
+            finally:
+                active.discard(current)
+        async with ssh_service(process_factory=process) as server:
+            snapshot = configuration(load, server.port)
+            async with manager_for(snapshot) as (manager, _):
+                held_ctx = context()
+                held = await manager.acquire('node', held_ctx)
+                old = held._handle
+                await held_ctx.cleanup.aclose()
+                sink = Sink()
+                runner = BindingRunner(sink, sessions=manager)
+                service = CommandService(Catalog(snapshot.nodes), manager, snapshot.limits,
+                                         CompiledCommandPolicy.from_config(snapshot.filter), runner)
+                async def call(command, timeout):
+                    state = CommandState(100)
+                    return await runner.run('execute_command', 'execute', {},
+                        lambda ctx: service.execute('node', command, ctx, state),
+                        node_name='node', timeout_s=timeout,
+                        on_timeout=lambda ctx: state.result(ctx, code='OPERATION_TIMEOUT'))
+                task = asyncio.create_task(call('uncertain', 0.5 if failure == 'timeout' else 5))
+                try:
+                    await asyncio.wait_for(entered.wait(), 3)
+                    hold = False
+                    if failure == 'cancel':
+                        task.cancel()
+                        with pytest.raises(asyncio.CancelledError): await asyncio.wait_for(task, 3)
+                    else:
+                        assert (await asyncio.wait_for(task, 3)).error.code == 'OPERATION_TIMEOUT'
+                    await asyncio.wait_for(old.connection.wait_closed(), 3)
+                    await asyncio.wait_for(server.connections[0].wait_closed(), 3)
+                    assert old.connection.is_closed() and not old.connection._channels
+                    assert not server.connections[0]._channels
+                    assert len(openers) == 1 and all(t.done() for t in openers)
+                    assert calls == ['uncertain'] and executed.count('uncertain') <= 1
+                    assert not manager._leases and not runner._active
+                    assert manager._global._value == snapshot.limits.max_concurrent_operations
+                    release.set()
+                    assert (await call('explicit-after', 3)).ok
+                    assert calls == ['uncertain', 'explicit-after'] and executed.count('explicit-after') == 1
+                    assert len(server.connections) == 2
+                    assert [r.event for r in sink.events] == ['started', 'finished', 'started', 'finished']
+                    assert not active and not manager._leases
+                finally:
+                    hold = False
+                    release.set()
+                    if not task.done(): task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(scenario())

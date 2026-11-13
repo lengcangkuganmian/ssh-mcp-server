@@ -18,10 +18,7 @@ from ssh_mcp_server.models import (
     AuditRecord, OperationRecord, SecurityRecord, ServiceRecord, ReloadRecord,
 )
 
-_INPUT_KEYS = frozenset({
-    "name", "group", "tags", "command", "local_path", "remote_path",
-    "protocol", "recursive", "overwrite",
-})
+_INPUT_KEYS = frozenset({"name", "group", "tags", "command"})
 _WARNING = "操作日志写入失败；后续操作已停止，请修复后重启。"
 _DEFAULT_STREAM = object()
 
@@ -169,8 +166,7 @@ class JsonlAuditSink:
                            for key, value in record.inputs.items()},
                 "error_code": record.error_code,
             })
-            for key in ("duration_ms", "exit_code", "files_transferred",
-                        "directories_created", "bytes_transferred", "skipped_links"):
+            for key in ("duration_ms", "exit_code"):
                 value = getattr(record, key)
                 if value is not None and type(value) is not int:
                     raise ValueError("invalid audit count")

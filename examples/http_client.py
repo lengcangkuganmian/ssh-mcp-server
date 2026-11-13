@@ -1,4 +1,4 @@
-"""List nodes through the official MCP Streamable HTTP client."""
+"""Read-only discovery for the stateless two-tool name/command intermediate release."""
 import asyncio
 import os
 
@@ -13,9 +13,10 @@ async def main() -> None:
     async with httpx.AsyncClient(
         headers={"Authorization": "Bearer " + token}, trust_env=False,
     ) as http:
-        async with streamable_http_client(url, http_client=http) as (read, write, _):
+        async with streamable_http_client(url, http_client=http) as (read, write, get_mcp_session_id):
             async with ClientSession(read, write) as session:
                 await session.initialize()
+                assert get_mcp_session_id() is None
                 # {} is equivalent; after checking ok, select data.nodes names before operations.
                 result = await session.call_tool("list_nodes")
                 print(result.structuredContent)

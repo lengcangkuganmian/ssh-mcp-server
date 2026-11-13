@@ -57,18 +57,21 @@ async def main():
         url = f"http://127.0.0.1:{port}/mcp"
         async with httpx.AsyncClient(trust_env=False) as raw:
             assert (await raw.post(url)).status_code == 401
-        async with httpx.AsyncClient(headers={"Authorization": "Bearer TEST_ONLY_SMOKE_TOKEN"}, trust_env=False) as client:
-            async with streamable_http_client(url, http_client=client) as (read, write, _):
+        async def no_session_header(message):
+            assert "mcp-session-id" not in message.headers
+        async with httpx.AsyncClient(headers={"Authorization": "Bearer TEST_ONLY_SMOKE_TOKEN"}, trust_env=False,
+                event_hooks={"request": [no_session_header], "response": [no_session_header]}) as client:
+            async with streamable_http_client(url, http_client=client) as (read, write, get_mcp_session_id):
                 async with ClientSession(read, write) as session:
                     init = await session.initialize()
                     assert init.serverInfo.version == "0.1.0"
+                    assert get_mcp_session_id() is None
                     tools = (await session.list_tools()).tools
-                    assert {x.name for x in tools} == {"list_nodes", "execute_command", "upload", "download"}
+                    assert [x.name for x in tools] == ["list_nodes", "execute_command"]
                     schemas = {x.name: x.inputSchema for x in tools}
                     assert all(s.get("type") == "object" and s.get("additionalProperties") is False for s in schemas.values())
                     assert set(schemas["list_nodes"]["properties"]) == {"name", "group", "tags"}
                     assert set(schemas["execute_command"]["required"]) == {"name", "command"}
-                    assert all(set(schemas[n]["required"]) == {"name", "local_path", "remote_path"} for n in ("upload", "download"))
                     result = await session.call_tool("list_nodes", {})
                     assert not result.isError and result.structuredContent["data"]["nodes"] == []
                     assert json.loads(result.content[0].text) == result.structuredContent
@@ -104,6 +107,13 @@ def safe_names(names):
         if any(part in {".env", "config.json", "secrets", "runtime", ".ssh"} or
                part.endswith((".pem", ".key", ".jsonl")) for part in lowered):
             raise ValueError("sensitive archive member")
+        for index, part in enumerate(lowered[:-1]):
+            if part == "ssh_mcp_server":
+                module = lowered[index + 1]
+                if module == '__pycache__' and index + 2 < len(lowered):
+                    module = lowered[index + 2]
+                if module.split('.')[0] in {'transfer', 'local_io'}:
+                    raise ValueError("retired runtime module in archive")
 
 
 def metadata(raw):

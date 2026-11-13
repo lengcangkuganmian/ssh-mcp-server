@@ -308,7 +308,7 @@ def test_A2_startup_key_text_paths_and_overridden_secrets_redacted(
         try:
             for index, secret in enumerate(secrets):
                 await sink.append(replace(record("started", {
-                    "command": secret, "local_path": secret, "remote_path": "REGEX_SENTINEL",
+                    "command": secret, "group": "REGEX_SENTINEL",
                     "name": secret, "tags": [secret],
                 }), operation_id=str(index), node_name=secret, tool=secret, operation=secret))
             outputs = []
@@ -320,9 +320,8 @@ def test_A2_startup_key_text_paths_and_overridden_secrets_redacted(
                 rows = [json.loads(line) for line in output.splitlines()]
                 for row in rows:
                     assert all(row[key] == "[REDACTED]" for key in ("node_name", "tool", "operation"))
-                    assert row["inputs"] == {"command": "[REDACTED]", "local_path": "[REDACTED]",
-                                             "remote_path": "[REDACTED]", "name": "[REDACTED]",
-                                             "tags": ["[REDACTED]"]}
+                    assert row["inputs"] == {"command": "[REDACTED]", "group": "[REDACTED]",
+                                             "name": "[REDACTED]", "tags": ["[REDACTED]"]}
         finally:
             await sink.aclose()
     asyncio.run(scenario())
@@ -331,6 +330,7 @@ def test_A2_startup_key_text_paths_and_overridden_secrets_redacted(
 
 @pytest.mark.parametrize("invalid", [
     {"stdout": "OUTPUT_SENTINEL"}, {"command": object()}, {"name": {"host": "SECRET"}},
+    *({key: "RETIRED_SECRET"} for key in ("local_path", "remote_path", "protocol", "recursive", "overwrite")),
 ])
 def test_A2_invalid_values_never_reach_either_output(tmp_path, invalid):
     async def scenario():

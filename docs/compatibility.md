@@ -55,6 +55,8 @@ TASK-005/006 设计索引已直接核验：`TASKS.md:131` 与 `TASKS.md:151` 分
 
 ## 受控实机步骤
 
+**历史步骤（TASK-011 起退役，不再执行下列传输步骤 3/4/6）：**下面保留原 TASK-006/007 的实机计划而非当前功能说明。当前版本只按文末 TASK-011 的两工具步骤验证；上方传输矩阵同为历史未实测记录。
+
 1. 管理员提供授权的专用目标及可清理目录，确认 OS/SSH 版本、默认 shell/版本、编码、SFTP 与原生 scp 能力。为每次测试创建唯一根，所有写入限于其中；不要使用生产主机 key 做换钥实验。
 2. 用专用凭据启动服务，通过官方客户端分别测试基本命令、非零退出和双流、多行与中文。命令使用管理员确认的默认 shell 语法，不以显式 shell 包装代替默认 shell 测试。
 3. 两协议分别执行单文件、二进制、目录和空目录双向传输，比较 SHA-256；验证拒绝覆盖、显式替换、合并和类型冲突。目标管理员确认 Windows 路径映射，`C:/...`、`/C:/...` 与相对路径不保证等价。
@@ -138,3 +140,52 @@ git diff --check
 先前自测暴露 Windows CPython 3.14 的 path.stat 与 fstat 的 ctime 含义不同：稳定采样已改为同 API 内前后比较 ctime，跨 API 比较身份/模式/大小/mtime；不削弱双 bytes 稳定样本。首次全量的两个适配失败（split 样例与 frozen Catalog 的故障注入）已修复。审计子进程状态文件曾出现短暂 PermissionError，有限状态读取现可重试；另一次定向运行出现既有 PIPE helper 在等待输入时异常退出 1、未复现，独立重跑为 12 passed/2 skips，最终全量全过。此项保留为测试环境间歇风险，不将单次重跑包装成已查明根因。
 
 仍未验证：Linux 所有原生/资源/恢复路径、真实权限撤销/ACL、真实内核 overflow、网络共享、宿主强杀/永久内核 IO，以及外部 SSH 目标。正常 NTFS 取消已实测，不代表 CancelIoEx 永远立即完成；异常不收敛明确 WATCH_SHUTDOWN_INCOMPLETE 并保留内核内存至进程退出。合法中间 JSON 无事务保证；秘密单调并集会增长，有限慢本地/审计 IO 可延长最终结算，硬退出仍需外部进程管理。独立 code-review/test-runner 及用户验收尚未执行。
+
+
+## TASK-011 两工具中间版本实施自测（2026-11-13）
+
+本节为 `task/TASK-011`、设计提交 `c97ec62` 后的**未提交工作区开发自测**，不替代独立审查、test-runner 复验或用户验收。上文 TASK-006/007/009/010 的历史证据保持原样；传输相关历史记录不是当前可用功能。当前仅 `list_nodes`、`execute_command(name, command)`，没有逻辑 session_id、connect/close 或最终四工具。专用 upload/download、SFTP/SCP 与 LocalIO 运行面已删除，不保留隐藏兼容入口或自动降级。
+
+实际环境：Windows 11 10.0.26300 AMD64、CPython 3.14.8 / MSC v.1944，现有 `.venv` 中 mcp 1.30.0、AsyncSSH 2.24.1、bcrypt 5.0.0；manifest/uv.lock 无改动，无独立传输依赖可删。未安装/升级依赖、联网或连接外部节点；加密 OpenSSH 私钥认证继续使用 bcrypt 并通过。
+
+| 当前契约 | 本次实际证据 |
+| --- | --- |
+| 无状态真实 HTTP | 官方 SDK initialize/list_tools/list_nodes/ping，httpx 双向 hooks 无 Mcp-Session-Id，JSON 响应；禁 keepalive 后通过 ASGI scope.client 端口实测至少六个 TCP 连接。退出 A 后全新 SDK/HTTP 客户端 B 可继续执行不同命令，SSH 健康 handle 复用，两个命令各执行一次。 |
+| 安全/协议分层 | 每请求 Bearer、精确 Origin、Host、路由/方法、畸形 JSON/params、协议/媒体错误与业务信封保持；旧 ID 不具有授权作用。GET 独立 SSE 主动断开、DELETE 405、Last-Event-ID 400；真实 SDK 默认 body 上限恰好边界成功、超一字节 413 且不泄露正文。 |
+| 退役工具无副作用 | 两个名称带完整旧参数、缺参和恶意额外字段，sftp/scp 仅为负向字面量：HTTP200、INVALID_ARGUMENT、data=null、完整双表示。独立 sentinel 文件/目录树 bytes/集合不变，零 acquire/连接/命令；在途 long 和后续 after 各一次、健康连接不变、额度/绑定/lease 归还、审计成对，四计数不再输出。 |
+| 安全拒旧 | inline/split service 按键存在性拒绝 300/0/false/null/字符串/对象/数组及混合未来键；CLI 退出 2，尚未构造运行期，不回显值。legacy parse 拒旧而 limits=false 的忽略语义保留；split inventory limits 仍为 CONFIG_SCHEMA_INVALID。实际原生 replace 候选拒绝后 generation/catalog/秘密/活连接/固定服务对象/trust 不变，删除旧键后正常发布并继续命令。该测试把周期重扫间隔调为 10000 秒，观察真实 native hint，不把手动 reload 或纯轮询算通过。 |
+| 命令旧代归属 | 将旧传输清理的通用断言迁为 error/cancel × 删除/同名换端点的真实命令 cleanup 屏障。旧 context/lease 留在 A，B 的健康 handle 不被迟到 invalidate/release 关闭；旧命令归还自己占用的跨代共享额度，重复释放不重复归还，最终 bindings/leases 清空且 finished 一次。 |
+| exec opener | channel-open 确认延迟／真实 process 已接受但延迟交付 × 取消/期限。包装正常传播取消；仅连接级兜底，无通道或 opener 泄漏、不重放，后续显式命令可重建。不声称实现 TASK-012 的单通道 force 隔离或抗吞取消 opener。 |
+| 认证、审计、inventory | password/encrypted_key × file/console/both 网关、原命令/策略/TOFU 矩阵保留；operations 的失败参数从退役码改为 EXECUTION_FAILED，仍覆盖双端 started/finished、真实结果/warning/后续熔断。原生 Windows OVERLAPPED 事件、父目录重建和真实子进程取消资源测试继续通过；生产 watcher 未改为轮询。 |
+
+### 混合断言迁移台账
+
+| 原覆盖 | 本阶段去向/处理 |
+| --- | --- |
+| transfer integration 并行长 exec→失败调用→后续 exec | `test_retired_tools_do_not_disturb_inflight_command`；保留原健康 handle/连接、一次执行和额度归还，增强零业务 I/O 与新 HTTP 客户端复用。 |
+| transfer integration SCP pending 的通用取消/期限/不重放 | `test_real_exec_pending_open_converges_without_replay`；专用 probe/payload/commit 删去。 |
+| gateway 四工具/认证/三目的地 | `test_two_tools_http_ssh_audit` 精确两工具，保留原串/双流/EOF/no PTY、UTC/唯一 ID/审计双端/脱敏，补认证后 pin；拒绝请求、重启 env/规则/TOFU、认证失败和 shutdown 资源检查保留。 |
+| gateway LocalIO worker | 专用测试删除；通用清理完成前不可 finished/退出由命令 shutdown、inventory cleanup 屏障、sessions stubborn-reader/重复取消和 audit 慢 I/O 保留。 |
+| inventory 两组传输 T1 | `test_old_command_cleanup_keeps_original_generation` error/cancel × 删除/换端点四例矩阵；H1 split/legacy 改为同一 SDK 客户端且 ID=None，原生更新/在途 A/新 B、冻结 env/service、trust、worker 退出与 prelisten failure 保留。 |
+| sessions SCP 两项 | 删除专属 Process/入口；保留 exec 半开/重复取消、`test_invalidate_old_generation_does_not_retire_new_generation`，未保留 _retire_and_wait。 |
+| operations/audit/public models/config | TransferCounts/DTO 专用测试删除；两个通用 finished 故障参数矩阵改 EXECUTION_FAILED；全部秘密来源改用 command/name/group/tags 承载，旧路径/协议/递归/覆盖投影拒绝且双端零写入；其余严格配置/公开模型断言保留并增拒旧/退役缺席检查。 |
+| HTTP/fixture/专用文件 | 精确两工具，删除传输正向 schema 与持久 HTTP session 假设，保留发现 ALL/AND/all/*/顺序/1024 节点双表示和安全矩阵。ssh_service 只删 sftp_factory/allow_scp，不扩网络权限；transfer.py/local_io.py 及三个专用测试文件整体删除。 |
+
+### 精确自测结果与证据
+
+证据根为 `C:\Users\charleskang\.pi-desktop\scratch\11cb99ff-4809-4885-ae7d-060607e5286c`；pytest 使用 `.venv\Scripts\python.exe -B -m pytest`、`-p no:cacheprovider`、xunit1，全部 basetemp/JUnit/log 均在此根。定向文件清单与命令遵循任务设计 7.4；无新增排除项。
+
+- 定向：退出 0，**691 passed、0 failed、0 skipped，29.24 秒**；`task011-targeted-final.log/xml`。
+- inventory/native：退出 0，**142 passed、0 failed、4 skipped，11.73 秒**；`task011-inventory-final.log/xml`。四项 skip 为 POSIX 路径、Linux controller/rebuild、Linux 原生事件、Linux 取消资源。
+- 最终全量：退出 0，**1173 passed、0 failed、7 skipped，52.81 秒，无 warnings**；`task011-full-final.log/xml`。七项 skip 为上述四项、两项 Linux PTY 和既有 POSIX flock/权限。1180 项总量减少来自退役矩阵收敛，不能与历史 1351 项直接比较通过率；有效断言迁移见上表。
+- 首轮开发自测的适配失败如实保留：定向 679 passed/11 failed（新增 pin 前置检查误读不存在文件、opener 使用错误测试 Sink、样例尚有退役键）；inventory 138 passed/4 failed/4 skipped（新增测试误把本来跨代共享的 quota 当作独立 quota）。已修正测试/样例，未为通过测试修改现有 SSH 所有权或 native watcher。证据为 `task011-targeted-initial.*`、`task011-inventory-initial.*`。
+- `uv lock --check --offline`、`uv build --offline --out-dir <scratch>\task011-dist` 均退出 0；新 wheel/sdist 为 0.1.0，未使用历史 dist。归档路径/敏感文件/entrypoint/版本及成员检查通过，两包不含退役源码/编译模块，仍含 commands/ssh/inventory/reload/inventory_watch，所有包内 Python 源 bytes 与工作区一致。`task011-lock-final.log`、`task011-build-final.log`、`task011-members.log/json` 保存输出、成员与 SHA-256；`git diff --check` 通过。
+- 产物验证脚本已改为无状态两工具并拒绝退役归档模块，合成归档契约测试通过；**本轮未执行双产物隔离安装 smoke**（未授权安装，留后续验证），不将脚本维护或历史安装记录冒充新安装证据。
+
+### 当前实机步骤与剩余限制
+
+1. 管理员使用授权测试节点启动当前版本，删除旧 transfer_timeout_s；通过实际客户端官方初始化/发现，确认仅两工具、无 session 头和每请求 Bearer。
+2. 仅执行授权的无害默认 shell 命令，验证原串/无 PTY/EOF、双流、退出码/编码和审计；断开后结果未知不要自动重发。换 HTTP 连接和新客户端后再次显式调用。
+3. 独立核验并记录真实 TOFU/换钥流程、native inventory 更新与拒旧恢复；保留原固定服务字段重启边界，不运行历史文件传输步骤。
+
+**待验证而非通过：Pi-Desktop 实际 MCP 接入、实际 Linux/Windows SSH 目标、Linux 真机（包括 inotify、PTY、资源与恢复）**。仅 Windows 本地 NTFS 与隔离 loopback HTTP/SSH 有本次证据。真实 ACL 撤销/内核 overflow、网络共享、宿主强杀/永久内核 IO 等边界仍未验证。HTTP 无状态不保证跨 POST 取消路由或断开后获取结果；旧 lease/flight、16/4 额度和 300 秒连接 idle 均按本阶段保留，TASK-012/013 未提前宣称完成。

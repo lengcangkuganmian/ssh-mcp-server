@@ -19,3 +19,30 @@
 - 混合断言逐项迁移台账覆盖并行 exec、旧代清理、TOFU、三审计目的地、原生 reload；真实 HTTP 用双向头观察和实际 TCP 换连接证明无 session 依赖。
 - 已核对无独立传输专用依赖，pyproject.toml/uv.lock 预期不变；保留 AsyncSSH/bcrypt。
 - 无 UI、无关键歧义、无架构偏离，无需用户设计确认。设计阶段未运行测试/构建。
+
+## 2026-11-13 — 实施开始
+
+- 主 agent 将状态更新为开发中；fixer 按设计实施代码、测试、样例与当前使用文档，不修改流程文件、整体设计或既有任务历史，不提交。
+- 允许使用现有 .venv 定向自测、全量 pytest、uv lock --check --offline、uv build --offline；日志、JUnit、临时根和构建产物放会话 scratch，不自动升级或联网安装依赖。
+- 实施完成后由独立 test-runner 验证，再进行一次只读审查；仅修复具体在范围内缺陷，不扩展任务。
+
+## 2026-11-13 — 实施自测完成，独立验证开始
+
+- 执行者：fixer-gccode-61sol-high；按设计删除 transfer/local_io 两运行模块和三个专用测试文件，清理 SSH/ports、DTO、九错误、计数、审计投影与专用取消回调；命令 partial/清理保留。
+- MCP 仅两工具并启用 stateless；配置启动/legacy 拒旧、README/公开样例/compatibility/产物脚本同步。pyproject/uv.lock、commands/app/inventory/reload/inventory_watch 均无改动。
+- 迁移台账位于 docs/compatibility.md：并行命令、旧代 error/cancel 清理、认证/TOFU、三目的地审计、原生事件与秘密覆盖保留；新增真实 TCP 跨连接无头、退役直调零副作用、exec 两窗口取消/超时、安全拒旧和归档检查。
+- fixer 自测：定向691 passed；inventory 142 passed/4 skipped；全量1173 passed/7 skipped/0 failed，无 warnings，52.81s。七跳过为既有 Linux/POSIX 平台项。
+- uv lock --check --offline、uv build --offline、git diff --check 与 wheel/sdist 成员/源码一致性均退出0。新包位于 scratch/task011-dist，未混用历史 dist。
+- 首轮新增测试适配失败（定向11、inventory4）已修正；根因为文件存在性/Sink/quota假设和样例尚未同步，最终自测通过，原始日志保留。
+- 自测证据：scratch/task011-verification-summary.json、task011-*-final.log/xml、task011-members.json；未运行隔离安装，不冒充实际 Pi/远端/Linux 证据。
+- 现在由独立 test-runner 重跑全量/构建并核对验收证据，结果通过后提交实施，再进行一次只读代码审查。
+
+## 2026-11-13 — 独立验证通过，实施提交
+
+- 独立 test-runner 全量1180项：1173 passed、0 failed/errors、7 skipped、0 pytest warnings；pytest53.99s，外层55.176s，240秒watchdog未触发，退出0。
+- uv lock --check --offline、uv build --offline（scratch/task011-independent-dist）、git diff --check 均退出0。仅history LF→CRLF的Git提示，无空白错误。
+- 独立新wheel 68334 bytes / SHA256 72e3f7ec6e5f52d6373de5e41607ca3737b4cdc08208d270350ac1f3af93d361；sdist 70883 bytes / SHA256 b1c74115c27b19ee71069a1f0cd4ee5bb4d4162ad207d74fb5272fff2eaee733。两包无transfer/local_io或编译残留，包含命令/SSH/原生inventory模块；与fixer新构建hash一致。
+- 六项验收均有实际节点证据：HTTP hooks/至少6个TCP端口/新SDK客户端；退役直调sentinel/零acquire与并行命令；28配置组合、7 CLI值与真实native拒旧恢复；旧代4组合与exec opener4窗口；三目的地故障/安全/继承/原生Win32资源回归；样例/归档13项及文档中间版准确。
+- 独立核对混合断言迁移与fixture网络限制，未见通用覆盖丢失；pyproject/uv.lock、inventory/reload/inventory_watch与master不变。
+- 七跳过为Linux PTY两项、POSIX配置路径、Linux原生事件/资源/controller三项、POSIX flock一项。Pi/外部远端/Linux真机、真实ACL/kernel overflow/网络共享等未测；安装smoke未执行，非本任务必需，不冒充证据。
+- 证据：scratch/task011-independent.xml、task011-independent-*.log/json/diff及成员表。下一步提交实施，状态审查中，进行一次只读审查。

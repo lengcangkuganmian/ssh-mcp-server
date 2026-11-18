@@ -123,12 +123,12 @@ dist/
 
 | 角色 | Subagent 名称 | 说明 |
 |---|---|---|
-| 程序设计 | architect-gccode-61sol-xhigh | （示例：`architect-gpt6-sol-xhigh`）整体设计和任务实现设计共用，留空时使用角色文件默认配置 |
-| UI 设计 | ui-designer-gccode-61sol-xhigh | （示例：`ui-designer-gpt6-sonnet-high`）留空时使用角色文件默认配置 |
-| 代码实施 | fixer-gccode-61sol-high | （示例：`fixer-gpt6-terra-medium`）留空时使用角色文件默认配置 |
-| 代码审查 | code-reviewer-gccode-61sol-xhigh | （示例：`code-reviewer-gpt6-sonnet-xhigh`）留空时使用角色文件默认配置 |
-| 命令运行 | test-runner-gccode-61sol-medium | （示例：`test-runner-gpt6-terra-low`）构建、测试、部署和验证共用，留空时使用角色文件默认配置 |
-| 代码调研 | explorer-gccode-61sol-xhigh | （示例：`explorer-gpt6-terra-low`）留空时使用角色文件默认配置 |
+| 程序设计 | architect-gccode-6sol-xhigh | （示例：`architect-gpt6-sol-xhigh`）整体设计和任务实现设计共用，留空时使用角色文件默认配置 |
+| UI 设计 | ui-designer-gccode-6sol-xhigh | （示例：`ui-designer-gpt6-sonnet-high`）留空时使用角色文件默认配置 |
+| 代码实施 | fixer-gccode-6sol-high | （示例：`fixer-gpt6-terra-medium`）留空时使用角色文件默认配置 |
+| 代码审查 | code-reviewer-gccode-6sol-xhigh | （示例：`code-reviewer-gpt6-sonnet-xhigh`）留空时使用角色文件默认配置 |
+| 命令运行 | test-runner-gccode-6sol-medium | （示例：`test-runner-gpt6-terra-low`）构建、测试、部署和验证共用，留空时使用角色文件默认配置 |
+| 代码调研 | explorer-gccode-6sol-xhigh | （示例：`explorer-gpt6-terra-low`）留空时使用角色文件默认配置 |
 
 注：留空或当前工具不支持自定义 subagent 时，按 `agents/roles/` 中的角色文件启动 subagent，使用主 agent 的模型和角色文件中的思考强度。
 

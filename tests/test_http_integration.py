@@ -492,15 +492,27 @@ def discovery_diagnostics(capsys, caplog):
     assert_discovery_no_leaks(captured.out + captured.err + diagnostics)
 
 
+EMPTY_LIST_GUIDANCE = (
+    "本次无匹配；请移除所有过滤，调用 list_nodes({}) 查看全部节点。"
+    "若无过滤仍为空，则当前清单无节点，不要继续猜测 group/name/host。"
+)
+
+
 def assert_discovery_envelope(result):
-    """Require the entire JSON TextContent to equal the structured envelope."""
+    """Keep the first JSON exact; only successful empty lists add a fixed hint."""
     envelope = result.structuredContent
     assert set(envelope) == {"ok", "operation_id", "data", "error", "audit_warning"}
     assert isinstance(envelope["operation_id"], str) and envelope["operation_id"]
     assert envelope["audit_warning"] is False
-    assert len(result.content) == 1 and isinstance(result.content[0], types.TextContent)
+    empty_list = envelope["ok"] is True and envelope["data"] == {"nodes": []}
+    assert len(result.content) == (2 if empty_list else 1)
+    assert all(isinstance(block, types.TextContent) for block in result.content)
+    if empty_list:
+        assert result.isError is False
+        assert result.content[1].text == EMPTY_LIST_GUIDANCE
     assert json.loads(result.content[0].text) == envelope
-    assert_discovery_no_leaks(result.content[0].text)
+    for block in result.content:
+        assert_discovery_no_leaks(block.text)
     assert_discovery_no_leaks(json.dumps(envelope, ensure_ascii=False))
     return envelope
 
@@ -569,6 +581,18 @@ def test_list_nodes_discovery_schema_and_filter_matrix(http_service, discovery_i
         async with discovery_session(http_service, config) as (session, tools, calls, _):
             assert [tool.name for tool in tools] == ["list_nodes", "connect_node", "execute_command", "close_session"]
             tool = tools[0]
+            assert tool.description.startswith(
+                "不知道节点名或组名时，第一步仅调用 list_nodes({})（或无参数）")
+            for fragment in ("无需用户提供 group/host", "不要猜参数", "仅知道精确值时才筛选",
+                             "不接受 item/host", "不做参数归一化"):
+                assert fragment in tool.description
+            connect = tools[1]
+            for fragment in ("name 必须取自 list_nodes 返回结果", "全局唯一", "不需要 group",
+                             "不能用 host/item 替代 name"):
+                assert fragment in connect.description
+            assert connect.inputSchema["required"] == ["name"]
+            assert set(connect.inputSchema["properties"]) == {"name"}
+            assert connect.inputSchema["additionalProperties"] is False
             for fragment in ("省略", "无参数", "{}", "配置顺序", "全部", "公开元数据", "name", "group",
                              "精确", "区分大小写", "AND", "ALL", "空 tags", "all", "*", "字面值",
                              "空列表", "先调用 list_nodes", "name", "session_id",
@@ -592,6 +616,9 @@ def test_list_nodes_discovery_schema_and_filter_matrix(http_service, discovery_i
             }
             for fragment in ("可省略", "全部", "精确", "ALL", "[]", "AND"):
                 assert fragment in tags["description"]
+            for prop in schema["properties"].values():
+                for fragment in ("省略整个字段", "空串", "空格", "null", "all", "*", "字面值", "区分大小写"):
+                    assert fragment in prop["description"]
             public = tool.outputSchema["$defs"]["PublicNode"]
             assert set(public["properties"]) == {"name", "group", "tags", "description", "os_type"}
             assert public["additionalProperties"] is False
@@ -629,21 +656,42 @@ def test_list_nodes_discovery_schema_and_filter_matrix(http_service, discovery_i
 
 
 @pytest.mark.parametrize("empty", [False, True], ids=["ordinary", "empty"])
-def test_list_nodes_no_literal_matches_and_empty_catalog(http_service, empty, discovery_diagnostics):
+def test_list_nodes_no_literal_matches_and_empty_catalog(http_service, empty, discovery_diagnostics, monkeypatch):
     """H09/H10: unknown literals do not trigger a full listing, nor need a group."""
     config = {"groups": [] if empty else [
         {"name": "ordinary", "defaults": discovery_defaults(), "nodes": [{"name": "ordinary"}]},
     ]}
     expected = [] if empty else [{"name": "ordinary", "group": "ordinary", "tags": [], "description": ""}]
+    queries, connections = [], []
+    original_query = Catalog.list_nodes
+
+    def query(catalog, filters):
+        queries.append(filters.model_dump(mode="json", exclude_unset=True))
+        return original_query(catalog, filters)
+
+    async def connect(*args, **kwargs):
+        connections.append(True)
+        raise AssertionError("discovery must never connect")
+
+    monkeypatch.setattr(Catalog, "list_nodes", query)
 
     async def scenario():
-        async with discovery_session(http_service, config) as (session, _, calls, _):
+        async with discovery_session(http_service, config) as (session, _, calls, runtime):
+            monkeypatch.setattr(runtime.runner.sessions, "reserve_connect", connect)
             assert_discovery_success(await session.call_tool("list_nodes"), expected)
             assert_discovery_success(await session.call_tool("list_nodes", {}), expected)
             assert "arguments" not in calls[0] and calls[1]["arguments"] == {}
             for field in ("name", "group"):
                 for value in ("all", "*"):
                     assert_discovery_success(await session.call_tool("list_nodes", {field: value}), [])
+            for filters in ({"name": "UNMATCHED_FILTER_SENTINEL"}, {"group": "UNMATCHED_FILTER_SENTINEL"},
+                            {"tags": ["UNMATCHED_FILTER_SENTINEL"]}):
+                result = await session.call_tool("list_nodes", filters)
+                assert_discovery_success(result, [])
+                assert "UNMATCHED_FILTER_SENTINEL" not in result.model_dump_json()
+            assert queries == [call.get("arguments", {}) for call in calls]
+            assert len(calls) == 9 and all(call["name"] == "list_nodes" for call in calls)
+            assert connections == []
     asyncio.run(scenario())
 
 
@@ -654,13 +702,21 @@ def test_list_nodes_invalid_filters_are_stable_and_redacted(http_service, discov
         {"name": None}, {"group": None}, {"tags": None}, {"tags": "DIAGNOSTIC_SENTINEL"},
         {"tags": [True]}, {"tags": [""]}, {"tags": [" DIAGNOSTIC_SENTINEL"]},
         {"name": True}, {"group": 7}, {"host": "DIAGNOSTIC_SENTINEL"},
-        {"all": True}, {"all": False},
+        {"all": True}, {"all": False}, {"item": "DIAGNOSTIC_SENTINEL"},
+        {"name": " "}, {"group": " "}, {"tags": [" "]},
     ]
 
     async def scenario():
         async with discovery_session(http_service, {"groups": []}) as (session, _, _, _):
             for filters in cases:
                 assert_discovery_failure(await session.call_tool("list_nodes", filters), "INVALID_ARGUMENT")
+            from ssh_mcp_server.errors import public_message
+            assert public_message("INVALID_ARGUMENT") == (
+                "工具参数无效；请先检查工具参数。发现节点时调用 list_nodes({})，不填筛选；"
+                "连接时使用返回的 name 调用 connect_node；仅执行或关闭时需要先 connect_node 获取 session_id。")
+            for args in ({"name": "ordinary", "group": "ordinary"},
+                         {"item": "DIAGNOSTIC_SENTINEL"}, {"host": "DIAGNOSTIC_SENTINEL"}):
+                assert_discovery_failure(await session.call_tool("connect_node", args), "INVALID_ARGUMENT")
     asyncio.run(scenario())
 
 

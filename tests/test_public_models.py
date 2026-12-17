@@ -15,12 +15,13 @@ from test_catalog import node
 
 @pytest.mark.parametrize("value", [
     [], False, "", 1, {"name": None}, {"group": None}, {"tags": None},
-    {"name": ""}, {"name": " leading"}, {"group": "trailing "},
+    {"name": ""}, {"name": " "}, {"group": " "}, {"tags": [" "]},
+    {"name": " leading"}, {"group": "trailing "},
     {"name": "x" * 129}, {"name": 1}, {"name": True}, {"group": []},
     {"tags": "a"}, {"tags": [True]}, {"tags": [1]}, {"tags": [""]},
     {"tags": [" a"]}, {"tags": {}},
     *({key: "INPUT_SENTINEL"} for key in (
-        "host", "port", "username", "password", "private_key", "passphrase", "os_type", "limit",
+        "item", "host", "port", "username", "password", "private_key", "passphrase", "os_type", "limit",
     )),
 ])
 def test_input_rejects_wrong_types_null_labels_and_connections(value):
@@ -73,7 +74,8 @@ def test_public_node_and_envelope_only_serialize_allowlisted_fields():
 def test_public_error_accepts_only_fixed_codes_and_messages():
     for code in PUBLIC_CODES:
         assert PublicError(code=code, message=public_message(code)).code == code
-    for code, message in (("INPUT_SENTINEL", "arbitrary"), ("INTERNAL_ERROR", "INPUT_SENTINEL"), ("TOKEN_MISSING", "no")):
+    for code, message in (("INPUT_SENTINEL", "arbitrary"), ("INTERNAL_ERROR", "INPUT_SENTINEL"),
+                          ("INVALID_ARGUMENT", "INPUT_SENTINEL"), ("TOKEN_MISSING", "no")):
         with pytest.raises(ValidationError):
             PublicError(code=code, message=message)
     with pytest.raises(ValidationError):

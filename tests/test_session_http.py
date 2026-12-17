@@ -35,6 +35,7 @@ async def raw_call(client, url, name, arguments=None, *, omit=False, extra=None)
     payload = result['structuredContent']
     assert set(payload) == {'ok', 'operation_id', 'data', 'error', 'audit_warning'}
     assert result['isError'] is (not payload['ok'])
+    assert len(result['content']) == 1 and result['content'][0]['type'] == 'text'
     assert json.loads(result['content'][0]['text']) == payload
     assert FAKE_PASSWORD not in response.text and 'PRIVATE_DIAGNOSTIC' not in response.text
     return payload

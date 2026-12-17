@@ -18,7 +18,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 from conftest import FAKE_TOKEN
 from inventory_support import settle_manager
-from test_http_integration import protocol_headers
+from test_http_integration import EMPTY_LIST_GUIDANCE, protocol_headers
 
 TOOLS = ('list_nodes', 'connect_node', 'execute_command', 'close_session')
 TARGETS = ('file', 'console', 'both-file', 'both-console')
@@ -33,7 +33,11 @@ def assert_envelope(result, expected_code=None):
     assert str(UUID(payload['operation_id'])) == payload['operation_id']
     assert type(payload['ok']) is bool and type(payload['audit_warning']) is bool
     assert result['isError'] is (not payload['ok'])
-    assert len(result['content']) == 1
+    empty_list = payload['ok'] is True and payload['data'] == {'nodes': []}
+    assert len(result['content']) == (2 if empty_list else 1)
+    assert all(block['type'] == 'text' for block in result['content'])
+    if empty_list:
+        assert result['content'][1]['text'] == EMPTY_LIST_GUIDANCE
     assert json.loads(result['content'][0]['text']) == payload
     if expected_code is not None:
         assert payload['error']['code'] == expected_code

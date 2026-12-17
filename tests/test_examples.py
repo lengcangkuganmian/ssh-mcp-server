@@ -3,7 +3,6 @@ import ast
 import json
 import shutil
 import re
-import textwrap
 from dataclasses import asdict
 import pytest
 
@@ -134,7 +133,7 @@ def test_example_client_real_http(http_service, monkeypatch, capsys, empty):
 @pytest.mark.ssh_integration
 @pytest.mark.parametrize('fail_after_execute', [False, True], ids=['success', 'finally-close'])
 def test_readme_four_tool_snippet_real_http(http_service, ssh_service, fail_after_execute):
-    """Execute the shipped fenced block verbatim against inert SSH, never a shell."""
+    """Run the documented JSON sequence with fixture values against inert SSH."""
     import asyncio
     import hashlib
     import uuid
@@ -143,12 +142,28 @@ def test_readme_four_tool_snippet_real_http(http_service, ssh_service, fail_afte
     from mcp.client.streamable_http import streamable_http_client
     from conftest import FAKE_PASSWORD, FAKE_TOKEN
 
-    blocks = re.findall(r'^```python\n(.*?)^```', (ROOT / 'README.md').read_text(encoding='utf-8'), re.M | re.S)
+    blocks = re.findall(r'^```json\n(.*?)^```', (ROOT / 'README.md').read_text(encoding='utf-8'), re.M | re.S)
     snippets = [block for block in blocks if '"connect_node"' in block]
     assert len(snippets) == 1
-    compiled = compile('async def readme_example(session):\n' + textwrap.indent(snippets[0], '    '), '<README-four-tools>', 'exec')
-    namespace = {'print': lambda *_: None}
-    exec(compiled, namespace)
+    requests = [json.loads(line) for line in snippets[0].splitlines()]
+    assert [request['name'] for request in requests] == [
+        'list_nodes', 'list_nodes', 'connect_node', 'execute_command', 'close_session']
+    assert requests[0]['arguments'] == {}
+    assert requests[1]['arguments'] == {'group': 'example-group'}
+    assert requests[2]['arguments'] == {'name': 'example-node'}
+    assert requests[3]['arguments'] == {'session_id': '<returned-session-id>', 'command': 'pwd'}
+    assert requests[4]['arguments'] == {'session_id': '<returned-session-id>'}
+
+    async def readme_example(session):
+        for request in requests[:3]:
+            result = await session.call_tool(**request)
+            if request['name'] == 'list_nodes':
+                assert [node['name'] for node in result.structuredContent['data']['nodes']] == ['example-node']
+        session_id = result.structuredContent['data']['session_id']
+        try:
+            await session.call_tool(requests[3]['name'], requests[3]['arguments'] | {'session_id': session_id})
+        finally:
+            await session.call_tool(requests[4]['name'], requests[4]['arguments'] | {'session_id': session_id})
     calls, commands = [], []
 
     async def handler(process):
@@ -161,7 +176,7 @@ def test_readme_four_tool_snippet_real_http(http_service, ssh_service, fail_afte
 
     async def scenario():
         async with ssh_service(process_factory=handler) as ssh:
-            config = {'groups': [{'name': 'readme', 'nodes': [{'name': 'my-node', 'host': '127.0.0.1',
+            config = {'groups': [{'name': 'example-group', 'nodes': [{'name': 'example-node', 'host': '127.0.0.1',
                       'port': ssh.port, 'username': 'TEST_ONLY_USER', 'password': {'value': FAKE_PASSWORD}}]}],
                       'filter': {'mode': 'whitelist', 'whitelist': ['pwd']}}
             async with http_service(config=config) as runtime:
@@ -189,15 +204,15 @@ def test_readme_four_tool_snippet_real_http(http_service, ssh_service, fail_afte
                                     return result
                             if fail_after_execute:
                                 with pytest.raises(RuntimeError, match='TEST_ONLY_CLIENT_FAILURE'):
-                                    await namespace['readme_example'](Observed())
+                                    await readme_example(Observed())
                             else:
-                                await namespace['readme_example'](Observed())
+                                await readme_example(Observed())
                             assert get_id() is None
-                assert [call[0] for call in calls] == ['list_nodes', 'connect_node', 'execute_command', 'close_session']
-                session_id = calls[1][2]['session_id']
-                if (calls[2][1] != {'session_id': session_id, 'command': 'pwd'}
-                        or calls[3][1] != {'session_id': session_id, 'force': False}
-                        or calls[3][2] != {'session_id': session_id, 'closed': True}):
+                assert [call[0] for call in calls] == [request['name'] for request in requests]
+                session_id = calls[2][2]['session_id']
+                if (calls[3][1] != {'session_id': session_id, 'command': 'pwd'}
+                        or calls[4][1] != {'session_id': session_id}
+                        or calls[4][2] != {'session_id': session_id, 'closed': True}):
                     raise AssertionError('README logical ID propagation/close contract')
                 manager = runtime.runner.sessions
                 counts = (len(manager._sessions), sum(len(pool.physicals) for pool in manager._pools.values()),
@@ -211,7 +226,7 @@ def test_readme_four_tool_snippet_real_http(http_service, ssh_service, fail_afte
             rows = [json.loads(line) for line in runtime.snapshot.logging.path.read_text(encoding='utf-8').splitlines()]
             selected = [row for row in rows if row.get('tool')]
             assert [row['tool'] for row in selected] == [name for name, _, _ in calls for _ in range(2)]
-            assert [row['event'] for row in selected] == ['started', 'finished'] * 4
+            assert [row['event'] for row in selected] == ['started', 'finished'] * 5
             reference = hashlib.sha256(session_id.encode()).hexdigest()
             for index in range(0, len(selected), 2):
                 assert selected[index]['operation_id'] == selected[index + 1]['operation_id']

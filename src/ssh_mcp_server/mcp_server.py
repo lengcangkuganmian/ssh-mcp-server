@@ -46,14 +46,14 @@ def _tool_schema() -> dict[str, Any]:
         "properties": {
             "name": {
                 "type": "string", "minLength": 1, "maxLength": 128,
-                "description": "可省略；节点名精确匹配且区分大小写；all 和 * 是普通字面值，不代表全部。",
+                "description": "可省略；不筛选时省略整个字段，不用空串、空格、null、all 或 * 表示全部。节点名精确匹配且区分大小写；all 和 * 是普通字面值，不代表全部；与其他筛选按 AND 组合。",
             },
             "group": {
                 "type": "string", "minLength": 1, "maxLength": 128,
-                "description": "可省略；组名精确匹配且区分大小写；all 和 * 是普通字面值，不代表全部；与其他筛选按 AND 组合。",
+                "description": "可省略；不筛选时省略整个字段，不用空串、空格、null、all 或 * 表示全部。组名精确匹配且区分大小写；all 和 * 是普通字面值，不代表全部；与其他筛选按 AND 组合。",
             },
             "tags": {
-                "description": "可省略；数组内全部标签须精确匹配（ALL）；[] 无标签限制；与其他筛选按 AND 组合。",
+                "description": "可省略；不筛选时省略整个字段，不用空串、空格、null、all 或 * 表示全部。数组内全部标签须精确匹配且区分大小写（ALL）；all 和 * 是普通标签字面值；[] 无标签限制；与其他筛选按 AND 组合。",
                 "type": "array", "items": {
                     "type": "string", "minLength": 1, "maxLength": 128,
                 },
@@ -81,10 +81,13 @@ class McpAdapter:
         self.tool = types.Tool(
             name="list_nodes",
             description=(
+                "不知道节点名或组名时，第一步仅调用 list_nodes({})（或无参数）；无需用户提供 group/host，不要猜参数。"
+                "仅知道精确值时才筛选；不筛选时省略整个字段，不用空串、空格、null、all 或 * 表示全部。"
                 "发现可操作节点：省略全部筛选参数（无参数或 {}）时，按配置顺序返回全部节点的公开元数据。"
                 "name、group 精确匹配且区分大小写；多个筛选条件按 AND 组合，tags 中所有标签均须匹配（ALL），"
                 "空 tags 数组不限制标签。all 和 * 在 name/group 中均为普通字面值，不是通配符；无匹配时返回空列表。"
-                "客户端应先调用 list_nodes 获取节点 name，再 connect_node 获得 session_id，使用 ID 执行和关闭；"
+                "不接受 item/host 参数，不做参数归一化。客户端应先调用 list_nodes 获取节点 name，"
+                "再 connect_node 获得 session_id，使用 ID 执行和关闭；"
                 "本工具不验证 SSH 连通性，也不返回连接信息或凭据。"
             ),
             inputSchema=_tool_schema(),
@@ -103,10 +106,13 @@ class McpAdapter:
             outputSchema=ToolResult[CommandData].model_json_schema(),
         )
         self.connect_tool = types.Tool(
-            name="connect_node", description="显式连接配置节点并创建新的逻辑 session_id。",
+            name="connect_node", description=(
+                "显式连接配置节点并创建新的逻辑 session_id。name 必须取自 list_nodes 返回结果，"
+                "节点名全局唯一，不需要 group；不能用 host/item 替代 name。"),
             inputSchema={"type": "object", "additionalProperties": False,
                          "required": ["name"], "properties": {
-                             "name": {"type": "string", "minLength": 1, "maxLength": 128}}},
+                             "name": {"type": "string", "minLength": 1, "maxLength": 128,
+                                      "description": "取自 list_nodes 返回结果的全局唯一节点名；不需要 group，不能用 host/item 替代。"}}},
             outputSchema=ToolResult[ConnectNodeData].model_json_schema())
         self.close_tool = types.Tool(
             name="close_session", description="关闭逻辑 ID；force 局部取消该 ID 的在途命令，远端结果可能未知。",
@@ -175,8 +181,14 @@ class McpAdapter:
                     "message": public_message("INTERNAL_ERROR")},
                 "audit_warning": envelope.audit_warning if envelope is not None else False}
             text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        content = [types.TextContent(type="text", text=text)]
+        if (request.params.name == "list_nodes" and payload["ok"]
+                and payload["data"]["nodes"] == []):
+            content.append(types.TextContent(type="text", text=(
+                "本次无匹配；请移除所有过滤，调用 list_nodes({}) 查看全部节点。"
+                "若无过滤仍为空，则当前清单无节点，不要继续猜测 group/name/host。")))
         return types.ServerResult(types.CallToolResult(
-            content=[types.TextContent(type="text", text=text)],
+            content=content,
             structuredContent=payload, isError=not payload["ok"]))
 
     async def _dispatch_tool(self, request):

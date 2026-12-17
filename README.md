@@ -35,6 +35,28 @@ uv run --locked ssh-mcp-server --config .\config.json
 
 在 MCP 客户端中选择 Streamable HTTP，配置地址 `http://127.0.0.1:8765/mcp`，并在每次请求中携带请求头 `Authorization: Bearer <服务Token>`。
 
+## AI 工具调用流程
+
+更新服务后，客户端需重新获取工具定义（`tools/list`；必要时刷新或重连），避免沿用缓存说明。
+
+1. 不知道节点名或组名时，第一步**仅调用 `list_nodes({})`（或无参数）**。无需用户提供 `group`/`host`，不要猜参数；返回按配置顺序排列的全部公开节点元数据，不会连接 SSH。
+2. 只有已知精确值时才可选筛选，例如 `group`。`name`、`group`、标签均精确匹配且区分大小写，字段间为 AND，标签间为 ALL；`tags: []` 不限制标签。不筛选应省略整个字段，不用空串、空格、`null`、`all` 或 `*` 表示全部；`all`/`*` 仍是合法普通字面值，不是通配符。不接受 `item`/`host`，也不自动修剪或归一化参数。
+3. 从结果中选择全局唯一的 `name` 调用 `connect_node`，不需要 `group`，不能用 `host`/`item` 替代。保存返回的 `data.session_id`，用于执行命令和关闭连接。
+
+以下为按顺序发送的 `tools/call` 参数示例（每行是独立的 JSON 对象）；`example-group`/`example-node` 须替换为实际列表返回值，`<returned-session-id>` 须替换为连接返回值。第二步筛选可跳过，示例不含主机或凭据：
+
+```json
+{"name":"list_nodes","arguments":{}}
+{"name":"list_nodes","arguments":{"group":"example-group"}}
+{"name":"connect_node","arguments":{"name":"example-node"}}
+{"name":"execute_command","arguments":{"session_id":"<returned-session-id>","command":"pwd"}}
+{"name":"close_session","arguments":{"session_id":"<returned-session-id>"}}
+```
+
+- `INVALID_ARGUMENT`：先检查对应工具参数；发现节点用不带筛选的 `list_nodes({})`，再使用返回的 `name` 连接；仅执行/关闭需要先连接取得 `session_id`，列清单无需先连接。
+- 成功但 `data.nodes` 为空：移除所有过滤，调用 `list_nodes({})` 查全部；无过滤仍空则当前清单无节点，不要继续猜 `group`/`name`/`host`。服务不会自动放宽筛选或额外查询/连接。
+- 每次响应的首个 JSON 文本与 `structuredContent` 相同；仅成功空列表会附加第二个固定文本块说明上述恢复方法，仍为 `isError: false`，不会改变数据或输出结构。
+
 ## 配置文件
 
 `config.json` 和 `config.inventory.json` 必须保存为 **UTF-8 无 BOM 的严格 JSON**，不能包含注释、尾随逗号或重复键；不接受未知字段。

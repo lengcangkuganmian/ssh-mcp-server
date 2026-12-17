@@ -51,7 +51,7 @@ _MESSAGES = {
     "WATCH_DEGRADED": "目录监视已停用；修复后重启。",
     "WATCH_SHUTDOWN_INCOMPLETE": "目录通知取消未完成；需结束进程回收。",
     "STARTUP_INTERNAL": "内部启动失败。",
-    "INVALID_ARGUMENT": "工具参数无效；请先 connect_node 获取 session_id，并按工具结构调用。",
+    "INVALID_ARGUMENT": "工具参数无效；请先检查工具参数。发现节点时调用 list_nodes({})，不填筛选；连接时使用返回的 name 调用 connect_node；仅执行或关闭时需要先 connect_node 获取 session_id。",
     "SESSION_ID_REQUIRED": "必须提供 session_id；请先调用 connect_node。",
     "SESSION_UNAVAILABLE": "逻辑连接不可用；请显式重新连接。",
     "SESSION_BUSY": "逻辑连接正在执行操作。",

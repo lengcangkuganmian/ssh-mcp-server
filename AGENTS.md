@@ -28,7 +28,7 @@
 ## 2. 任务分级（自动判断，用户可随时覆盖）
 
 ### 轻量任务（问答 / 小修 / 一次性探索）
-不写文档、不建 `PLAN.md`、不建分支、跳过 `review-agent`。符合直接修改边界则主 Agent 直接改，否则派一次 `code-agent`。
+不写文档、不建 `PLAN.md`、跳过 `review-agent`（涉及 Git 提交时仍须遵守第 5 节分支规范）。符合直接修改边界则主 Agent 直接改，否则派一次 `code-agent`。
 
 ### 标准任务（独立脚本 / 单一功能 / 中型重构）
 不落盘设计文档、不建 `PLAN.md`。
@@ -79,16 +79,23 @@
 
 - **证据优先**：不凭 `code-agent` 口头汇报结案；交付前主 Agent 必须核对最新的真实构建/测试/运行输出。
 - **安全红线**：绝不将密钥、Token、凭据写入任何纳入 Git 的文件（统一放 `.env` 并确保加入 `.gitignore`）。
-- **轻量 Git**：每完成一个可运行节点做小步可回滚提交（简明 Conventional Commits）；高风险大重构可选开分支；未经用户明确要求不执行 `git push`。
+- **Git 分支与提交规范**：
+  - **禁止直接提交主分支**：除非用户明确说明，否则不要在主分支（如 `main` / `master`）直接提交；所有需要提交的改动均须先从主分支切出对应分支开发，完成后再合并回主分支。
+  - **分支命名**：修复问题用 `fix/...`，新功能用 `feat/...`，文档编写用 `docs/...`（其他改动按 `refactor/...`、`chore/...` 等 Conventional Commits 前缀命名）。
+  - **合并方式**：合并回主分支时**必须使用非快进合并（`git merge --no-ff`）**，禁止快速合并（fast-forward），以保留清晰的分支提交与合并历史。
+  - **提交与推送**：每完成一个可运行节点做小步可回滚提交（简明 Conventional Commits）；未经用户明确要求不执行 `git push`。
 
 ---
 
-## 6. Project Context（复制到具体项目后填写，无内容可删）
+## 6. Project Context
 
-- **技术栈 / 运行环境**：<!-- 例如：Python 3.12 + uv / Node 22 + pnpm / Windows PowerShell -->
+- **技术栈 / 运行环境**：Python >= 3.14 + `uv`（`.venv`），本地开发与测试在 Windows PowerShell；核心依赖 `mcp`（Streamable HTTP）、`starlette`、`uvicorn`、`asyncssh`、`pydantic`，构建后端 `uv_build`。
 - **常用命令**：
-  - 构建：`<!-- 如 pnpm build -->`
-  - 测试：`<!-- 如 pytest / pnpm test -->`
-  - 检查：`<!-- 如 ruff check / pnpm tsc --noEmit -->`
+  - 安装依赖：`uv sync --locked --python 3.14`
+  - 构建：`uv build`
+  - 测试：`uv run --locked python -m pytest`
+  - 启动验证：`uv run --locked ssh-mcp-server --config .\config.json`（默认读取当前目录 `.env`）
+  - 检查：`uv lock --check --python 3.14`、`git diff --check`
 - **重要约定与踩坑备忘（Gotchas）**：
-  - <!-- 仅记录项目特有的非显而易见约束；每次踩坑后随手补 1 行，越用越准 -->
+  - **目录与端口隔离**：开发、测试与验证均在本机 `ssh-mcp-server-dev` 目录进行，验证服务使用 **`5002`** 端口；实际运行在隔壁 `..\ssh-mcp-server` 目录，占用 **`5001`** 端口，开发测试切勿占用 `5001` 端口或修改运行目录。
+  - **配置与敏感信息**：`config.json` / `config.inventory.json` 必须为 UTF-8 无 BOM 严格 JSON（禁注释、尾随逗号与未知字段）；Token 与 SSH 密码/口令统一放 `.env`（不纳入 Git）。

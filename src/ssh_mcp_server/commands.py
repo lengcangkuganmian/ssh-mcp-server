@@ -9,6 +9,7 @@ from .errors import OperationError
 from .models import CommandData, Limits, OperationContext
 from .operations import OperationOutcome, OperationRunner, _settle
 from .policy import CompiledCommandPolicy
+from .switch_cli import require_supported
 
 
 class _OutputLimit(Exception):
@@ -116,24 +117,39 @@ class CommandService:
             async with asyncio.timeout_at(context.deadline_monotonic):
                 if operation.cancel_reason:
                     raise OperationError(operation.cancel_reason)
-                if not self.policy.allows(command):
+                switch = operation.node.os_type in {"ios", "vrp"}
+                require_supported(operation.node)
+                allowed = (self.policy.allows_switch(command, operation.node.template)
+                           if switch else self.policy.allows(command))
+                if not allowed:
                     raise OperationError("COMMAND_REJECTED")
                 if context.remaining_s() == 0:
                     raise OperationError("OPERATION_TIMEOUT")
-                operation.exec_attempted = True
-                operation.attempt = operation.physical.transport.begin_exec(command, operation)
-                channel = await operation.attempt.wait_started()
-                operation.readers = [asyncio.create_task(state.read(channel.stdout, 0)),
-                                     asyncio.create_task(state.read(channel.stderr, 1))]
-                done, _ = await asyncio.wait(operation.readers, return_when=asyncio.FIRST_EXCEPTION)
-                for reader in done:
-                    reader.result()
-                await channel.wait_closed()
-                status = channel.exit_status
-                if status is None or status < 0 or getattr(channel, "exit_signal", None):
-                    code, status = "EXECUTION_FAILED", None
-                elif status:
-                    code = "REMOTE_EXIT_NONZERO"
+                if switch:
+                    cli = getattr(operation.physical.transport, "switch_cli", None)
+                    if cli is None:
+                        raise OperationError("SWITCH_UNSUPPORTED")
+                    operation.attempt = cli
+                    operation.exec_attempted = True
+                    body, device_error = await cli.query(command)
+                    state.parts[0].append(body)
+                    if device_error:
+                        code = "SWITCH_DEVICE_ERROR"
+                else:
+                    operation.exec_attempted = True
+                    operation.attempt = operation.physical.transport.begin_exec(command, operation)
+                    channel = await operation.attempt.wait_started()
+                    operation.readers = [asyncio.create_task(state.read(channel.stdout, 0)),
+                                         asyncio.create_task(state.read(channel.stderr, 1))]
+                    done, _ = await asyncio.wait(operation.readers, return_when=asyncio.FIRST_EXCEPTION)
+                    for reader in done:
+                        reader.result()
+                    await channel.wait_closed()
+                    status = channel.exit_status
+                    if status is None or status < 0 or getattr(channel, "exit_signal", None):
+                        code, status = "EXECUTION_FAILED", None
+                    elif status:
+                        code = "REMOTE_EXIT_NONZERO"
         except _OutputLimit:
             state.limit_confirmed = True
             code = "OUTPUT_LIMIT_EXCEEDED"

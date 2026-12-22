@@ -253,6 +253,16 @@ class ConnectNodeData(StrictModel):
     session_id: str = Field(min_length=1, max_length=128)
     name: str
     idle_timeout_s: float
+    mode: Literal["user", "privileged"] | None = None
+    query_mode: Literal["whitelist"] | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        value = handler(self)
+        if self.mode is None:
+            value.pop("mode", None)
+            value.pop("query_mode", None)
+        return value
 
 
 class CloseSessionInput(StrictModel):

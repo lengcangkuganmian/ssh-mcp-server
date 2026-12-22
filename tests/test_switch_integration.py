@@ -1,0 +1,247 @@
+"""Task 2 real AsyncSSH and official HTTP MCP read-only switch acceptance."""
+
+import asyncio
+import json
+import time
+
+import asyncssh
+import pytest
+
+from inventory_support import settle_manager
+from switch_support import call, switch_sdk, switch_server
+from ssh_mcp_server.known_hosts import Endpoint, canonical_public_key
+
+pytestmark = [pytest.mark.http_integration, pytest.mark.ssh_integration]
+
+
+@pytest.mark.parametrize("os_type,privileged", [("ios", False), ("ios", True), ("vrp", False)])
+def test_official_HTTP_5002_switch_readonly_round_trip(ssh_service, http_service, os_type, privileged):
+    async def scenario():
+        async with switch_server(ssh_service, os_type, privileged=privileged) as sim:
+            document = sim.document(max_connections_per_node=2, max_sessions_per_connection=10)
+            document["groups"][0]["nodes"][0]["host_key_sha256"] = sim.ssh.host_key.get_fingerprint('sha256')
+            async with http_service(config=document, environ=sim.environment, listener_port=5002) as runtime:
+                assert runtime.url == "http://127.0.0.1:5002/mcp"
+                async with switch_sdk(runtime) as sdk:
+                    tools = (await sdk.list_tools()).tools
+                    assert [tool.name for tool in tools] == [
+                        "list_nodes", "connect_node", "execute_command", "close_session"]
+                    assert tools[2].inputSchema["required"] == ["session_id", "command"]
+                    found = await call(sdk, "list_nodes")
+                    assert found["ok"] and found["data"]["nodes"][0]["os_type"] == os_type
+                    connected = await call(sdk, "connect_node", name="edge")
+                    assert connected["ok"], connected
+                    data = connected["data"]
+                    assert data["mode"] == ("privileged" if privileged else "user")
+                    assert data["query_mode"] == "whitelist"
+                    sid = data["session_id"]
+                    manager = runtime.runner.sessions
+                    for count in (1, 2):
+                        result = await call(sdk, "execute_command", session_id=sid, command=sim.query)
+                        assert result["ok"], result
+                        assert result["data"]["stdout"] == f"模拟版本 {count}\nbody > # text"
+                        assert result["data"]["stderr"] == "" and result["data"]["exit_code"] is None
+                    idle = manager._sessions[sid].idle_since
+                    before = list(sim.commands)
+                    for command in ("configure terminal", sim.query + "; secret-input", "show running-config"):
+                        rejected = await call(sdk, "execute_command", session_id=sid, command=command)
+                        assert rejected["error"]["code"] == "COMMAND_REJECTED"
+                    assert sim.commands == before
+                    assert manager._sessions[sid].idle_since == idle
+                    other = await call(sdk, "connect_node", name="edge")
+                    other_id = other["data"]["session_id"]
+                    assert manager._sessions[sid].physical is not manager._sessions[other_id].physical
+                    assert len(sim.ssh.connections) == 2
+                    capacity = await call(sdk, "connect_node", name="edge")
+                    assert capacity["error"]["code"] == "NODE_CAPACITY_EXCEEDED"
+                    for current in (sid, other_id):
+                        assert (await call(sdk, "close_session", session_id=current))["ok"]
+                    assert sim.commands == [sim.initialize, sim.query, sim.query, sim.initialize, sim.exit, sim.exit]
+                    assert all(command is None and term == "vt100" and size[:2] == (120, 40)
+                               for command, term, size in sim.requests)
+                    assert not manager._sessions
+                records = [json.loads(line) for line in runtime.snapshot.logging.path.read_text(
+                    encoding="utf-8").splitlines()]
+                execute = [r for r in records if r.get("tool") == "execute_command"]
+                assert execute and all("command" not in r["inputs"] for r in execute)
+                serialized = json.dumps(records)
+                for private in (sim.password, sim.token, sid, "PRIVATE_LOGIN_BANNER", "secret-input"):
+                    assert private not in serialized
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("source", ["fingerprint", "known_hosts"])
+def test_switch_trust_conflicts_precede_password_and_preserve_pins(ssh_service, http_service, source):
+    async def scenario():
+        async with switch_server(ssh_service) as sim:
+            document = sim.document()
+            other = asyncssh.generate_private_key("ssh-ed25519")
+            document["groups"][0]["nodes"][0]["host_key_sha256"] = (
+                other if source == "fingerprint" else sim.ssh.host_key).get_fingerprint('sha256')
+            async with http_service(config=document, environ=sim.environment) as runtime:
+                store = runtime.runner.sessions.factory.store
+                if source == "known_hosts":
+                    endpoint = Endpoint.from_node(runtime.snapshot.nodes[0])
+                    async with store.endpoint_lock(endpoint):
+                        await store.commit(endpoint, canonical_public_key(other), deadline=time.monotonic() + 3)
+                previous = store.path.read_bytes() if store.path.exists() else None
+                async with switch_sdk(runtime) as sdk:
+                    result = await call(sdk, "connect_node", name="edge")
+                    assert result["error"]["code"] == "HOST_KEY_CHANGED" and result["data"] is None
+                assert sim.ssh.methods == [] and sim.ssh.users == []
+                assert sim.commands == [] and sim.requests == []
+                assert not runtime.runner.sessions._sessions
+                assert (store.path.read_bytes() if store.path.exists() else None) == previous
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("os_type", ["ios", "vrp"])
+def test_switch_initialization_error_has_no_ID_or_retry(ssh_service, http_service, os_type):
+    async def scenario():
+        async with switch_server(ssh_service, os_type, init_error=True) as sim:
+            async with http_service(config=sim.document(), environ=sim.environment) as runtime:
+                async with switch_sdk(runtime) as sdk:
+                    result = await call(sdk, "connect_node", name="edge")
+                    assert result["error"]["code"] == "SWITCH_INIT_FAILED" and result["data"] is None
+                    await settle_manager(runtime.runner.sessions)
+                    assert not runtime.runner.sessions._sessions
+                    assert not runtime.runner.sessions._pools["edge"].physicals
+                    assert sim.commands == [sim.initialize]
+                    assert len(sim.ssh.connections) == 1
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("profile", ["comware", "legacy-ctr", "legacy-cbc", "legacy-kex"])
+def test_unimplemented_switch_profile_never_connects_or_execs(ssh_service, http_service, profile):
+    async def scenario():
+        async with switch_server(ssh_service, "vrp" if profile == "comware" else "ios") as sim:
+            document = sim.document()
+            if profile == "comware":
+                document["switch_templates"]["basic"]["cli_profile"] = profile
+            else:
+                document["groups"][0]["nodes"][0].update(
+                    ssh_profile=profile, host_key_sha256=sim.ssh.host_key.get_fingerprint('sha256'))
+            async with http_service(config=document, environ=sim.environment) as runtime:
+                async with switch_sdk(runtime) as sdk:
+                    result = await call(sdk, "connect_node", name="edge")
+                    assert result["error"]["code"] == "SWITCH_UNSUPPORTED" and result["data"] is None
+                    assert not sim.ssh.connections and not sim.commands and not sim.requests
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("phase", ["connect_node", "execute_command"])
+def test_switch_started_audit_failure_has_zero_remote_actions(ssh_service, http_service, monkeypatch, phase):
+    async def scenario():
+        async with switch_server(ssh_service) as sim:
+            async with http_service(config=sim.document(), environ=sim.environment) as runtime:
+                async with switch_sdk(runtime) as sdk:
+                    sid = None
+                    if phase == "execute_command":
+                        sid = (await call(sdk, "connect_node", name="edge"))["data"]["session_id"]
+                        idle = runtime.runner.sessions._sessions[sid].idle_since
+                    before = list(sim.commands)
+                    append = runtime.sink.append
+                    async def fail_started(record):
+                        if record.event == "started" and record.tool == phase:
+                            raise RuntimeError("PRIVATE_AUDIT_DIAGNOSTIC")
+                        await append(record)
+                    with monkeypatch.context() as patch:
+                        patch.setattr(runtime.sink, "append", fail_started)
+                        arguments = {"name": "edge"} if sid is None else {"session_id": sid, "command": sim.query}
+                        result = await call(sdk, phase, **arguments)
+                    assert result["error"]["code"] == "AUDIT_UNAVAILABLE"
+                    assert sim.commands == before
+                    if sid is None:
+                        assert not sim.ssh.connections
+                    else:
+                        session = runtime.runner.sessions._sessions[sid]
+                        assert session.idle_since == idle and session.state == "IDLE"
+                        assert (await call(sdk, "close_session", session_id=sid))["ok"]
+    asyncio.run(scenario())
+
+
+def test_switch_unexpected_password_discards_ID_without_reply_or_retry(ssh_service, http_service):
+    async def scenario():
+        async with switch_server(ssh_service, query_fault="password") as sim:
+            async with http_service(config=sim.document(), environ=sim.environment) as runtime:
+                async with switch_sdk(runtime) as sdk:
+                    sid = (await call(sdk, "connect_node", name="edge"))["data"]["session_id"]
+                    result = await call(sdk, "execute_command", session_id=sid, command=sim.query)
+                    assert result["error"]["code"] == "SWITCH_DESYNCHRONIZED"
+                    assert result["data"]["stdout"] == "" and result["data"]["exit_code"] is None
+                    await settle_manager(runtime.runner.sessions)
+                    assert sid not in runtime.runner.sessions._sessions
+                    assert not runtime.runner.sessions._pools["edge"].physicals
+                    unavailable = await call(sdk, "execute_command", session_id=sid, command=sim.query)
+                    assert unavailable["error"]["code"] == "SESSION_UNAVAILABLE"
+                    assert sim.commands == [sim.initialize, sim.query]
+                    assert len(sim.ssh.connections) == 1
+    asyncio.run(scenario())
+
+
+def test_switch_synchronized_device_error_keeps_ID_and_global_filter_still_applies(ssh_service, http_service):
+    async def scenario():
+        async with switch_server(ssh_service, query_fault="device_error") as sim:
+            document = sim.document()
+            document["switch_templates"]["basic"]["whitelist"].append("show clock")
+            document["filter"] = {"blacklist": ["clock"]}
+            async with http_service(config=document, environ=sim.environment) as runtime:
+                async with switch_sdk(runtime) as sdk:
+                    sid = (await call(sdk, "connect_node", name="edge"))["data"]["session_id"]
+                    error = await call(sdk, "execute_command", session_id=sid, command=sim.query)
+                    assert error["error"]["code"] == "SWITCH_DEVICE_ERROR"
+                    assert error["data"]["stdout"] == "% Invalid input detected"
+                    assert error["data"]["exit_code"] is None
+                    before = list(sim.commands)
+                    denied = await call(sdk, "execute_command", session_id=sid, command="show clock")
+                    assert denied["error"]["code"] == "COMMAND_REJECTED" and sim.commands == before
+                    sim.query_fault = None
+                    assert (await call(sdk, "execute_command", session_id=sid, command=sim.query))["ok"]
+                    assert (await call(sdk, "close_session", session_id=sid))["ok"]
+    asyncio.run(scenario())
+
+
+def test_unclassified_execute_input_is_not_audited(http_service):
+    async def scenario():
+        async with http_service(config={"groups": []}) as runtime:
+            async with switch_sdk(runtime) as sdk:
+                result = await call(sdk, "execute_command", session_id="missing", command="PRIVATE_UNKNOWN_INPUT")
+                assert result["error"]["code"] == "SESSION_UNAVAILABLE"
+            text = runtime.snapshot.logging.path.read_text(encoding="utf-8")
+            assert "PRIVATE_UNKNOWN_INPUT" not in text
+    asyncio.run(scenario())
+
+
+def test_switch_initialization_precedes_ID_and_same_ID_is_busy(ssh_service, http_service):
+    async def scenario():
+        async with switch_server(ssh_service) as sim:
+            sim.init_gate = asyncio.Event()
+            sim.query_gate = asyncio.Event()
+            async with http_service(config=sim.document(), environ=sim.environment) as runtime:
+                async with switch_sdk(runtime) as sdk:
+                    connecting = asyncio.create_task(call(sdk, "connect_node", name="edge"))
+                    try:
+                        async with asyncio.timeout(3):
+                            while sim.initialize not in sim.commands:
+                                await asyncio.sleep(0)
+                        manager = runtime.runner.sessions
+                        assert not connecting.done() and not manager._sessions
+                        assert manager._pools["edge"].physicals[0].state == "CONNECTING"
+                        sim.init_gate.set()
+                        sid = (await connecting)["data"]["session_id"]
+                        query = asyncio.create_task(call(sdk, "execute_command", session_id=sid, command=sim.query))
+                        try:
+                            await asyncio.wait_for(sim.query_entered.wait(), 3)
+                            busy = await call(sdk, "execute_command", session_id=sid, command=sim.query)
+                            assert busy["error"]["code"] == "SESSION_BUSY"
+                            assert sim.commands == [sim.initialize, sim.query]
+                            sim.query_gate.set()
+                            assert (await query)["ok"]
+                        finally:
+                            sim.query_gate.set()
+                            await asyncio.gather(query, return_exceptions=True)
+                        assert (await call(sdk, "close_session", session_id=sid))["ok"]
+                    finally:
+                        sim.init_gate.set()
+                        await asyncio.gather(connecting, return_exceptions=True)
+    asyncio.run(scenario())

@@ -1,0 +1,224 @@
+"""Fixed IOS/default VRP terminal dialogue with explicit synchronization.
+
+A prompt is a complete tail line, including the name and view captured at login.
+All immediately readable chunks are consumed before accepting that candidate;
+no timer, silence interval, or extra command is used as a delimiter. Bare PTYs
+have no authenticated end marker: a body line identical to the prompt whose
+continuation has not arrived is indistinguishable from completion. Later data
+is checked before sending and against the next exact command echo, failing
+closed on observed residual body; absolute output completeness is not promised.
+"""
+
+import asyncio
+import codecs
+import re
+
+from .errors import OperationError
+from .ports import Terminal
+
+
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[78=>DEMNOc])")
+_TAIL_ANSI = re.compile(rb"\x1b\[[0-9;:]*m")
+_TAIL_ANSI_PREFIX = re.compile(rb"\x1b(?:\[[0-9;:]*)?")
+_IOS = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.:/-]{0,127})([>#])", re.ASCII)
+_VRP = re.compile(r"<([A-Za-z0-9][A-Za-z0-9_.:/-]{0,127})>", re.ASCII)
+_UNEXPECTED_VIEW = re.compile(r"(?:[A-Za-z0-9_.:/-]+\([^\n]*\)[>#]|\[[^\n]+\])", re.ASCII)
+_INTERACTIVE = re.compile(
+    r"(?:^|\n)[^\n]*(?:password|passphrase|username)\s*:\s*(?:\n|$)"
+    r"|--\s*more\s*--|----\s*more\s*----|\[\s*(?:y/n|yes/no|confirm)\s*\]"
+    r"|(?:^|\n)[^\n]*(?:are you sure|press (?:any key|enter|return)|continue\?)",
+    re.IGNORECASE,
+)
+_DEVICE_ERROR = re.compile(
+    r"(?:^|\n)\s*(?:%|(?:error|failure|failed)\s*:)", re.IGNORECASE,
+)
+
+
+def require_supported(node):
+    """An unimplemented profile must never fall back to server exec."""
+    if node.os_type not in {"ios", "vrp"}:
+        return
+    if (node.ssh_profile != "standard" or node.template is None
+            or node.template.os_type != node.os_type
+            or node.template.cli_profile != node.os_type):
+        raise OperationError("SWITCH_UNSUPPORTED")
+
+
+def _clean(text):
+    return _ANSI.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+
+
+class SwitchCLI:
+    """Own one bytes shell. Any ambiguous dialogue permanently poisons it."""
+
+    def __init__(self, terminal: Terminal, os_type, encoding, output_limit, abort):
+        self.terminal = terminal
+        self.os_type = os_type
+        self.encoding = encoding
+        self.output_limit = output_limit
+        self._abort = abort
+        self._reader = None
+        self.prompt = None
+        self.mode = None
+        self.synced = False
+        self.discarded = False
+
+    def discard(self):
+        if self.discarded:
+            return
+        self.discarded, self.synced = True, False
+        try:
+            self.terminal.abort()
+        finally:
+            self._abort()
+
+    def request_stop(self, reason):
+        if not self.synced:
+            self.discard()
+
+    async def wait_settled(self):
+        if self.discarded:
+            if self._reader is not None:
+                await asyncio.gather(self._reader, return_exceptions=True)
+            await self.terminal.wait_closed()
+
+    async def _read(self, *, ready=False):
+        # Eager start observes buffered bytes without a scheduling/silence delay.
+        # This scope is the sole read owner and settles cancellation before exit.
+        task = asyncio.create_task(self.terminal.stdout.read(16384), eager_start=True)
+        self._reader = task
+        try:
+            if ready and not task.done():
+                return None
+            return await task
+        finally:
+            try:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            finally:
+                self._reader = None
+
+    async def _drain_unsolicited(self):
+        pending, used = b"", 0
+        while True:
+            chunk = await self._read(ready=not pending)
+            if chunk is None:
+                return used
+            if not chunk:
+                raise OperationError("SWITCH_DESYNCHRONIZED")
+            used += len(chunk)
+            if used > self.output_limit:
+                raise OperationError("OUTPUT_LIMIT_EXCEEDED")
+            pending += chunk
+            while pending:
+                pending = pending.lstrip(b" ")
+                if not pending:
+                    break
+                match = _TAIL_ANSI.match(pending)
+                if match:
+                    pending = pending[match.end():]
+                elif _TAIL_ANSI_PREFIX.fullmatch(pending):
+                    break
+                else:
+                    raise OperationError("SWITCH_DESYNCHRONIZED")
+
+    async def _receive(self, *, initial=False, used=0):
+        decoder = codecs.getincrementaldecoder(self.encoding)(errors="replace")
+        text, candidate = "", None
+        while True:
+            chunk = await self._read(ready=candidate is not None)
+            if chunk is None:
+                body, tail, match = candidate
+                if initial:
+                    self.prompt = tail
+                    self.mode = ("privileged" if self.os_type == "ios" and match[2] == "#"
+                                 else "user")
+                return body
+            candidate = None
+            if not chunk:
+                raise OperationError("SWITCH_DESYNCHRONIZED")
+            used += len(chunk)
+            if used > self.output_limit:
+                raise OperationError("OUTPUT_LIMIT_EXCEEDED")
+            text += decoder.decode(chunk, final=False)
+            if decoder.getstate()[0]:
+                continue
+            clean = _clean(text)
+            if _INTERACTIVE.search(clean):
+                raise OperationError("SWITCH_DESYNCHRONIZED")
+            tail_text = clean
+            tail = tail_text.rsplit("\n", 1)[-1].rstrip(" ")
+            # An incomplete ANSI sequence cannot be a terminal prompt.
+            if "\x1b" in tail:
+                continue
+            match = (_IOS if self.os_type == "ios" else _VRP).fullmatch(tail)
+            other = (_VRP if self.os_type == "ios" else _IOS).fullmatch(tail)
+            if other:
+                raise OperationError("SWITCH_DESYNCHRONIZED")
+            if match:
+                if not initial and tail != self.prompt:
+                    raise OperationError("SWITCH_DESYNCHRONIZED")
+                body = tail_text[:len(tail_text) - len(tail_text.rsplit("\n", 1)[-1])]
+                candidate = body, tail, match
+            if _UNEXPECTED_VIEW.fullmatch(tail):
+                raise OperationError("SWITCH_DESYNCHRONIZED")
+
+    async def _send(self, command):
+        if self.discarded:
+            raise OperationError("SESSION_UNAVAILABLE")
+        self.synced = False
+        used = await self._drain_unsolicited()
+        if self.discarded:
+            raise OperationError("SESSION_UNAVAILABLE")
+        self.terminal.stdin.write((command + "\n").encode(self.encoding))
+        return used
+
+    def _body(self, text, command):
+        # Only formatting may precede the first exact echo. Missing echo or
+        # residual body must never be accepted as this command's output.
+        lines = text.lstrip(" \n").split("\n")
+        if not lines or lines[0] not in {
+                command, self.prompt + command, self.prompt + " " + command}:
+            raise OperationError("SWITCH_DESYNCHRONIZED")
+        return "\n".join(lines[1:]).strip("\n")
+
+    async def initialize(self, deadline):
+        try:
+            async with asyncio.timeout_at(deadline):
+                await self._receive(initial=True)
+                command = ("terminal length 0" if self.os_type == "ios"
+                           else "screen-length 0 temporary")
+                used = await self._send(command)
+                body = self._body(await self._receive(used=used), command)
+                if _DEVICE_ERROR.search(body):
+                    raise OperationError("SWITCH_INIT_FAILED")
+                self.synced = True
+        except BaseException:
+            self.discard()
+            raise
+
+    async def query(self, command):
+        if not self.synced or self.discarded:
+            raise OperationError("SESSION_UNAVAILABLE")
+        try:
+            used = await self._send(command)
+            body = self._body(await self._receive(used=used), command)
+            self.synced = True
+            return body, bool(_DEVICE_ERROR.search(body))
+        except BaseException:
+            self.discard()
+            raise
+
+    async def logout(self, deadline):
+        """Only synchronized, idle owners may send the fixed exit command."""
+        if not self.synced or self.discarded:
+            self.discard()
+            return
+        try:
+            async with asyncio.timeout_at(deadline):
+                await self._send("exit" if self.os_type == "ios" else "quit")
+                await self.terminal.stdin.drain()
+                await self.terminal.wait_closed()
+        except (Exception, asyncio.CancelledError):
+            self.discard()

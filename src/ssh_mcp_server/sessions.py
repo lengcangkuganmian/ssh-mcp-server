@@ -18,6 +18,7 @@ from .models import (Limits, ResolvedNode, InventoryCandidate, InventoryGenerati
                      InvocationBinding, OperationContext, ConnectNodeData, CloseSessionData)
 from .operations import _settle
 from .ports import ConnectionFactory
+from .switch_cli import require_supported
 
 
 def _identity(node):
@@ -258,8 +259,7 @@ class SessionManager:
             self._check_service()
             generation = generation() if callable(generation) else generation
             node = generation.catalog.require_node(name)
-            if node.os_type in {"ios", "vrp"}:
-                raise OperationError("SWITCH_UNSUPPORTED")
+            require_supported(node)
             revision = self._current.get(name)
             if revision is None or generation.revisions.get(name) != revision.revision:
                 raise OperationError("NODE_CHANGED")
@@ -269,7 +269,7 @@ class SessionManager:
             if pool is None:
                 pool = self._pools[name] = NodePool(name)
             physical = None
-            for state in ("READY", "CONNECTING"):
+            for state in (() if node.os_type in {"ios", "vrp"} else ("READY", "CONNECTING")):
                 for item in pool.physicals:
                     if (item.revision is revision and item.state == state
                             and (state != "READY" or item.healthy())
@@ -381,8 +381,11 @@ class SessionManager:
             physical.ids.add(session)
             self._sessions[session_id] = session
             context.session_ref = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+            cli = getattr(physical.transport, "switch_cli", None)
             return ConnectNodeData(session_id=session_id, name=context.node_name,
-                                   idle_timeout_s=self._limits.session_idle_timeout_s)
+                                   idle_timeout_s=self._limits.session_idle_timeout_s,
+                                   mode=cli.mode if cli else None,
+                                   query_mode="whitelist" if cli else None)
 
     def _resolve(self, session_id, context, generation):
         self._check_service()
@@ -403,8 +406,7 @@ class SessionManager:
     async def reserve_execute(self, session_id, context, generation=None):
         async with self.state_lock:
             session = self._resolve(session_id, context, generation or self.generation())
-            if session.physical.revision.node.os_type in {"ios", "vrp"}:
-                raise OperationError("SWITCH_UNSUPPORTED")
+            require_supported(session.physical.revision.node)
             if session.close_reservation is not None or session.state == "CLOSING":
                 raise OperationError("SESSION_CLOSING")
             if session.state != "IDLE":
@@ -552,6 +554,12 @@ class SessionManager:
 
     async def _close_physical(self, physical):
         try:
+            cli = getattr(physical.transport, "switch_cli", None)
+            if cli is not None:
+                deadline = time.monotonic() + self._limits.shutdown_grace_s
+                if self.shutdown_deadline is not None:
+                    deadline = min(deadline, self.shutdown_deadline)
+                await cli.logout(deadline)
             physical.transport.close()
         except Exception:
             physical.transport.abort()

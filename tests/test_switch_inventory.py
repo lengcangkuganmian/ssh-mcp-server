@@ -1,7 +1,8 @@
-"""Task 1 inventory/session admission contracts for switch nodes."""
+"""Switch profile admission, exclusive reservations and connection identity."""
 
 import asyncio
 from datetime import UTC, datetime
+from dataclasses import replace
 from contextlib import AsyncExitStack
 import time
 
@@ -38,9 +39,15 @@ def switch_node(template):
     )
 
 
-def test_reserve_connect_rejects_switch_before_allocating_pool():
+@pytest.mark.parametrize("profile", ["comware", "legacy-ctr", "legacy-cbc", "legacy-kex"])
+def test_reserve_connect_rejects_unimplemented_profile_before_allocating_pool(profile):
     async def scenario():
         node = switch_node(SwitchTemplate("ios-basic", "ios", "ios", ("show version",)))
+        if profile == "comware":
+            node = replace(node, os_type="vrp", template=SwitchTemplate(
+                "h3c-basic", "vrp", "comware", ("display version",)))
+        else:
+            node = replace(node, ssh_profile=profile)
         limits = Limits(5, 5, 1, 1024)
         manager = SessionManager(Catalog((node,)), NoConnectFactory(), limits)
         await manager.start()
@@ -52,6 +59,29 @@ def test_reserve_connect_rejects_switch_before_allocating_pool():
         finally:
             await manager.aclose(time.monotonic() + 1)
 
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("os_type", ["ios", "vrp"])
+def test_switch_connecting_reservations_are_exclusive_and_count_node_capacity(os_type):
+    async def scenario():
+        query = "show version" if os_type == "ios" else "display version"
+        node = replace(switch_node(SwitchTemplate("basic", os_type, os_type, (query,))),
+                       os_type=os_type)
+        manager = SessionManager(Catalog((node,)), NoConnectFactory(),
+                                 Limits(5, 5, 1, 1024, max_connections_per_node=2))
+        await manager.start()
+        try:
+            a = await manager.reserve_connect(manager.generation(), "edge", operation_context())
+            b = await manager.reserve_connect(manager.generation(), "edge", operation_context())
+            assert a.physical is not b.physical
+            with pytest.raises(OperationError, match="NODE_CAPACITY_EXCEEDED"):
+                await manager.reserve_connect(manager.generation(), "edge", operation_context())
+            await manager.rollback(a)
+            await manager.rollback(b)
+            assert not manager._pools["edge"].physicals
+        finally:
+            await manager.aclose(time.monotonic() + 1)
     asyncio.run(scenario())
 
 

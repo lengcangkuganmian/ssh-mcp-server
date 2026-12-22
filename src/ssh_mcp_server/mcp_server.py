@@ -97,7 +97,9 @@ class McpAdapter:
             ),
         )
         self.command_tool = types.Tool(
-            name="execute_command", description="使用显式 session_id，在独立无 PTY exec 通道执行原始命令。",
+            name="execute_command", description=("使用显式 session_id 执行命令；服务器使用独立无 PTY exec。"
+                "IOS/VRP 使用持续终端，仅接受全局策略和模板同时允许的单条只读查询；"
+                "交换机仅返回查询正文，exit_code 为 null，失步后需显式重新连接。"),
             inputSchema={"type": "object", "additionalProperties": False,
                          "required": ["session_id", "command"], "properties": {
                              "session_id": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -108,14 +110,16 @@ class McpAdapter:
         self.connect_tool = types.Tool(
             name="connect_node", description=(
                 "显式连接配置节点并创建新的逻辑 session_id。name 必须取自 list_nodes 返回结果，"
-                "节点名全局唯一，不需要 group；不能用 host/item 替代 name。"),
+                "节点名全局唯一，不需要 group；不能用 host/item 替代 name。"
+                "交换机在 PTY 分页初始化成功后发放独占 ID，另返回当前 mode 和 query_mode:whitelist。"),
             inputSchema={"type": "object", "additionalProperties": False,
                          "required": ["name"], "properties": {
                              "name": {"type": "string", "minLength": 1, "maxLength": 128,
                                       "description": "取自 list_nodes 返回结果的全局唯一节点名；不需要 group，不能用 host/item 替代。"}}},
             outputSchema=ToolResult[ConnectNodeData].model_json_schema())
         self.close_tool = types.Tool(
-            name="close_session", description="关闭逻辑 ID；force 局部取消该 ID 的在途命令，远端结果可能未知。",
+            name="close_session", description=("关闭逻辑 ID；交换机在同步且空闲时正常退出。"
+                "force 局部取消该 ID 的在途命令，失步交换机直接废弃连接，远端结果可能未知。"),
             inputSchema={"type": "object", "additionalProperties": False,
                          "required": ["session_id"], "properties": {
                              "session_id": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -219,7 +223,7 @@ class McpAdapter:
                 parsed = models[name].model_validate(args)
             except ValidationError:
                 raise OperationError("INVALID_ARGUMENT") from None
-            for key in ("name", "group", "tags", "command"):
+            for key in ("name", "group", "tags"):
                 value = getattr(parsed, key, None)
                 if value is not None:
                     safe_inputs[key] = list(value) if key == "tags" else value
@@ -240,7 +244,14 @@ class McpAdapter:
             elif name == "connect_node":
                 admission = await sessions.reserve_connect(generation, parsed.name, context)
             elif name == "execute_command":
-                admission = await sessions.reserve_execute(parsed.session_id, context, generation)
+                try:
+                    admission = await sessions.reserve_execute(parsed.session_id, context, generation)
+                finally:
+                    # Unknown IDs and switch dialogue must never enter command audit.
+                    binding = context.binding
+                    if (binding is not None and binding.node is not None
+                            and binding.node.os_type not in {"ios", "vrp"}):
+                        safe_inputs["command"] = parsed.command
             else:
                 admission = await sessions.reserve_close(parsed.session_id, parsed.force, context, generation)
             return admission

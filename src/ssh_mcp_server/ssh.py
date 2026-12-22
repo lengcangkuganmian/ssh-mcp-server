@@ -11,6 +11,7 @@ from .errors import OperationError, StartupError
 from .known_hosts import Endpoint, HostKeyStore, canonical_public_key
 from .models import Limits, ResolvedNode
 from .operations import _settle
+from .switch_cli import SwitchCLI, require_supported
 
 
 def _check_deadline(deadline: float) -> None:
@@ -27,8 +28,10 @@ def _connection_identity(node: ResolvedNode) -> tuple:
 class _Observer(asyncssh.SSHClient):
     """Mark this transport dead synchronously, then notify its exact owner."""
 
-    def __init__(self, expected: str | None, key=None, on_lost=lambda: None):
+    def __init__(self, expected: str | None, key=None, on_lost=lambda: None,
+                 host_key_sha256: str | None = None):
         self._key, self.expected, self.on_lost = key, expected, on_lost
+        self.host_key_sha256 = host_key_sha256
         self.candidate = None
         self.connection = None
         self.authenticated = self.dead = self.key_mismatch = False
@@ -52,6 +55,10 @@ class _Observer(asyncssh.SSHClient):
         try:
             candidate = canonical_public_key(key)
         except Exception:
+            return False
+        if (self.host_key_sha256 is not None
+                and key.get_fingerprint('sha256') != self.host_key_sha256):
+            self.key_mismatch = self.dead = True
             return False
         expected = self.expected or self.candidate
         if expected is not None and candidate != expected:
@@ -89,6 +96,7 @@ class AsyncSSHConnectionFactory:
     async def connect(self, prepared: PreparedNode, deadline: float,
                       on_lost: Callable[[], None]):
         node, endpoint, key = prepared.node, prepared.endpoint, prepared.key
+        require_supported(node)
         observer = connection = None
         published = False
         try:
@@ -96,7 +104,8 @@ class AsyncSSHConnectionFactory:
                 async with self.store.endpoint_lock(endpoint):
                     _check_deadline(deadline)
                     pin = self.store.pin_for(endpoint)
-                    observer = _Observer(pin.public_key if pin else None, key, on_lost)
+                    observer = _Observer(pin.public_key if pin else None, key, on_lost,
+                                         node.host_key_sha256)
                     remaining = deadline - time.monotonic()
                     _check_deadline(deadline)
                     connection = await asyncssh.connect(
@@ -129,8 +138,21 @@ class AsyncSSHConnectionFactory:
                     _check_deadline(deadline)
                     if observer.dead or connection.is_closed():
                         raise OperationError("SSH_CONNECT_FAILED")
+                    transport = AsyncSSHPhysicalTransport(connection, observer)
+                    if node.os_type in {"ios", "vrp"}:
+                        terminal = await connection.create_process(
+                            encoding=None, request_pty=True, term_type="vt100",
+                            term_size=(120, 40), env={}, send_env=[],
+                            stderr=asyncssh.STDOUT,
+                        )
+                        transport.switch_cli = SwitchCLI(
+                            AsyncSSHTerminal(terminal), node.os_type, node.encoding,
+                            self.limits.max_output_bytes, connection.abort,
+                        )
+                        await transport.switch_cli.initialize(deadline)
+                    _check_deadline(deadline)
                     published = True
-                    return AsyncSSHPhysicalTransport(connection, observer)
+                    return transport
         except OperationError:
             raise
         except TimeoutError:
@@ -148,6 +170,20 @@ class AsyncSSHConnectionFactory:
                 if partial is not None:
                     partial.abort()
                     await _settle(asyncio.create_task(partial.wait_closed()))
+
+
+class AsyncSSHTerminal:
+    """Adapt a client process to the deliberately small terminal port."""
+
+    def __init__(self, process):
+        self.process = process
+        self.stdin, self.stdout = process.stdin, process.stdout
+
+    def abort(self):
+        self.process.channel.abort()
+
+    async def wait_closed(self):
+        await self.process.wait_closed()
 
 
 class OwnedClientProcess(asyncssh.SSHClientProcess[bytes]):
@@ -240,9 +276,11 @@ class AsyncSSHExecAttempt:
 class AsyncSSHPhysicalTransport:
     def __init__(self, connection, observer):
         self.connection, self.observer = connection, observer
+        self.switch_cli = None
 
     def is_healthy(self):
-        return not self.observer.dead and not self.connection.is_closed()
+        return (not self.observer.dead and not self.connection.is_closed()
+                and (self.switch_cli is None or not self.switch_cli.discarded))
 
     def begin_exec(self, command: str, control):
         return AsyncSSHExecAttempt(self.connection, command, control)

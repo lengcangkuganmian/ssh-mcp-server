@@ -23,6 +23,7 @@ ErrorCode = Literal[
     "SESSION_UNAVAILABLE", "SESSION_BUSY", "SESSION_CLOSING",
     "SESSION_CLOSE_FAILED", "NODE_CAPACITY_EXCEEDED", "NODE_CHANGED",
     "OPERATION_CANCELLED", "SWITCH_UNSUPPORTED",
+    "SWITCH_INIT_FAILED", "SWITCH_DEVICE_ERROR", "SWITCH_DESYNCHRONIZED",
 ]
 
 _MESSAGES = {
@@ -73,7 +74,10 @@ _MESSAGES = {
     "AUDIT_UNAVAILABLE": "操作日志不可用，操作未执行。",
     "SERVICE_STOPPING": "服务正在停止。",
     "INTERNAL_ERROR": "内部操作失败。",
-    "SWITCH_UNSUPPORTED": "交换机只读终端尚未启用。",
+    "SWITCH_UNSUPPORTED": "交换机交互或连接档尚未实现。",
+    "SWITCH_INIT_FAILED": "交换机终端初始化失败。",
+    "SWITCH_DEVICE_ERROR": "交换机拒绝查询或返回设备错误。",
+    "SWITCH_DESYNCHRONIZED": "交换机终端失去同步；请显式重新连接。"
 }
 
 _FIELDS = frozenset(

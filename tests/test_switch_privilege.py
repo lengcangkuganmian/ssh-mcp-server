@@ -79,7 +79,7 @@ def test_HTTP_privilege_round_trip_is_per_ID_and_preserves_whitelist(ssh_service
 def test_HTTP_privilege_noops_send_zero_bytes(ssh_service, http_service, os_type, privileged, enabled, reason):
     async def scenario():
         async with switch_server(ssh_service, os_type, privileged=privileged) as sim:
-            async with http_service(config=sim.document(), environ=sim.environment) as runtime:
+            async with http_service(config=sim.document(), environ=sim.environment, listener_port=5002) as runtime:
                 async with switch_sdk(runtime) as sdk:
                     sid = (await call(sdk, "connect_node", name="edge"))["data"]["session_id"]
                     idle = runtime.runner.sessions._sessions[sid].idle_since
@@ -95,7 +95,7 @@ def test_HTTP_privilege_noops_send_zero_bytes(ssh_service, http_service, os_type
 def test_HTTP_disable_requires_no_enable_credential(ssh_service, http_service):
     async def scenario():
         async with switch_server(ssh_service, privileged=True) as sim:
-            async with http_service(config=sim.document(), environ=sim.environment) as runtime:
+            async with http_service(config=sim.document(), environ=sim.environment, listener_port=5002) as runtime:
                 async with switch_sdk(runtime) as sdk:
                     sid = (await call(sdk, "connect_node", name="edge"))["data"]["session_id"]
                     result = await call(sdk, "set_switch_privilege", session_id=sid, enabled=False)
@@ -115,7 +115,7 @@ def test_HTTP_privilege_faults_discard_ID_without_retry_or_dialogue_leak(
     async def scenario():
         async with switch_server(ssh_service, enable_configured=True, privilege_fault=fault,
                                  privileged=fault == "disable_password") as sim:
-            async with http_service(config=sim.document(command_timeout_s=0.3), environ=sim.environment) as runtime:
+            async with http_service(config=sim.document(command_timeout_s=0.3), environ=sim.environment, listener_port=5002) as runtime:
                 async with switch_sdk(runtime) as sdk:
                     sid = (await call(sdk, "connect_node", name="edge"))["data"]["session_id"]
                     result = await call(sdk, "set_switch_privilege", session_id=sid, enabled=fault != "disable_password")
@@ -143,7 +143,7 @@ def test_HTTP_privilege_credential_cannot_reappear_in_later_query(ssh_service, h
     async def scenario():
         async with switch_server(ssh_service, enable_configured=True,
                                  privilege_fault="direct" if direct else None) as sim:
-            async with http_service(config=sim.document(), environ=sim.environment) as runtime:
+            async with http_service(config=sim.document(), environ=sim.environment, listener_port=5002) as runtime:
                 async with switch_sdk(runtime) as sdk:
                     sid = (await call(sdk, "connect_node", name="edge"))["data"]["session_id"]
                     assert (await call(sdk, "set_switch_privilege", session_id=sid, enabled=True))["ok"]
@@ -167,7 +167,7 @@ def test_HTTP_privilege_shares_query_mutex_and_force_close(ssh_service, http_ser
             else:
                 sim.privilege_gate, entered = gate, sim.privilege_entered
                 arguments = {"enabled": True}
-            async with http_service(config=sim.document(), environ=sim.environment) as runtime:
+            async with http_service(config=sim.document(), environ=sim.environment, listener_port=5002) as runtime:
                 async with switch_sdk(runtime) as sdk:
                     sid = (await call(sdk, "connect_node", name="edge"))["data"]["session_id"]
                     pending = asyncio.create_task(call(sdk, owner, session_id=sid, **arguments))
@@ -195,7 +195,7 @@ def test_HTTP_privilege_shares_query_mutex_and_force_close(ssh_service, http_ser
 def test_HTTP_privilege_strict_arguments_do_not_touch_terminal_or_audit_inputs(ssh_service, http_service):
     async def scenario():
         async with switch_server(ssh_service, enable_configured=True) as sim:
-            async with http_service(config=sim.document(), environ=sim.environment) as runtime:
+            async with http_service(config=sim.document(), environ=sim.environment, listener_port=5002) as runtime:
                 async with switch_sdk(runtime) as sdk:
                     sid = (await call(sdk, "connect_node", name="edge"))["data"]["session_id"]
                     cases = [({}, "SESSION_ID_REQUIRED"), ({"enabled": True}, "SESSION_ID_REQUIRED"),
@@ -233,7 +233,7 @@ def test_HTTP_server_privilege_fails_without_exec_and_keeps_server_response(ssh_
             from conftest import FAKE_PASSWORD
             document = {"groups": [{"name": "lab", "nodes": [{"name": "server", "host": "127.0.0.1",
                         "port": ssh.port, "username": "TEST_USER", "password": {"value": FAKE_PASSWORD}}]}]}
-            async with http_service(config=document) as runtime:
+            async with http_service(config=document, listener_port=5002) as runtime:
                 async with switch_sdk(runtime) as sdk:
                     connected = await call(sdk, "connect_node", name="server")
                     assert set(connected["data"]) == {"session_id", "name", "idle_timeout_s"}

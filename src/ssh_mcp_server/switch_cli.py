@@ -1,4 +1,4 @@
-"""Fixed IOS/default VRP terminal dialogue with explicit synchronization.
+"""Fixed IOS/VRP/Comware terminal dialogue with explicit synchronization.
 
 A prompt is a complete tail line, including the name and view captured at login.
 All immediately readable chunks are consumed before accepting that candidate;
@@ -32,16 +32,20 @@ _INTERACTIVE = re.compile(
 _DEVICE_ERROR = re.compile(
     r"(?:^|\n)\s*(?:%|(?:error|failure|failed)\s*:)", re.IGNORECASE,
 )
+_COMWARE_PAGING_SUCCESS = "% Screen-length configuration is disabled for current user."
 
 
 def require_supported(node):
     """An unimplemented profile must never fall back to server exec."""
     if node.os_type not in {"ios", "vrp"}:
         return
-    if (node.ssh_profile != "standard" or node.template is None
-            or node.template.os_type != node.os_type
-            or node.template.cli_profile != node.os_type):
+    if (node.template is None or node.template.os_type != node.os_type
+            or node.template.cli_profile not in (
+                {"ios"} if node.os_type == "ios" else {"vrp", "comware"})):
         raise OperationError("SWITCH_UNSUPPORTED")
+    if (node.ssh_profile not in {"standard", "legacy-ctr"}
+            or (node.ssh_profile == "legacy-ctr" and not node.host_key_sha256)):
+        raise OperationError("SSH_PROFILE_INCOMPATIBLE")
 
 
 def _clean(text):
@@ -51,9 +55,11 @@ def _clean(text):
 class SwitchCLI:
     """Own one bytes shell. Any ambiguous dialogue permanently poisons it."""
 
-    def __init__(self, terminal: Terminal, os_type, encoding, output_limit, abort):
+    def __init__(self, terminal: Terminal, os_type, encoding, output_limit, abort,
+                 *, cli_profile=None):
         self.terminal = terminal
         self.os_type = os_type
+        self.cli_profile = cli_profile or os_type
         self.encoding = encoding
         self.output_limit = output_limit
         self._abort = abort
@@ -188,10 +194,14 @@ class SwitchCLI:
         try:
             async with asyncio.timeout_at(deadline):
                 await self._receive(initial=True)
-                command = ("terminal length 0" if self.os_type == "ios"
-                           else "screen-length 0 temporary")
+                command = ("terminal length 0" if self.cli_profile == "ios" else
+                           "screen-length disable" if self.cli_profile == "comware" else
+                           "screen-length 0 temporary")
                 used = await self._send(command)
                 body = self._body(await self._receive(used=used), command)
+                if self.cli_profile == "comware":
+                    body = "\n".join(line for line in body.split("\n")
+                                     if line != _COMWARE_PAGING_SUCCESS)
                 if _DEVICE_ERROR.search(body):
                     raise OperationError("SWITCH_INIT_FAILED")
                 self.synced = True

@@ -39,20 +39,16 @@ def switch_node(template):
     )
 
 
-@pytest.mark.parametrize("profile", ["comware", "legacy-ctr", "legacy-cbc", "legacy-kex"])
-def test_reserve_connect_rejects_unimplemented_profile_before_allocating_pool(profile):
+@pytest.mark.parametrize("profile", ["legacy-ctr", "legacy-cbc", "legacy-kex"])
+def test_reserve_connect_rejects_incompatible_profile_before_allocating_pool(profile):
     async def scenario():
-        node = switch_node(SwitchTemplate("ios-basic", "ios", "ios", ("show version",)))
-        if profile == "comware":
-            node = replace(node, os_type="vrp", template=SwitchTemplate(
-                "h3c-basic", "vrp", "comware", ("display version",)))
-        else:
-            node = replace(node, ssh_profile=profile)
+        node = replace(switch_node(SwitchTemplate("ios-basic", "ios", "ios", ("show version",))),
+                       ssh_profile=profile)
         limits = Limits(5, 5, 1, 1024)
         manager = SessionManager(Catalog((node,)), NoConnectFactory(), limits)
         await manager.start()
         try:
-            with pytest.raises(OperationError, match="SWITCH_UNSUPPORTED"):
+            with pytest.raises(OperationError, match="SSH_PROFILE_INCOMPATIBLE"):
                 await manager.reserve_connect(manager.generation(), "edge", operation_context())
             assert not manager._pools
             assert not manager._sessions
@@ -62,12 +58,16 @@ def test_reserve_connect_rejects_unimplemented_profile_before_allocating_pool(pr
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("os_type", ["ios", "vrp"])
-def test_switch_connecting_reservations_are_exclusive_and_count_node_capacity(os_type):
+@pytest.mark.parametrize("os_type,cli_profile,ssh_profile", [
+    ("ios", "ios", "standard"), ("vrp", "vrp", "standard"),
+    ("vrp", "comware", "standard"), ("ios", "ios", "legacy-ctr"),
+    ("vrp", "comware", "legacy-ctr"),
+])
+def test_switch_connecting_reservations_are_exclusive_and_count_node_capacity(os_type, cli_profile, ssh_profile):
     async def scenario():
         query = "show version" if os_type == "ios" else "display version"
-        node = replace(switch_node(SwitchTemplate("basic", os_type, os_type, (query,))),
-                       os_type=os_type)
+        node = replace(switch_node(SwitchTemplate("basic", os_type, cli_profile, (query,))),
+                       os_type=os_type, ssh_profile=ssh_profile, host_key_sha256="TEST_ONLY_PIN")
         manager = SessionManager(Catalog((node,)), NoConnectFactory(),
                                  Limits(5, 5, 1, 1024, max_connections_per_node=2))
         await manager.start()

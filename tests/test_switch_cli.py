@@ -443,3 +443,26 @@ def test_privilege_waits_for_complete_echo_when_prompt_prefix_arrives_alone(enab
         await asyncio.wait_for(task, 1)
         assert cli.synced and cli.prompt == target.decode() and len(terminal.writes) == 2
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("os_type,profile,prompt,command", [
+    ("ios", "ios", "edge>", "terminal length 0"),
+    ("vrp", "vrp", "<edge>", "screen-length 0 temporary"),
+    ("vrp", "comware", "<edge>", "screen-length disable"),
+])
+@pytest.mark.parametrize("suffix", ["", " extra", "\n% Error: rejected", "\nFailure: rejected"])
+def test_exact_comware_success_exception_is_only_for_comware_initialization(os_type, profile, prompt, command, suffix):
+    async def scenario():
+        success = "% Screen-length configuration is disabled for current user."
+        response = f"{command}\r\n{success}{suffix}\r\n{prompt}".encode()
+        terminal = BytesTerminal(initial=prompt.encode(), responses=[[bytes([byte]) for byte in response]])
+        cli = SwitchCLI(terminal, os_type, "utf-8", 4096, lambda: None, cli_profile=profile)
+        if profile == "comware" and not suffix:
+            await cli.initialize(time.monotonic() + 1)
+            assert cli.synced and not cli.discarded
+        else:
+            with pytest.raises(OperationError, match="SWITCH_INIT_FAILED"):
+                await cli.initialize(time.monotonic() + 1)
+            assert cli.discarded
+        assert terminal.writes == [(command + "\n").encode()]
+    asyncio.run(scenario())

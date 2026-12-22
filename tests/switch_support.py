@@ -8,15 +8,22 @@ import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
+COMWARE_PAGING_SUCCESS = "% Screen-length configuration is disabled for current user."
 
 class SwitchSimulator:
     """Fixed CLI dialogue, with explicit gates for future lifecycle tests."""
 
     def __init__(self, os_type="ios", *, privileged=False, init_error=False,
-                 query_fault=None, fragment_size=3, enable_configured=False, privilege_fault=None):
+                 query_fault=None, fragment_size=3, enable_configured=False, privilege_fault=None,
+                 cli_profile=None, init_body=None, version=None):
         self.os_type = os_type
+        self.cli_profile = cli_profile or os_type
+        self.init_body = (COMWARE_PAGING_SUCCESS if self.cli_profile == "comware" else "") if init_body is None else init_body
+        self.version = version
         self.prompt = ("lab-edge#" if privileged else "lab-edge>") if os_type == "ios" else "<lab-edge>"
-        self.initialize = "terminal length 0" if os_type == "ios" else "screen-length 0 temporary"
+        self.initialize = ("terminal length 0" if self.cli_profile == "ios" else
+                           "screen-length disable" if self.cli_profile == "comware" else
+                           "screen-length 0 temporary")
         self.query = "show version" if os_type == "ios" else "display version"
         self.exit = "exit" if os_type == "ios" else "quit"
         self.init_error, self.query_fault = init_error, query_fault
@@ -48,6 +55,8 @@ class SwitchSimulator:
             }, "nodes": [{"name": "edge"}]}],
             "limits": limits,
         }
+        if self.cli_profile != self.os_type:
+            document["switch_templates"]["basic"]["cli_profile"] = self.cli_profile
         if self.enable_configured:
             document["groups"][0]["defaults"]["enable_password"] = {"env": "TEST_ENABLE_PASSWORD"}
         return document
@@ -101,6 +110,8 @@ class SwitchSimulator:
                     await self.init_gate.wait()
                 if self.init_error:
                     await self.write(proc, "% Invalid input detected\r\n")
+                elif self.init_body:
+                    await self.write(proc, self.init_body + "\r\n")
             elif command in {"enable", "disable"}:
                 self.privilege_entered.set()
                 if self.privilege_gate is not None:
@@ -128,20 +139,22 @@ class SwitchSimulator:
                     return
                 if self.query_fault == "device_error":
                     await self.write(proc, "% Invalid input detected\r\n")
+                elif self.query_fault == "paging_success":
+                    await self.write(proc, COMWARE_PAGING_SUCCESS + "\r\n")
                 elif self.privilege_fault == "secret_query":
                     await self.write(proc, self.enable_password + "\r\n")
                 else:
-                    await self.write(proc, f"模拟版本 {count}\r\nbody > # text\r\n")
+                    await self.write(proc, f"{self.version or '模拟版本'} {count}\r\nbody > # text\r\n")
             else:
                 await self.write(proc, "% Unknown command\r\n")
             await self.write(proc, "\x1b[32m" + prompt + "\x1b[0m")
 
 
 @asynccontextmanager
-async def switch_server(ssh_service, os_type="ios", **options):
+async def switch_server(ssh_service, os_type="ios", *, server_options=None, **options):
     simulator = SwitchSimulator(os_type, **options)
     async with ssh_service(process_factory=simulator.process, password=simulator.password,
-                           encoding=None, line_editor=False) as ssh:
+                           encoding=None, line_editor=False, **(server_options or {})) as ssh:
         simulator.ssh = ssh
         yield simulator
 
@@ -162,3 +175,35 @@ async def call(sdk, tool_name, **arguments):
     payload = result.structuredContent
     assert result.isError is (not payload["ok"])
     return payload
+
+
+def incompatible_advertisement(**overrides):
+    """Alter only KEXINIT wire names; never enable non-default crypto code.
+
+    The peer must reject this advertisement before authentication. Both local
+    AsyncSSH implementations retain their default cryptographic algorithms.
+    """
+    from asyncssh.constants import MSG_KEXINIT
+    from asyncssh.packet import Boolean, NameList, SSHPacket, UInt32
+
+    indices = {"kex": (0,), "encryption": (2, 3), "mac": (4, 5)}
+
+    def install(connection):
+        original = connection.send_packet
+
+        def send_packet(kind, *args, **kwargs):
+            if kind == MSG_KEXINIT:
+                packet = SSHPacket(b"".join(args))
+                cookie = packet.get_bytes(16)
+                names = [packet.get_namelist() for _ in range(10)]
+                follows, reserved = packet.get_boolean(), packet.get_uint32()
+                packet.check_end()
+                for field, algorithms in overrides.items():
+                    for index in indices[field]:
+                        names[index] = [algorithm.encode("ascii") for algorithm in algorithms]
+                args = (cookie + b"".join(NameList(value) for value in names)
+                        + Boolean(follows) + UInt32(reserved),)
+            return original(kind, *args, **kwargs)
+
+        connection.send_packet = send_packet
+    return install

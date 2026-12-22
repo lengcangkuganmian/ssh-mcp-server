@@ -98,6 +98,11 @@ class AsyncSSHConnectionFactory:
         node, endpoint, key = prepared.node, prepared.endpoint, prepared.key
         require_supported(node)
         observer = connection = None
+        # Restrict this node to AES CTR already enabled by AsyncSSH 2.24.1.
+        # KEX/MAC defaults and all standard/server connection options stay intact.
+        profile_options = ({"encryption_algs": ("aes256-ctr", "aes192-ctr", "aes128-ctr")}
+                           if node.os_type in {"ios", "vrp"}
+                           and node.ssh_profile == "legacy-ctr" else {})
         published = False
         try:
             async with asyncio.timeout_at(deadline):
@@ -127,6 +132,7 @@ class AsyncSSHConnectionFactory:
                         canonicalize_hostname=False, tunnel=None, proxy_command=None,
                         keepalive_interval=self.limits.ssh_keepalive_interval_s,
                         keepalive_count_max=3,
+                        **profile_options,
                     )
                     if (not observer.authenticated or observer.dead or connection.is_closed()
                             or not observer.candidate or connection.get_server_host_key() is None
@@ -148,6 +154,7 @@ class AsyncSSHConnectionFactory:
                         transport.switch_cli = SwitchCLI(
                             AsyncSSHTerminal(terminal), node.os_type, node.encoding,
                             self.limits.max_output_bytes, connection.abort,
+                            cli_profile=node.template.cli_profile,
                         )
                         await transport.switch_cli.initialize(deadline)
                     _check_deadline(deadline)
@@ -161,6 +168,8 @@ class AsyncSSHConnectionFactory:
             raise
         except Exception as error:
             code = ("HOST_KEY_CHANGED" if observer and observer.key_mismatch else
+                    "SSH_PROFILE_INCOMPATIBLE" if node.os_type in {"ios", "vrp"}
+                    and isinstance(error, asyncssh.KeyExchangeFailed) else
                     "SSH_AUTH_FAILED" if isinstance(error, asyncssh.PermissionDenied) else
                     "SSH_CONNECT_FAILED")
             raise OperationError(code) from None

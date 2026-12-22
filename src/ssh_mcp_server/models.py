@@ -277,6 +277,25 @@ class CloseSessionData(StrictModel):
     closed: bool
 
 
+class SetSwitchPrivilegeInput(StrictModel):
+    """Only an opaque ID and an explicit direction may cross the MCP boundary."""
+
+    session_id: str = Field(min_length=1, max_length=128)
+    enabled: bool
+
+
+class SetSwitchPrivilegeData(StrictModel):
+    mode: Literal["user", "privileged"]
+    changed: bool
+    reason: Literal["already_in_mode", "not_configured", "not_applicable"] | None
+
+    @model_validator(mode="after")
+    def consistent(self):
+        if self.changed != (self.reason is None):
+            raise ValueError("inconsistent privilege result")
+        return self
+
+
 class ExecuteCommandInput(StrictModel):
     """One independent exec using an explicitly connected logical ID."""
 

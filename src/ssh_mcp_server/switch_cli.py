@@ -62,6 +62,7 @@ class SwitchCLI:
         self.mode = None
         self.synced = False
         self.discarded = False
+        self._privilege_secrets = ()
 
     def discard(self):
         if self.discarded:
@@ -204,11 +205,99 @@ class SwitchCLI:
         try:
             used = await self._send(command)
             body = self._body(await self._receive(used=used), command)
+            if any(secret in body for secret in self._privilege_secrets):
+                raise OperationError("SWITCH_DESYNCHRONIZED")
             self.synced = True
             return body, bool(_DEVICE_ERROR.search(body))
         except BaseException:
             self.discard()
             raise
+
+    async def set_privilege(self, enabled, password):
+        """One fixed IOS exchange; dialogue is never exposed as command output."""
+        if self.os_type != "ios":
+            raise OperationError("SWITCH_UNSUPPORTED")
+        if not self.synced or self.discarded:
+            raise OperationError("SESSION_UNAVAILABLE")
+        target = self.prompt[:-1] + ("#" if enabled else ">")
+        command = "enable" if enabled else "disable"
+        # Validate before writing even the command: no secret may inject input.
+        credential = None
+        if enabled:
+            try:
+                if not password or not password.isprintable():
+                    raise ValueError
+                credential = password.encode(self.encoding)
+                if any(byte < 32 or byte == 127 for byte in credential):
+                    raise ValueError
+            except Exception:
+                raise OperationError("SWITCH_PRIVILEGE_FAILED") from None
+        try:
+            used = await self._send(command)
+            decoder = codecs.getincrementaldecoder(self.encoding)(errors="replace")
+            text, candidate, submitted = "", None, False
+            while True:
+                chunk = await self._read(ready=candidate is not None)
+                if chunk is None:
+                    if candidate == "target":
+                        self.prompt, self.mode = target, "privileged" if enabled else "user"
+                        self.synced = True
+                        return
+                    if candidate == "invalid":
+                        raise OperationError("SWITCH_DESYNCHRONIZED")
+                    # The only input prompt accepted is the exact Password: tail
+                    # after this operation's exact enable echo, once only.
+                    used += await self._drain_unsolicited()
+                    if used > self.output_limit:
+                        raise OperationError("OUTPUT_LIMIT_EXCEEDED")
+                    self._privilege_secrets = tuple(set((*self._privilege_secrets, password)))
+                    self.terminal.stdin.write(credential + "\n".encode(self.encoding))
+                    submitted, text, candidate = True, "", None
+                    continue
+                candidate = None
+                if not chunk:
+                    raise OperationError("SWITCH_DESYNCHRONIZED")
+                used += len(chunk)
+                if used > self.output_limit:
+                    raise OperationError("OUTPUT_LIMIT_EXCEEDED")
+                text += decoder.decode(chunk, final=False)
+                if decoder.getstate()[0]:
+                    continue
+                clean = _clean(text)
+                if not submitted:
+                    echo, newline, _ = clean.lstrip(" \n").partition("\n")
+                    if not newline:
+                        if _INTERACTIVE.search(clean):
+                            raise OperationError("SWITCH_DESYNCHRONIZED")
+                        continue
+                    if echo not in {command, self.prompt + command, self.prompt + " " + command}:
+                        raise OperationError("SWITCH_DESYNCHRONIZED")
+                tail = clean.rsplit("\n", 1)[-1].rstrip(" ")
+                if "\x1b" in tail:
+                    continue
+                body = clean[:len(clean) - len(clean.rsplit("\n", 1)[-1])]
+                if tail == "Password:" and enabled and not submitted:
+                    if self._body(body, command):
+                        raise OperationError("SWITCH_PRIVILEGE_FAILED")
+                    candidate = "password"
+                elif tail == target:
+                    remaining = body.strip(" \n") if submitted else self._body(body, command)
+                    if remaining:
+                        raise OperationError("SWITCH_PRIVILEGE_FAILED")
+                    candidate = "target"
+                elif _INTERACTIVE.search(clean):
+                    raise OperationError("SWITCH_DESYNCHRONIZED")
+                elif (_UNEXPECTED_VIEW.fullmatch(tail) or _IOS.fullmatch(tail)
+                      or _VRP.fullmatch(tail)):
+                    candidate = "invalid"
+                elif _DEVICE_ERROR.search(clean):
+                    raise OperationError("SWITCH_PRIVILEGE_FAILED")
+        except (OperationError, asyncio.CancelledError, TimeoutError):
+            self.discard()
+            raise
+        except Exception:
+            self.discard()
+            raise OperationError("SWITCH_PRIVILEGE_FAILED") from None
 
     async def logout(self, deadline):
         """Only synchronized, idle owners may send the fixed exit command."""

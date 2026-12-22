@@ -312,3 +312,134 @@ def test_unsolicited_formatting_shares_the_next_response_byte_budget(formatting,
         assert cli.discarded and terminal.closed.is_set() and terminal.active_reads == 0
         assert len(terminal.writes) == expected_writes
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("password_prompt", [True, False])
+@pytest.mark.parametrize("echo_prefix", [b"", b"edge>", b"edge> "])
+def test_privilege_exact_echo_fragmented_password_once_and_disable(password_prompt, echo_prefix):
+    async def scenario():
+        enable = echo_prefix + b"enable\r\n" + (b"Password: " if password_prompt else b"edge#")
+        responses = [[b"terminal length 0\r\nedge>"], [bytes([b]) for b in enable]]
+        if password_prompt:
+            responses.append([b"\r\nedge#"])
+        responses.extend([[b"show version\r\nallowed\r\nedge#"], [b"edge#disable\r\nedge>"]])
+        terminal = BytesTerminal(responses=responses)
+        cli = dialogue(terminal)
+        await cli.initialize(time.monotonic() + 1)
+        await asyncio.wait_for(cli.set_privilege(True, "TEST_ONLY_ENABLE"), 1)
+        assert cli.synced and cli.mode == "privileged" and cli.prompt == "edge#"
+        assert await cli.query("show version") == ("allowed", False)
+        await cli.set_privilege(False, None)
+        assert cli.synced and cli.mode == "user" and cli.prompt == "edge>"
+        assert terminal.writes == [b"terminal length 0\n", b"enable\n", *(
+            [b"TEST_ONLY_ENABLE\n"] if password_prompt else []), b"show version\n", b"disable\n"]
+        assert terminal.active_reads == 0
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reply", [
+    b"Password:", b"enabl\r\nPassword:", b"old\r\nenable\r\nPassword:",
+    b"enable\r\nEnable password:", b"enable\r\npassword:",
+    b"enable\r\nPassword:\r\nPassword:", b"enable\r\nProceed [confirm]",
+    b"enable\r\nother#", b"enable\r\nedge(config)#", b"enable\r\nedge>",
+    b"enable\r\n% Access denied\r\nedge#", b"enable\r\n--More--", b"",
+])
+def test_privilege_rejects_unexpected_first_dialogue_without_secret(reply):
+    async def scenario():
+        terminal = BytesTerminal(responses=[[b"terminal length 0\r\nedge>"], [reply]])
+        cli = dialogue(terminal)
+        await cli.initialize(time.monotonic() + 1)
+        with pytest.raises(OperationError) as failure:
+            await asyncio.wait_for(cli.set_privilege(True, "TEST_ONLY_ENABLE"), 1)
+        assert "TEST_ONLY_ENABLE" not in str(failure.value)
+        assert cli.discarded and not cli.synced and terminal.active_reads == 0
+        assert terminal.writes == [b"terminal length 0\n", b"enable\n"]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reply", [
+    b"\r\nPassword:", b"\r\n% Access denied\r\nedge>", b"\r\nother#",
+    b"\r\nedge(config)#", b"TEST_ONLY_ENABLE\r\nedge#", b"\r\n[edge]", b"",
+])
+def test_privilege_second_phase_never_replies_or_exposes_credential(reply):
+    async def scenario():
+        terminal = BytesTerminal(responses=[
+            [b"terminal length 0\r\nedge>"], [b"enable\r\nPassword:"], [reply]])
+        cli = dialogue(terminal)
+        await cli.initialize(time.monotonic() + 1)
+        with pytest.raises(OperationError) as failure:
+            await asyncio.wait_for(cli.set_privilege(True, "TEST_ONLY_ENABLE"), 1)
+        assert "TEST_ONLY_ENABLE" not in str(failure.value)
+        assert cli.discarded and terminal.active_reads == 0
+        assert terminal.writes == [b"terminal length 0\n", b"enable\n", b"TEST_ONLY_ENABLE\n"]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("secret", ["bad\nshow version", "bad\r", "bad\x00", "bad\x1b", "bad\x7f", "bad\x85", "bad\u2028"])
+def test_privilege_control_characters_never_send_any_input(secret):
+    async def scenario():
+        terminal = BytesTerminal(responses=[[b"terminal length 0\r\nedge>"]])
+        cli = dialogue(terminal)
+        await cli.initialize(time.monotonic() + 1)
+        with pytest.raises(OperationError, match="SWITCH_PRIVILEGE_FAILED"):
+            await cli.set_privilege(True, secret)
+        assert terminal.writes == [b"terminal length 0\n"]
+        assert cli.synced and not cli.discarded
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("phase", ["before_password", "after_password"])
+@pytest.mark.parametrize("ending", ["timeout", "cancel"])
+def test_privilege_timeout_and_cancellation_discard_without_retry(phase, ending):
+    async def scenario():
+        terminal = BytesTerminal(responses=[[b"terminal length 0\r\nedge>"],
+            [b"enable\r\nPassword:"] if phase == "after_password" else []])
+        cli = dialogue(terminal)
+        await cli.initialize(time.monotonic() + 1)
+        terminal.waiting.clear()
+        task = asyncio.create_task(cli.set_privilege(True, "TEST_ONLY_ENABLE"))
+        if ending == "cancel":
+            while len(terminal.writes) < (3 if phase == "after_password" else 2):
+                await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(task, 0.1)
+        assert cli.discarded and terminal.active_reads == 0
+        assert terminal.writes == [b"terminal length 0\n", b"enable\n", *(
+            [b"TEST_ONLY_ENABLE\n"] if phase == "after_password" else [])]
+    asyncio.run(scenario())
+
+
+def test_privilege_exchange_has_one_shared_raw_byte_budget():
+    async def scenario():
+        terminal = BytesTerminal(responses=[[b"terminal length 0\r\nedge>"],
+            [b"enable\r\nPassword:"], [b"\x1b[0m" * 4 + b"\r\nedge#"]])
+        cli = dialogue(terminal, limit=32)
+        await cli.initialize(time.monotonic() + 1)
+        with pytest.raises(OperationError, match="OUTPUT_LIMIT_EXCEEDED"):
+            await cli.set_privilege(True, "TEST_ONLY_ENABLE")
+        assert cli.discarded and terminal.active_reads == 0
+        assert terminal.writes.count(b"TEST_ONLY_ENABLE\n") == 1
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('enabled,prompt,echo,target', [
+    (True, b'edge>', b'edge>', b'edge#'), (False, b'edge#', b'edge#', b'edge>')])
+def test_privilege_waits_for_complete_echo_when_prompt_prefix_arrives_alone(enabled, prompt, echo, target):
+    async def scenario():
+        terminal = BytesTerminal(initial=prompt, responses=[[b'terminal length 0\r\n' + prompt], [echo]])
+        cli = dialogue(terminal)
+        await cli.initialize(time.monotonic() + 1)
+        terminal.waiting.clear()
+        terminal.written.clear()
+        task = asyncio.create_task(cli.set_privilege(enabled, 'TEST_ONLY_ENABLE' if enabled else None))
+        await asyncio.wait_for(terminal.written.wait(), 1)
+        await terminal.waiting.wait()
+        assert not task.done() and len(terminal.writes) == 2
+        terminal.pending.put_nowait((b'enable' if enabled else b'disable') + b'\r\n' + target)
+        await asyncio.wait_for(task, 1)
+        assert cli.synced and cli.prompt == target.decode() and len(terminal.writes) == 2
+    asyncio.run(scenario())

@@ -64,24 +64,26 @@ def helper_functions():
     """Execute only pure definitions, never the installed runtime helper body."""
     tree = ast.parse(artifacts.HELPER)
     functions = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                 and node.name in {'envelope', 'exercise_four_tools'}]
+                 and node.name in {'envelope', 'exercise_five_tools'}]
     namespace = {'json': json, 'uuid': uuid,
-                 'TOOLS': ['list_nodes', 'connect_node', 'execute_command', 'close_session']}
+                 'TOOLS': ['list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege']}
     exec(compile(ast.Module(body=functions, type_ignores=[]), '<pure-helper-functions>', 'exec'), namespace)
     return namespace
 
 
 @pytest.mark.async_runtime
-@pytest.mark.parametrize('mutation', [None, 'two-tools', 'loose', 'old-name', 'wrong-force', 'text-mismatch'])
-def test_artifact_helper_four_tool_sequence_and_strict_schema(mutation):
+@pytest.mark.parametrize('mutation', [None, 'two-tools', 'loose', 'old-name', 'wrong-force', 'text-mismatch',
+                                     'missing-enabled', 'loose-privilege', 'wrong-enabled', 'privilege-success'])
+def test_artifact_helper_five_tool_sequence_and_strict_schema(mutation):
     calls, clients = [], []
-    names = ['list_nodes', 'connect_node', 'execute_command', 'close_session']
-    props = [{'name', 'group', 'tags'}, {'name'}, {'session_id', 'command'}, {'session_id', 'force'}]
-    required = [[], ['name'], ['session_id', 'command'], ['session_id']]
+    names = ['list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege']
+    props = [{'name', 'group', 'tags'}, {'name'}, {'session_id', 'command'}, {'session_id', 'force'}, {'session_id', 'enabled'}]
+    required = [[], ['name'], ['session_id', 'command'], ['session_id'], ['session_id', 'enabled']]
     tools = [SimpleNamespace(name=name, inputSchema={'type': 'object', 'additionalProperties': False,
              'required': keys, 'properties': dict.fromkeys(fields, {})})
              for name, fields, keys in zip(names, props, required)]
     tools[3].inputSchema['properties']['force'] = {'type': 'boolean', 'default': False}
+    tools[4].inputSchema['properties']['enabled'] = {'type': 'boolean'}
     if mutation == 'two-tools':
         tools = tools[::2]
     elif mutation == 'loose':
@@ -90,10 +92,16 @@ def test_artifact_helper_four_tool_sequence_and_strict_schema(mutation):
         tools[2].inputSchema['required'] = ['name', 'command']
     elif mutation == 'wrong-force':
         tools[3].inputSchema['properties']['force']['default'] = True
+    elif mutation == 'missing-enabled':
+        tools[4].inputSchema['required'] = ['session_id']
+    elif mutation == 'loose-privilege':
+        tools[4].inputSchema['additionalProperties'] = True
+    elif mutation == 'wrong-enabled':
+        tools[4].inputSchema['properties']['enabled'] = {'type': 'string'}
     data = [{'nodes': [{'name': 'smoke', 'group': 'smoke-group', 'tags': [], 'description': ''}]},
             {'session_id': 'TEST_ONLY_ID', 'idle_timeout_s': 1800},
             {'stdout': 'artifact-ok 中文\n', 'stderr': '', 'exit_code': 0, 'timed_out': False, 'output_limited': False},
-            {'session_id': 'TEST_ONLY_ID', 'closed': True}]
+            {'session_id': 'TEST_ONLY_ID', 'closed': True}, None]
     class Session:
         async def initialize(self):
             return SimpleNamespace(serverInfo=SimpleNamespace(version='0.1.0'))
@@ -103,13 +111,15 @@ def test_artifact_helper_four_tool_sequence_and_strict_schema(mutation):
             calls.append((len(clients), name, arguments))
             payload = {'ok': True, 'operation_id': str(uuid.uuid4()), 'data': data[names.index(name)],
                        'error': None, 'audit_warning': False}
-            return SimpleNamespace(isError=False, structuredContent=payload,
+            if name == 'set_switch_privilege' and mutation != 'privilege-success':
+                payload.update(ok=False, error={'code': 'SWITCH_UNSUPPORTED'})
+            return SimpleNamespace(isError=not payload['ok'], structuredContent=payload,
                 content=[SimpleNamespace(text='{}' if mutation == 'text-mismatch' else json.dumps(payload))])
     @asynccontextmanager
     async def client():
         clients.append(Session())
         yield clients[-1]
-    operation = helper_functions()['exercise_four_tools'](client, '0.1.0')
+    operation = helper_functions()['exercise_five_tools'](client, '0.1.0')
     if mutation:
         with pytest.raises(AssertionError):
             asyncio.run(operation)
@@ -117,6 +127,7 @@ def test_artifact_helper_four_tool_sequence_and_strict_schema(mutation):
         assert asyncio.run(operation) == 'TEST_ONLY_ID'
         assert calls == [(1, 'list_nodes', {}), (1, 'connect_node', {'name': 'smoke'}),
             (2, 'execute_command', {'session_id': 'TEST_ONLY_ID', 'command': 'artifact-smoke'}),
+            (2, 'set_switch_privilege', {'session_id': 'TEST_ONLY_ID', 'enabled': True}),
             (2, 'close_session', {'session_id': 'TEST_ONLY_ID', 'force': False})]
         assert len(clients) == 2 and clients[0] is not clients[1]
     compile(artifacts.HELPER, '<artifact-helper>', 'exec')
@@ -182,7 +193,7 @@ def fake_process_boundary(monkeypatch, wheel, calls, failure=None):
                 prefix = Path(cmd[0]).parent.parent
                 output = json.dumps({'package': str(prefix / 'Lib/site-packages/ssh_mcp_server/__init__.py'),
                     'distribution': str(prefix / 'Lib/site-packages'), 'version': '0.1.0',
-                    'tools': ['list_nodes', 'connect_node', 'execute_command', 'close_session'],
+                    'tools': ['list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege'],
                     **{key: True for key in artifacts.CHECKS if not key.startswith('cli_')},
                     'ssh_connections': 1, 'exec_count': 1, 'sessions': 0, 'physicals': 0,
                     'reservations': 0, 'owned_tasks': 0})

@@ -116,7 +116,7 @@ def test_example_client_real_http(http_service, monkeypatch, capsys, empty):
     asyncio.run(scenario())
     captured = capsys.readouterr()
     lines = captured.out.strip().splitlines()
-    assert lines[0] == 'Tools: list_nodes, connect_node, execute_command, close_session'
+    assert lines[0] == 'Tools: list_nodes, connect_node, execute_command, close_session, set_switch_privilege'
     envelope = ast.literal_eval('\n'.join(lines[1:]))
     assert set(envelope) == {"ok", "operation_id", "data", "error", "audit_warning"}
     assert envelope["ok"] is True and envelope["error"] is None and envelope["audit_warning"] is False

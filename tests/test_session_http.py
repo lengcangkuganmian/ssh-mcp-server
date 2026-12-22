@@ -94,7 +94,7 @@ def test_raw_http_strict_ID_priority_full_envelopes_and_capacity(ssh_service, ht
     asyncio.run(scenario())
 
 
-def test_official_sdk_four_tools_reconnect_HTTP_keeps_logical_ID(ssh_service, http_service):
+def test_official_sdk_five_tools_reconnect_HTTP_keeps_logical_ID(ssh_service, http_service):
     async def scenario():
         async def process(proc):
             await proc.stdin.read()
@@ -110,7 +110,7 @@ def test_official_sdk_four_tools_reconnect_HTTP_keeps_logical_ID(ssh_service, ht
                                 await sdk.initialize()
                                 assert get_id() is None
                                 tools = (await sdk.list_tools()).tools
-                                assert [t.name for t in tools] == ['list_nodes', 'connect_node', 'execute_command', 'close_session']
+                                assert [t.name for t in tools] == ['list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege']
                                 assert tools[2].inputSchema['required'] == ['session_id', 'command']
                                 if index == 0:
                                     assert (await sdk.call_tool('list_nodes')).structuredContent['ok']

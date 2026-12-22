@@ -20,7 +20,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_MODULES = {'sessions', 'commands', 'ssh', 'inventory', 'reload', 'inventory_watch'}
-CHECKS = ('cli_help', 'cli_version', 'installed_origin', 'four_tools', 'ssh_exec', 'audit', 'cleanup')
+CHECKS = ('cli_help', 'cli_version', 'installed_origin', 'five_tools', 'ssh_exec', 'audit', 'cleanup')
 HELPER = r'''import asyncio, hashlib, json, socket, sys, uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -34,7 +34,7 @@ from ssh_mcp_server import app
 from ssh_mcp_server.known_hosts import HostKeyStore, canonical_public_key
 from ssh_mcp_server.inventory_watch import _PENDING_WINDOWS
 
-TOOLS = ["list_nodes", "connect_node", "execute_command", "close_session"]
+TOOLS = ["list_nodes", "connect_node", "execute_command", "close_session", "set_switch_privilege"]
 
 def envelope(result, code=None):
     payload = result.structuredContent if hasattr(result, "structuredContent") else result["structuredContent"]
@@ -50,24 +50,28 @@ def envelope(result, code=None):
         FAILED_CODE = payload['error']['code'] if payload['error']['code'] in {
             'SSH_CONNECT_FAILED', 'SSH_AUTH_FAILED', 'OPERATION_TIMEOUT', 'EXECUTION_FAILED',
             'INTERNAL_ERROR', 'AUDIT_UNAVAILABLE', 'SESSION_UNAVAILABLE'} else 'unexpected_business_error'
-    assert payload["error"] is None if code is None else payload["error"]["code"] == code
+    if code is None:
+        assert payload["error"] is None
+    else:
+        assert isinstance(payload["error"], dict) and payload["error"]["code"] == code
     assert payload["ok"] is (code is None)
     return payload["data"]
 
-async def exercise_four_tools(client, expected_version):
+async def exercise_five_tools(client, expected_version):
     """Use two independent initialized SDK clients, carrying only the logical ID."""
     async with client() as session:
         init = await session.initialize()
         assert init.serverInfo.version == expected_version
         tools = (await session.list_tools()).tools
         assert [tool.name for tool in tools] == TOOLS
-        required = [[], ["name"], ["session_id", "command"], ["session_id"]]
-        properties = [{"name", "group", "tags"}, {"name"}, {"session_id", "command"}, {"session_id", "force"}]
-        for tool, keys, fields in zip(tools, required, properties):
+        required = [[], ["name"], ["session_id", "command"], ["session_id"], ["session_id", "enabled"]]
+        properties = [{"name", "group", "tags"}, {"name"}, {"session_id", "command"}, {"session_id", "force"}, {"session_id", "enabled"}]
+        for tool, keys, fields in zip(tools, required, properties, strict=True):
             schema = tool.inputSchema
             assert schema["type"] == "object" and schema["additionalProperties"] is False
             assert schema.get("required", []) == keys and set(schema["properties"]) == fields
         assert tools[3].inputSchema["properties"]["force"] == {"type": "boolean", "default": False}
+        assert tools[4].inputSchema["properties"]["enabled"] == {"type": "boolean"}
         nodes = envelope(await session.call_tool("list_nodes", {}))["nodes"]
         assert nodes == [{"name": "smoke", "group": "smoke-group", "tags": [], "description": ""}]
         connected = envelope(await session.call_tool("connect_node", {"name": "smoke"}))
@@ -78,6 +82,8 @@ async def exercise_four_tools(client, expected_version):
         data = envelope(await session.call_tool("execute_command", {"session_id": session_id, "command": "artifact-smoke"}))
         assert data["stdout"] == "artifact-ok 中文\n" and data["stderr"] == "" and data["exit_code"] == 0
         assert data["timed_out"] is False and data["output_limited"] is False
+        assert envelope(await session.call_tool("set_switch_privilege", {"session_id": session_id, "enabled": True}),
+                        "SWITCH_UNSUPPORTED") is None
         closed = envelope(await session.call_tool("close_session", {"session_id": session_id, "force": False}))
         assert closed == {"session_id": session_id, "closed": True}
     return session_id
@@ -181,7 +187,7 @@ async def main():
                         assert get_id() is None
                         yield session
                         assert get_id() is None
-        session_id = await exercise_four_tools(client, expected)
+        session_id = await exercise_five_tools(client, expected)
         # Extra wire-level negative case is a business result, not a protocol error.
         async with httpx.AsyncClient(trust_env=False, event_hooks={"request": [no_header], "response": [no_header]}) as raw:
             response = await raw.post(url, headers={"Authorization": "Bearer TEST_ONLY_SMOKE_TOKEN",
@@ -190,13 +196,16 @@ async def main():
                     "arguments": {"session_id": session_id, "command": "artifact-smoke"}}})
             assert response.status_code == 200 and "error" not in response.json()
             envelope(response.json()["result"], "SESSION_UNAVAILABLE")
-        assert len(operations) == 1 and len(accepted) == 1 and len(observations) == 1
+        assert len(operations) == 2 and len(accepted) == 1 and len(observations) == 1
         physicals = [operations[0].physical]
         for operation in operations:
             await asyncio.wait_for(asyncio.shield(operation.terminal), 5)
             assert all(t.done() for t in [operation.worker, operation.resources, operation.finalizer, *operation.readers])
-            assert operation.attempt.opener.done() and operation.attempt.settled.done()
-            await operation.attempt.process.wait_closed()
+            if operation.attempt is not None:
+                assert operation.attempt.opener.done() and operation.attempt.settled.done()
+                await operation.attempt.process.wait_closed()
+            else:
+                assert operation.context.tool == "set_switch_privilege" and not operation.exec_attempted
         for physical in physicals:
             assert not physical.ids and not physical.reservations
             assert physical.close_task.done() and physical.flight.task.done()
@@ -246,7 +255,7 @@ async def main():
     log.rename(moved)
     rows = [json.loads(line) for line in moved.read_text(encoding="utf-8").splitlines()]
     reference = hashlib.sha256(session_id.encode()).hexdigest()
-    for tool, count in zip(TOOLS, [1, 1, 2, 1]):
+    for tool, count in zip(TOOLS, [1, 1, 2, 1, 1], strict=True):
         selected = [r for r in rows if r.get("tool") == tool]
         assert [r["event"] for r in selected] == ["started", "finished"] * count
         for i in range(0, len(selected), 2):
@@ -255,12 +264,15 @@ async def main():
     assert all(r['session_ref'] == reference for r in executed[:2])
     assert all(r['session_ref'] is None for r in executed[2:])  # closed/unknown ID has no binding
     assert all(r['session_ref'] == reference for r in rows if r.get('tool') == 'close_session')
+    privilege = [r for r in rows if r.get('tool') == 'set_switch_privilege']
+    assert all(r['session_ref'] == reference and r['inputs'] == {'enabled': True} for r in privilege)
+    assert privilege[-1]['success'] is False and privilege[-1]['error_code'] == 'SWITCH_UNSUPPORTED'
     connected = [r for r in rows if r.get('tool') == 'connect_node']
     assert connected[0]['session_ref'] is None and connected[1]['session_ref'] == reference
     serialized = json.dumps(rows)
     assert all(secret not in serialized for secret in [session_id, "TEST_ONLY_PASSWORD", "TEST_ONLY_SMOKE_TOKEN", "artifact-ok"])
     print(json.dumps({"package": str(package), "distribution": str(dist), "version": expected, "tools": TOOLS,
-        "installed_origin": True, "four_tools": True, "ssh_exec": True, "audit": True, "cleanup": True,
+        "installed_origin": True, "five_tools": True, "ssh_exec": True, "audit": True, "cleanup": True,
         "ssh_connections": len(accepted), "exec_count": len(observations), "sessions": 0, "physicals": 0,
         "reservations": 0, "owned_tasks": 0}))
 
@@ -496,11 +508,11 @@ class CommandRunner:
 
 def validate_summary(summary, venv, expected):
     assert set(summary) == {'package', 'distribution', 'version', 'tools', 'installed_origin',
-        'four_tools', 'ssh_exec', 'audit', 'cleanup', 'ssh_connections', 'exec_count',
+        'five_tools', 'ssh_exec', 'audit', 'cleanup', 'ssh_connections', 'exec_count',
         'sessions', 'physicals', 'reservations', 'owned_tasks'}
     assert all(summary.get(key) is True for key in CHECKS if not key.startswith('cli_'))
     assert summary['version'] == expected
-    assert summary['tools'] == ['list_nodes', 'connect_node', 'execute_command', 'close_session']
+    assert summary['tools'] == ['list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege']
     for key in ('package', 'distribution'):
         path = Path(summary[key]).resolve()
         assert path.is_relative_to(venv.resolve()) and not path.is_relative_to(ROOT)

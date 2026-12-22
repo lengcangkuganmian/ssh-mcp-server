@@ -25,7 +25,7 @@ def test_official_HTTP_5002_switch_readonly_round_trip(ssh_service, http_service
                 async with switch_sdk(runtime) as sdk:
                     tools = (await sdk.list_tools()).tools
                     assert [tool.name for tool in tools] == [
-                        "list_nodes", "connect_node", "execute_command", "close_session"]
+                        "list_nodes", "connect_node", "execute_command", "close_session", "set_switch_privilege"]
                     assert tools[2].inputSchema["required"] == ["session_id", "command"]
                     found = await call(sdk, "list_nodes")
                     assert found["ok"] and found["data"]["nodes"][0]["os_type"] == os_type
@@ -129,14 +129,14 @@ def test_unimplemented_switch_profile_never_connects_or_execs(ssh_service, http_
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("phase", ["connect_node", "execute_command"])
+@pytest.mark.parametrize("phase", ["connect_node", "execute_command", "set_switch_privilege"])
 def test_switch_started_audit_failure_has_zero_remote_actions(ssh_service, http_service, monkeypatch, phase):
     async def scenario():
-        async with switch_server(ssh_service) as sim:
+        async with switch_server(ssh_service, enable_configured=True) as sim:
             async with http_service(config=sim.document(), environ=sim.environment) as runtime:
                 async with switch_sdk(runtime) as sdk:
                     sid = None
-                    if phase == "execute_command":
+                    if phase != "connect_node":
                         sid = (await call(sdk, "connect_node", name="edge"))["data"]["session_id"]
                         idle = runtime.runner.sessions._sessions[sid].idle_since
                     before = list(sim.commands)
@@ -148,6 +148,8 @@ def test_switch_started_audit_failure_has_zero_remote_actions(ssh_service, http_
                     with monkeypatch.context() as patch:
                         patch.setattr(runtime.sink, "append", fail_started)
                         arguments = {"name": "edge"} if sid is None else {"session_id": sid, "command": sim.query}
+                        if phase == "set_switch_privilege":
+                            arguments = {"session_id": sid, "enabled": True}
                         result = await call(sdk, phase, **arguments)
                     assert result["error"]["code"] == "AUDIT_UNAVAILABLE"
                     assert sim.commands == before

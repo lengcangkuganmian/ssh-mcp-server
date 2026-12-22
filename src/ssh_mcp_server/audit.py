@@ -151,8 +151,11 @@ class JsonlAuditSink:
         if type(record) is OperationRecord:
             if record.event not in {"started", "finished"}:
                 raise ValueError("invalid audit event")
-            if type(record.inputs) is not dict or set(record.inputs) - _INPUT_KEYS:
+            keys = {"enabled"} if record.tool == "set_switch_privilege" else _INPUT_KEYS
+            if type(record.inputs) is not dict or set(record.inputs) - keys:
                 raise ValueError("invalid audit projection")
+            if "enabled" in record.inputs and type(record.inputs["enabled"]) is not bool:
+                raise ValueError("invalid privilege direction")
             if type(record.operation_id) is not str or type(record.started_at) is not str:
                 raise ValueError("invalid audit identity")
             if record.error_code is not None and record.error_code not in PUBLIC_CODES:

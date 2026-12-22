@@ -1,5 +1,6 @@
 """Strict static inputs, environment resolution and offline validation."""
 
+import base64
 import codecs
 from collections.abc import Mapping
 import io
@@ -25,6 +26,7 @@ from .errors import StartupError
 from .models import (
     ConfigSnapshot, FilterPolicy, HTTPConfig, Limits, LoggingConfig,
     ResolvedNode, StateConfig, InventorySource, InventoryBootstrap, InventoryCandidate,
+    SwitchTemplate,
 )
 
 
@@ -106,14 +108,19 @@ class Defaults(InputModel):
     passphrase: SecretSpec | None = Field(default=None, repr=False)
     tags: list[Label] | None = None
     description: str | None = None
-    os_type: Literal["linux", "windows"] | None = None
+    os_type: Literal["linux", "windows", "ios", "vrp"] | None = None
+    template: Nonblank | None = None
+    ssh_profile: Literal["standard", "legacy-ctr", "legacy-cbc", "legacy-kex"] | None = None
+    host_key_sha256: Nonblank | None = None
+    enable_password: SecretSpec | None = Field(default=None, repr=False)
     encoding: Nonblank | None = None
 
     @model_validator(mode="after")
     def presence(self) -> "Defaults":
         """Reject nulls without conflating them with omitted fields."""
         for name in self.model_fields_set - {
-            "password", "private_key", "passphrase", "os_type",
+            "password", "private_key", "passphrase", "os_type", "template",
+            "ssh_profile", "host_key_sha256", "enable_password",
         }:
             if getattr(self, name) is None:
                 raise ValueError("field cannot be null")
@@ -126,6 +133,7 @@ class Defaults(InputModel):
         if value is not None and len(value) != len(set(value)):
             raise ValueError("duplicate tags")
         return value
+
 
 
 class Node(Defaults):
@@ -221,6 +229,20 @@ class LoggingInput(InputModel):
     destination: Literal["file", "console", "both"] = "file"
 
 
+class SwitchTemplateInput(InputModel):
+    os_type: Literal["ios", "vrp"]
+    cli_profile: Literal["ios", "vrp", "comware"] | None = None
+    whitelist: list[Nonblank]
+
+    @model_validator(mode="after")
+    def profile_matches(self):
+        if self.cli_profile and self.cli_profile != self.os_type and not (self.os_type == "vrp" and self.cli_profile == "comware"):
+            raise ValueError("profile mismatch")
+        if not self.whitelist or len(self.whitelist) != len(set(self.whitelist)):
+            raise ValueError("nonempty unique whitelist required")
+        return self
+
+
 class ConfigInput(InputModel):
     """Full static configuration schema, including unused defaults."""
 
@@ -231,6 +253,7 @@ class ConfigInput(InputModel):
     logging: LoggingInput = Field(default_factory=LoggingInput)
     groups: list[Group] | None = None
     inventory_file: Nonblank | None = None
+    switch_templates: dict[Label, SwitchTemplateInput] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def inventory_source(self) -> "ConfigInput":
@@ -391,18 +414,16 @@ def _secret(
     return value
 
 
-def _explicit(
-    model: Defaults, environment: Mapping[str, str], location: tuple,
-    secrets: set[str],
-) -> dict[str, Any]:
-    """Resolve every declared secret, even if the node later replaces it."""
+def _explicit(model, environment, location, secrets):
+    """Resolve declared secrets and retain source class for switch checks."""
     result = {}
     for name in model.model_fields_set - {"name"}:
         value = getattr(model, name)
-        if name in ("password", "passphrase"):
+        if name in ("password", "passphrase", "enable_password"):
+            source = value.env is not None if value is not None else False
             value = _secret(value, environment, (*location, name))
-            if value is not None:
-                secrets.add(value)
+            if value is not None: secrets.add(value)
+            result[f"_{name}_env"] = source
         elif name == "private_key" and value:
             secrets.add(value)
         result[name] = value
@@ -431,111 +452,102 @@ def _patterns(patterns: list[str], location: tuple) -> None:
             raise StartupError("REGEX_INVALID", (*location, index)) from None
 
 
-def _node(
-    name: str, group: str, values: dict[str, Any], base: Path, location: tuple,
-) -> ResolvedNode:
-    """Validate one complete candidate and freeze offline key material."""
-    if not values.get("host") or not values.get("username"):
-        raise StartupError("CREDENTIALS_INVALID", location)
-    if values["password"] is None and values["private_key"] is None:
-        raise StartupError("CREDENTIALS_INVALID", location)
-    if values["passphrase"] is not None and values["private_key"] is None:
-        raise StartupError("CREDENTIALS_INVALID", location)
-    key_path = None
-    key_bytes = None
+
+def _node(name, group, values, base, location, template):
+    switch = values["os_type"] in {"ios", "vrp"}
+    if switch:
+        profile = values["ssh_profile"] or "standard"
+        if values["password"] is None or values["template"] not in template or template[values["template"]].os_type != values["os_type"]:
+            raise StartupError("CREDENTIALS_INVALID" if values["password"] is None else "CONFIG_SCHEMA_INVALID", location)
+        if values["enable_password"] is not None and values["os_type"] != "ios": raise StartupError("CONFIG_SCHEMA_INVALID", (*location, "enable_password"))
+        if profile != "standard" and not values["host_key_sha256"]: raise StartupError("CONFIG_SCHEMA_INVALID", (*location, "host_key_sha256"))
+        if values["host_key_sha256"] is not None:
+            try:
+                encoded = values["host_key_sha256"].removeprefix("SHA256:")
+                decoded = base64.b64decode(encoded + "=" * (-len(encoded) % 4), validate=True)
+                if not values["host_key_sha256"].startswith("SHA256:") or "=" in encoded or len(decoded) != 32 or base64.b64encode(decoded).decode().rstrip("=") != encoded: raise ValueError
+            except (ValueError, TypeError): raise StartupError("CONFIG_SCHEMA_INVALID", (*location, "host_key_sha256")) from None
+        _encoding(values["encoding"], (*location, "encoding"))
+        return ResolvedNode(name, group, values["host"], values["port"], values["username"], tuple(values["tags"]), values["description"], values["os_type"], values["encoding"], values["password"], None, None, None, template[values["template"]], profile, values["host_key_sha256"], values["enable_password"])
+    if any(values.get(key) is not None for key in ("template", "ssh_profile", "host_key_sha256", "enable_password")): raise StartupError("CONFIG_SCHEMA_INVALID", location)
+    if not values.get("host") or not values.get("username") or (values["password"] is None and values["private_key"] is None): raise StartupError("CREDENTIALS_INVALID", location)
+    if values["passphrase"] is not None and values["private_key"] is None: raise StartupError("CREDENTIALS_INVALID", location)
+    key_path = key_bytes = None
     if values["private_key"] is not None:
-        key_location = (*location, "private_key")
-        key_path = resolve_path(
-            values["private_key"], base, key_location, "KEY_LOAD_FAILED",
-        )
-        key_bytes = _read_file(key_path, "KEY_LOAD_FAILED", key_location)
-        try:
-            asyncssh.import_private_key(key_bytes, values["passphrase"])
-        except (ValueError, TypeError, asyncssh.KeyImportError):
-            raise StartupError("KEY_LOAD_FAILED", key_location) from None
+        key_path = resolve_path(values["private_key"], base, (*location, "private_key"), "KEY_LOAD_FAILED")
+        key_bytes = _read_file(key_path, "KEY_LOAD_FAILED", (*location, "private_key"))
+        try: asyncssh.import_private_key(key_bytes, values["passphrase"])
+        except (ValueError, TypeError, asyncssh.KeyImportError): raise StartupError("KEY_LOAD_FAILED", (*location, "private_key")) from None
     _encoding(values["encoding"], (*location, "encoding"))
-    return ResolvedNode(
-        name=name, group=group, host=values["host"], port=values["port"],
-        username=values["username"], tags=tuple(values["tags"]),
-        description=values["description"], os_type=values["os_type"],
-        encoding=values["encoding"], password=values["password"],
-        private_key=key_path, passphrase=values["passphrase"],
-        private_key_bytes=key_bytes,
-    )
+    return ResolvedNode(name, group, values["host"], values["port"], values["username"], tuple(values["tags"]), values["description"], values["os_type"], values["encoding"], values["password"], key_path, values["passphrase"], key_bytes)
 
 
-def parse_inventory(
-    raw: bytes, source: InventorySource, environment: Mapping[str, str],
-) -> InventoryCandidate:
-    """Validate the complete candidate against a startup-fixed environment."""
+def _compile_templates(inputs):
+    table = {}
+    for name, spec in inputs.items():
+        profile = spec.cli_profile or spec.os_type
+        if spec.cli_profile and spec.cli_profile != spec.os_type and not (spec.os_type == "vrp" and spec.cli_profile == "comware"):
+            raise StartupError("CONFIG_SCHEMA_INVALID", ("switch_templates", name, "cli_profile"))
+        for index, rule in enumerate(spec.whitelist):
+            try:
+                from .policy import validate_switch_rule
+                validate_switch_rule(spec.os_type, rule)
+            except ValueError:
+                raise StartupError("CONFIG_SCHEMA_INVALID", ("switch_templates", name, "whitelist", index)) from None
+        table[name] = SwitchTemplate(name, spec.os_type, profile, tuple(spec.whitelist))
+    return MappingProxyType(table)
+
+
+def parse_inventory(raw, source, environment, switch_templates=None):
+    """Validate an inventory against startup-frozen switch templates."""
     data = _decode_input(raw)
     if source.mode == "legacy":
         _reject_removed_fields(data)
-        allowed = {"http", "state", "limits", "filter", "logging", "groups"}
-        if type(data) is not dict or set(data) - allowed:
-            raise StartupError("CONFIG_SCHEMA_INVALID")
+        allowed = {"http", "state", "limits", "filter", "logging", "groups", "switch_templates"}
+        if type(data) is not dict or set(data) - allowed: raise StartupError("CONFIG_SCHEMA_INVALID")
         data = {"groups": data["groups"]} if "groups" in data else {}
     config = _validate_input(InventoryInput, data)
     environment = _environment(environment)
-    base = source.base_dir
-    secrets: set[str] = set()
-    nodes = []
-    group_names = []
-    groups_seen: set[str] = set()
-    nodes_seen: set[str] = set()
+    template = switch_templates or {}
+    nodes, group_names, secrets = [], [], set()
+    groups_seen, nodes_seen = set(), set()
     for gi, group in enumerate(config.groups):
         group_names.append(group.name)
-        group_location = ("groups", gi)
-        if group.name in groups_seen:
-            raise StartupError(
-                "CONFIG_NAME_DUPLICATE", (*group_location, "name"),
-            )
+        if group.name in groups_seen: raise StartupError("CONFIG_NAME_DUPLICATE", ("groups", gi, "name"))
         groups_seen.add(group.name)
-        defaults = _explicit(
-            group.defaults, environment, (*group_location, "defaults"),
-            secrets,
-        )
+        if {"ssh_profile", "host_key_sha256"} & group.defaults.model_fields_set:
+            raise StartupError("CONFIG_SCHEMA_INVALID", ("groups", gi, "defaults"))
+        defaults = _explicit(group.defaults, environment, ("groups", gi, "defaults"), secrets)
         for ni, node in enumerate(group.nodes):
-            location = (*group_location, "nodes", ni)
-            if node.name in nodes_seen:
-                raise StartupError(
-                    "CONFIG_NAME_DUPLICATE", (*location, "name"),
-                )
+            loc = ("groups", gi, "nodes", ni)
+            if node.name in nodes_seen: raise StartupError("CONFIG_NAME_DUPLICATE", (*loc, "name"))
             nodes_seen.add(node.name)
-            values = {
-                "port": 22, "password": None, "private_key": None,
-                "passphrase": None, "tags": (), "description": "",
-                "os_type": None, "encoding": "utf-8",
-            }
+            values = dict(port=22, password=None, private_key=None, passphrase=None, tags=(), description="", os_type=None, encoding="utf-8", template=None, ssh_profile=None, host_key_sha256=None, enable_password=None, _password_env=False, _enable_password_env=False)
             values.update(defaults)
-            values.update(_explicit(node, environment, location, secrets))
-            resolved = _node(node.name, group.name, values, base, location)
+            values.update(_explicit(node, environment, loc, secrets))
+            if values["os_type"] in {"ios", "vrp"} and not values["_password_env"]:
+                raise StartupError("SECRET_SOURCE_INVALID", (*loc, "password"))
+            if values["enable_password"] is not None and not values["_enable_password_env"]:
+                raise StartupError("SECRET_SOURCE_INVALID", (*loc, "enable_password"))
+            resolved = _node(node.name, group.name, values, source.base_dir, loc, template)
             nodes.append(resolved)
             if resolved.private_key is not None:
                 secrets.update((str(resolved.private_key), resolved.private_key.as_posix()))
             if resolved.private_key_bytes is not None:
-                try:
-                    text = resolved.private_key_bytes.decode("utf-8", errors="strict")
-                except UnicodeError:
-                    pass
-                else:
+                try: text = resolved.private_key_bytes.decode("utf-8")
+                except UnicodeError: text = None
+                if text is not None:
                     secrets.add(text)
-                    secrets.update(line for line in text.splitlines()
-                                   if line and not line.startswith("-----"))
-    return InventoryCandidate(
-        tuple(nodes), tuple(group_names),
-        tuple(sorted(secrets, key=lambda s: (-len(s), s))),
-    )
+                    secrets.update(line for line in text.splitlines() if line and not line.startswith("-----"))
+            if resolved.host_key_sha256: secrets.add(resolved.host_key_sha256)
+    return InventoryCandidate(tuple(nodes), tuple(group_names), tuple(sorted(secrets, key=lambda s: (-len(s), s))))
 
 
-def load_config(
-    config_path: Path, environ: Mapping[str, str],
-) -> ConfigSnapshot:
+def load_config(config_path, environ):
     """Return a startup envelope and an independent inventory bootstrap."""
     environment = MappingProxyType(_environment(environ))
     token = environment.get("SSH_MCP_BEARER_TOKEN")
-    if token is None or not token.strip():
-        raise StartupError("TOKEN_MISSING", ("token",))
+    if token is None or not token.strip(): raise StartupError("TOKEN_MISSING", ("token",))
     path = resolve_path(config_path, Path.cwd(), ("config",))
     raw = _read_file(path, "CONFIG_READ_FAILED")
     data = _decode_input(raw)
@@ -543,44 +555,23 @@ def load_config(
     config = _validate_input(ConfigInput, data)
     base = path.parent
     if config.inventory_file is not None:
-        inventory_path = resolve_path(
-            config.inventory_file, base, ("inventory_file",), follow_symlinks=False,
-        )
+        inventory_path = resolve_path(config.inventory_file, base, ("inventory_file",), follow_symlinks=False)
         source = InventorySource(inventory_path, inventory_path.parent, "split")
         raw = _read_file(inventory_path, "CONFIG_READ_FAILED", ("inventory_file",))
     else:
         source = InventorySource(path, base, "legacy")
-    candidate = parse_inventory(raw, source, environment)
+    templates = _compile_templates(config.switch_templates)
+    candidate = parse_inventory(raw, source, environment, templates)
     secrets = set(candidate.known_secrets) | {token}
     _patterns(config.filter.blacklist, ("filter", "blacklist"))
     _patterns(config.filter.whitelist, ("filter", "whitelist"))
     _patterns(config.logging.redact_patterns, ("logging", "redact_patterns"))
     return ConfigSnapshot(
-        http=HTTPConfig(
-            config.http.host, config.http.port,
-            tuple(config.http.allowed_origins),
-        ),
-        state=StateConfig(resolve_path(
-            config.state.known_hosts, base, ("state", "known_hosts"),
-        )),
-        limits=Limits(**config.limits.model_dump()),
-        filter=FilterPolicy(
-            config.filter.mode, tuple(config.filter.blacklist),
-            tuple(config.filter.whitelist),
-        ),
-        logging=LoggingConfig(
-            resolve_path(
-                config.logging.path, base, ("logging", "path"),
-                follow_symlinks=config.logging.destination != "console",
-            ),
-            config.logging.max_bytes, config.logging.backup_count,
-            tuple(config.logging.redact_patterns),
-            destination=config.logging.destination,
-        ),
-        nodes=candidate.nodes, bearer_token=token,
-        known_secrets=tuple(sorted(secrets, key=lambda s: (-len(s), s))),
-        inventory_bootstrap=InventoryBootstrap(
-            source, environment, candidate.group_names, candidate.known_secrets,
-            hashlib.sha256(raw).digest(),
-        ),
+        HTTPConfig(config.http.host, config.http.port, tuple(config.http.allowed_origins)),
+        StateConfig(resolve_path(config.state.known_hosts, base, ("state", "known_hosts"))),
+        Limits(**config.limits.model_dump()),
+        FilterPolicy(config.filter.mode, tuple(config.filter.blacklist), tuple(config.filter.whitelist)),
+        LoggingConfig(resolve_path(config.logging.path, base, ("logging", "path"), follow_symlinks=config.logging.destination != "console"), config.logging.max_bytes, config.logging.backup_count, tuple(config.logging.redact_patterns), destination=config.logging.destination),
+        candidate.nodes, token, tuple(sorted(secrets, key=lambda s: (-len(s), s))),
+        InventoryBootstrap(source, environment, candidate.group_names, candidate.known_secrets, hashlib.sha256(raw).digest(), templates),
     )

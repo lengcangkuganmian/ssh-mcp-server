@@ -19,10 +19,10 @@ ErrorCode = Literal[
     "SSH_CONNECT_FAILED", "SSH_AUTH_FAILED", "HOST_KEY_CHANGED",
     "HOST_KEY_STORE_FAILED", "OPERATION_TIMEOUT", "OUTPUT_LIMIT_EXCEEDED",
     "REMOTE_EXIT_NONZERO", "EXECUTION_FAILED", "AUDIT_UNAVAILABLE",
-    "SERVICE_STOPPING", "INTERNAL_ERROR",
-    "SESSION_ID_REQUIRED", "SESSION_UNAVAILABLE", "SESSION_BUSY",
-    "SESSION_CLOSING", "SESSION_CLOSE_FAILED", "NODE_CAPACITY_EXCEEDED",
-    "NODE_CHANGED", "OPERATION_CANCELLED",
+    "SERVICE_STOPPING", "INTERNAL_ERROR", "SESSION_ID_REQUIRED",
+    "SESSION_UNAVAILABLE", "SESSION_BUSY", "SESSION_CLOSING",
+    "SESSION_CLOSE_FAILED", "NODE_CAPACITY_EXCEEDED", "NODE_CHANGED",
+    "OPERATION_CANCELLED", "SWITCH_UNSUPPORTED",
 ]
 
 _MESSAGES = {
@@ -73,6 +73,7 @@ _MESSAGES = {
     "AUDIT_UNAVAILABLE": "操作日志不可用，操作未执行。",
     "SERVICE_STOPPING": "服务正在停止。",
     "INTERNAL_ERROR": "内部操作失败。",
+    "SWITCH_UNSUPPORTED": "交换机只读终端尚未启用。",
 }
 
 _FIELDS = frozenset(
@@ -84,7 +85,8 @@ _FIELDS = frozenset(
     "nodes username password private_key passphrase tags description "
     "os_type encoding value env config env_file token destination inventory_file "
     "max_sessions_per_connection max_connections_per_node session_idle_timeout_s "
-    "ssh_keepalive_interval_s".split()
+    "ssh_keepalive_interval_s ssh_profile host_key_sha256 enable_password template "
+    "switch_templates".split()
 )
 PUBLIC_CODES = frozenset(get_args(ErrorCode))
 

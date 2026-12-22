@@ -59,14 +59,13 @@ class FilterPolicy:
 
 
 @dataclass(frozen=True, slots=True)
-class LoggingConfig:
-    """Resolved log settings."""
+class SwitchTemplate:
+    """Startup-frozen switch CLI template."""
 
-    path: Path
-    max_bytes: int
-    backup_count: int
-    redact_patterns: tuple[str, ...]
-    destination: Literal["file", "console", "both"] = "file"
+    name: str
+    os_type: Literal["ios", "vrp"]
+    cli_profile: Literal["ios", "vrp", "comware"]
+    whitelist: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -80,12 +79,16 @@ class ResolvedNode:
     username: str
     tags: tuple[str, ...]
     description: str
-    os_type: Literal["linux", "windows"] | None
+    os_type: Literal["linux", "windows", "ios", "vrp"] | None
     encoding: str
     password: str | None = field(repr=False)
     private_key: Path | None = field(repr=False)
     passphrase: str | None = field(repr=False)
     private_key_bytes: bytes | None = field(repr=False)
+    template: SwitchTemplate | None = None
+    ssh_profile: Literal["standard", "legacy-ctr", "legacy-cbc", "legacy-kex"] = "standard"
+    host_key_sha256: str | None = field(default=None, repr=False)
+    enable_password: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -99,15 +102,24 @@ class InventorySource:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class InventoryBootstrap:
-    """Independent environment snapshot and digest of the parsed bytes."""
+    """Independent environment, template snapshot and source digest."""
 
     source: InventorySource
     environment: Mapping[str, str]
     group_names: tuple[str, ...]
     known_secrets: tuple[str, ...]
     source_digest: bytes
+    switch_templates: Mapping[str, SwitchTemplate] = field(default_factory=dict, repr=False)
 
+@dataclass(frozen=True, slots=True)
+class LoggingConfig:
+    """Resolved log settings."""
 
+    path: Path
+    max_bytes: int
+    backup_count: int
+    redact_patterns: tuple[str, ...]
+    destination: Literal["file", "console", "both"] = "file"
 @dataclass(frozen=True, slots=True, repr=False)
 class InventoryCandidate:
     """Fully validated inventory, without mutable input models."""
@@ -172,7 +184,7 @@ class PublicNode(StrictModel):
     group: str
     tags: tuple[str, ...]
     description: str
-    os_type: Literal["linux", "windows"] | None = None
+    os_type: Literal["linux", "windows", "ios", "vrp"] | None = None
 
     @field_validator("name", "group")
     @classmethod

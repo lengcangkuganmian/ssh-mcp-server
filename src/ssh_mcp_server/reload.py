@@ -254,7 +254,7 @@ class InventoryReloader:
                     stable_at = previous_at + STABLE_SAMPLE_GAP_S
                     continue
                 candidate = await self._work(epoch, parse_inventory, raw, self.bootstrap.source,
-                                             self.bootstrap.environment)
+                                             self.bootstrap.environment, self.bootstrap.switch_templates)
                 if not self._valid_epoch(epoch):
                     previous = None
                     continue

@@ -1,0 +1,98 @@
+"""Task 1 switch configuration contracts."""
+
+import base64
+
+import pytest
+
+from ssh_mcp_server.errors import StartupError
+from ssh_mcp_server.catalog import Catalog
+from ssh_mcp_server.models import ListNodesInput
+
+
+
+def switch_document(*, password=None, os_type="ios", template="ios-basic"):
+    return {
+        "switch_templates": {
+            "ios-basic": {"os_type": "ios", "whitelist": ["show version"]},
+            "vrp-basic": {"os_type": "vrp", "whitelist": ["display version"]},
+            "h3c": {"os_type": "vrp", "cli_profile": "comware", "whitelist": ["display version"]},
+        },
+        "groups": [{
+            "name": "switches",
+            "defaults": {
+                "host": "switch.example.invalid", "username": "TEST_ONLY_SWITCH_USER",
+                "password": password or {"env": "TEST_ONLY_SWITCH_PASSWORD"},
+                "os_type": os_type, "template": template,
+            },
+            "nodes": [{"name": "edge"}],
+        }],
+    }
+
+
+def test_switch_template_inheritance_and_profiles(load, environment):
+    environment["TEST_ONLY_SWITCH_PASSWORD"] = "TEST_ONLY_SWITCH_SECRET"
+    snapshot = load(switch_document(), environment)
+    node = snapshot.nodes[0]
+    assert node.os_type == "ios"
+    assert node.template.name == "ios-basic"
+    assert node.template.cli_profile == "ios"
+    assert "TEST_ONLY_SWITCH_SECRET" in snapshot.known_secrets
+    assert "TEST_ONLY_SWITCH_SECRET" not in repr(node)
+
+    changed = switch_document(os_type="vrp", template="h3c")
+    node = load(changed, environment).nodes[0]
+    assert node.template.cli_profile == "comware"
+
+
+def test_switch_password_must_be_environment_reference(load):
+    with pytest.raises(StartupError, match="SECRET_SOURCE_INVALID"):
+        load(switch_document(password={"value": "TEST_ONLY_SWITCH_VALUE"}))
+
+
+def test_switch_ssh_profile_requires_canonical_fingerprint(load, environment):
+    environment["TEST_ONLY_SWITCH_PASSWORD"] = "TEST_ONLY_SWITCH_SECRET"
+    document = switch_document()
+    document["groups"][0]["nodes"][0].update({
+        "ssh_profile": "legacy-cbc",
+        "host_key_sha256": "SHA256:" + base64.b64encode(b"x" * 32).decode().rstrip("="),
+    })
+    node = load(document, environment).nodes[0]
+    assert node.ssh_profile == "legacy-cbc"
+    assert node.host_key_sha256.startswith("SHA256:")
+
+    document["groups"][0]["nodes"][0]["host_key_sha256"] += "="
+    with pytest.raises(StartupError, match="CONFIG_SCHEMA_INVALID"):
+        load(document, environment)
+
+
+def test_switch_enable_password_is_ios_env_only_and_null_cancels(load, environment):
+    environment.update({
+        "TEST_ONLY_SWITCH_PASSWORD": "TEST_ONLY_SWITCH_SECRET",
+        "TEST_ONLY_ENABLE": "TEST_ONLY_ENABLE_SECRET",
+    })
+    document = switch_document()
+    document["groups"][0]["defaults"]["enable_password"] = {"env": "TEST_ONLY_ENABLE"}
+    snapshot = load(document, environment)
+    assert snapshot.nodes[0].enable_password == "TEST_ONLY_ENABLE_SECRET"
+    assert "TEST_ONLY_ENABLE_SECRET" in snapshot.known_secrets
+
+    document["groups"][0]["nodes"][0]["enable_password"] = None
+    assert load(document, environment).nodes[0].enable_password is None
+
+    document["groups"][0]["defaults"]["os_type"] = "vrp"
+    with pytest.raises(StartupError, match="CONFIG_SCHEMA_INVALID"):
+        load(document, environment)
+
+def test_catalog_public_projection_exposes_switch_os_without_secrets(load, environment):
+    environment["TEST_ONLY_SWITCH_PASSWORD"] = "TEST_ONLY_SWITCH_SECRET"
+    ios = load(switch_document(), environment).nodes[0]
+    vrp_document = switch_document(os_type="vrp", template="vrp-basic")
+    vrp_document["groups"][0]["nodes"][0]["name"] = "edge-vrp"
+    vrp = load(vrp_document, environment).nodes[0]
+
+    result = Catalog((ios, vrp)).list_nodes(ListNodesInput())
+    rows = {node.name: node.model_dump() for node in result.nodes}
+    assert {row["os_type"] for row in rows.values()} == {"ios", "vrp"}
+    assert all(set(row) == {"name", "group", "tags", "description", "os_type"} for row in rows.values())
+    assert all("TEST_ONLY_SWITCH_SECRET" not in repr(row) for row in rows.values())
+    assert all("ios-basic" not in repr(row) and "vrp-basic" not in repr(row) for row in rows.values())

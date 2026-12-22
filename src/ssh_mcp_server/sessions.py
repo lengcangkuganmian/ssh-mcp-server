@@ -21,8 +21,12 @@ from .ports import ConnectionFactory
 
 
 def _identity(node):
+    template = node.template
+    switch = node.os_type if node.os_type in {"ios", "vrp"} else None
     return (node.host, node.port, node.username, node.password, node.private_key,
-            node.private_key_bytes, node.passphrase, node.encoding)
+            node.private_key_bytes, node.passphrase, node.encoding, switch,
+            template.name if template else None, template.cli_profile if template else None,
+            node.ssh_profile, node.host_key_sha256, node.enable_password)
 
 
 def _future():
@@ -254,6 +258,8 @@ class SessionManager:
             self._check_service()
             generation = generation() if callable(generation) else generation
             node = generation.catalog.require_node(name)
+            if node.os_type in {"ios", "vrp"}:
+                raise OperationError("SWITCH_UNSUPPORTED")
             revision = self._current.get(name)
             if revision is None or generation.revisions.get(name) != revision.revision:
                 raise OperationError("NODE_CHANGED")
@@ -397,6 +403,8 @@ class SessionManager:
     async def reserve_execute(self, session_id, context, generation=None):
         async with self.state_lock:
             session = self._resolve(session_id, context, generation or self.generation())
+            if session.physical.revision.node.os_type in {"ios", "vrp"}:
+                raise OperationError("SWITCH_UNSUPPORTED")
             if session.close_reservation is not None or session.state == "CLOSING":
                 raise OperationError("SESSION_CLOSING")
             if session.state != "IDLE":

@@ -72,11 +72,71 @@ def test_official_HTTP_5002_switch_readonly_round_trip(ssh_service, http_service
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("os_type,cli_profile,cipher", [
+    pytest.param("ios", "ios", "aes256-cbc", id="IOS-C1"),
+    pytest.param("ios", "ios", "aes256-cbc", id="IOS-C2"),
+    pytest.param("vrp", "comware", "aes128-cbc", id="H3C-C1"),
+])
+def test_legacy_cbc_restricted_sample_HTTP_round_trip(ssh_service, http_service, os_type, cli_profile, cipher):
+    async def scenario():
+        # A completed handshake with this single KEX proves group14-sha1 was used.
+        # The RSA public key type alone makes no claim about the signature algorithm.
+        options = dict(host_key=asyncssh.generate_private_key("ssh-rsa"),
+                       kex_algs=["diffie-hellman-group14-sha1"],
+                       encryption_algs=[cipher], mac_algs=["hmac-sha1"])
+        async with switch_server(ssh_service, os_type, cli_profile=cli_profile,
+                                 server_options=options) as sim:
+            document = sim.document()
+            document["groups"][0]["nodes"][0].update(
+                ssh_profile="legacy-cbc", host_key_sha256=sim.ssh.host_key.get_fingerprint("sha256"))
+            async with http_service(config=document, environ=sim.environment, listener_port=5002) as runtime:
+                assert runtime.url == "http://127.0.0.1:5002/mcp"
+                async with switch_sdk(runtime) as sdk:
+                    found = await call(sdk, "list_nodes")
+                    assert found["ok"] and [(node["name"], node["os_type"]) for node in found["data"]["nodes"]] == [("edge", os_type)]
+                    connected = await call(sdk, "connect_node", name="edge")
+                    assert connected["ok"], connected
+                    assert connected["data"]["mode"] == "user"
+                    assert connected["data"]["query_mode"] == "whitelist"
+                    sid = connected["data"]["session_id"]
+                    manager = runtime.runner.sessions
+                    connection = manager._sessions[sid].physical.transport.connection
+                    assert len(sim.ssh.connections) == 1 and sim.ssh.methods == ["password"]
+                    for peer in (connection, sim.ssh.connections[0]):
+                        for direction in ("send", "recv"):
+                            assert peer.get_extra_info(direction + "_cipher") == cipher
+                            assert peer.get_extra_info(direction + "_mac") == "hmac-sha1"
+                    for count in (1, 2):
+                        result = await call(sdk, "execute_command", session_id=sid, command=sim.query)
+                        assert result["ok"], result
+                        assert result["data"]["stdout"] == f"模拟版本 {count}\nbody > # text"
+                        assert result["data"]["stderr"] == "" and result["data"]["exit_code"] is None
+                        assert not result["data"]["output_limited"] and not result["data"]["timed_out"]
+                    endpoint = Endpoint.from_node(runtime.snapshot.nodes[0])
+                    assert manager.factory.store.pin_for(endpoint).public_key == canonical_public_key(sim.ssh.host_key)
+                    assert (await call(sdk, "close_session", session_id=sid))["ok"]
+                    await settle_manager(manager)
+                    async with asyncio.timeout(3):
+                        await sim.ssh.connections[0].wait_closed()
+                    assert connection.is_closed() and sim.ssh.connections[0].is_closed()
+                    assert sim.exited.is_set()
+                    assert not manager._sessions and not manager._pools["edge"].physicals
+                    assert len(sim.ssh.connections) == 1
+                    assert sim.commands == [sim.initialize, sim.query, sim.query, sim.exit]
+                    assert sim.initialize == ("terminal length 0" if os_type == "ios" else "screen-length disable")
+                    assert sim.requests == [(None, "vt100", (120, 40, 0, 0))]
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("source", ["fingerprint", "known_hosts"])
-@pytest.mark.parametrize("profile", ["standard", "legacy-ctr"])
+@pytest.mark.parametrize("profile", ["standard", "legacy-ctr", "legacy-cbc"])
 def test_switch_trust_conflicts_precede_password_and_preserve_pins(ssh_service, http_service, source, profile):
     async def scenario():
-        async with switch_server(ssh_service) as sim:
+        options = (dict(host_key=asyncssh.generate_private_key("ssh-rsa"),
+                        kex_algs=["diffie-hellman-group14-sha1"],
+                        encryption_algs=["aes128-cbc"], mac_algs=["hmac-sha1"])
+                   if profile == "legacy-cbc" else {})
+        async with switch_server(ssh_service, server_options=options) as sim:
             document = sim.document()
             document["groups"][0]["nodes"][0]["ssh_profile"] = profile
             other = asyncssh.generate_private_key("ssh-ed25519")
@@ -96,6 +156,7 @@ def test_switch_trust_conflicts_precede_password_and_preserve_pins(ssh_service, 
                 assert sim.commands == [] and sim.requests == []
                 assert not runtime.runner.sessions._sessions
                 assert (store.path.read_bytes() if store.path.exists() else None) == previous
+                assert len(sim.ssh.connections) == 1
     asyncio.run(scenario())
 
 
@@ -115,7 +176,7 @@ def test_switch_initialization_error_has_no_ID_or_retry(ssh_service, http_servic
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("profile", ["legacy-cbc", "legacy-kex"])
+@pytest.mark.parametrize("profile", ["legacy-kex"])
 def test_incompatible_switch_profile_never_connects_or_execs(ssh_service, http_service, profile):
     async def scenario():
         async with switch_server(ssh_service) as sim:
@@ -377,4 +438,80 @@ def test_real_switch_session_template_change_retires_old_ID(ssh_service, http_se
                     assert (await call(sdk, "execute_command", session_id=new_sid, command=sim.query))["ok"]
                     assert (await call(sdk, "close_session", session_id=new_sid))["ok"]
                     assert sim.commands == ["screen-length 0 temporary", "quit", "screen-length disable", sim.query, "quit"]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("profile,cipher", [("standard", "aes256-cbc"),
+                                           ("legacy-ctr", "aes128-cbc"),
+                                           ("legacy-cbc", "aes128-ctr")])
+def test_real_switch_wrong_cipher_profile_has_no_password_ID_or_retry(ssh_service, http_service, profile, cipher):
+    async def scenario():
+        options = dict(host_key=asyncssh.generate_private_key("ssh-rsa"),
+                       kex_algs=["diffie-hellman-group14-sha1"],
+                       encryption_algs=[cipher], mac_algs=["hmac-sha1"])
+        async with switch_server(ssh_service, server_options=options) as sim:
+            document = sim.document()
+            document["groups"][0]["nodes"][0].update(
+                ssh_profile=profile, host_key_sha256=sim.ssh.host_key.get_fingerprint("sha256"))
+            async with http_service(config=document, environ=sim.environment, listener_port=5002) as runtime:
+                async with switch_sdk(runtime) as sdk:
+                    result = await call(sdk, "connect_node", name="edge")
+                    assert result["error"]["code"] == "SSH_PROFILE_INCOMPATIBLE" and result["data"] is None
+                    manager = runtime.runner.sessions
+                    await settle_manager(manager)
+                    assert not manager._sessions and not manager._pools["edge"].physicals
+                    assert not sim.commands and not sim.requests and not sim.ssh.methods and not sim.ssh.users
+                    assert len(sim.ssh.connections) == 1
+                    async with asyncio.timeout(3):
+                        await sim.ssh.connections[0].wait_closed()
+                    assert sim.ssh.connections[0].get_extra_info("send_cipher") is None
+                    assert manager.factory.store.pin_for(Endpoint.from_node(runtime.snapshot.nodes[0])) is None
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("target_profile", ["standard", "legacy-ctr"])
+def test_real_CBC_profile_hot_update_retires_ID_and_renegotiates(ssh_service, http_service, target_profile):
+    async def scenario():
+        options = dict(host_key=asyncssh.generate_private_key("ssh-rsa"),
+                       kex_algs=["diffie-hellman-group14-sha1"],
+                       encryption_algs=["aes128-ctr", "aes128-cbc", "aes256-cbc"],
+                       mac_algs=["hmac-sha1"])
+        async with switch_server(ssh_service, server_options=options) as sim:
+            document = sim.document()
+            document["groups"][0]["nodes"][0].update(
+                ssh_profile="legacy-cbc", host_key_sha256=sim.ssh.host_key.get_fingerprint("sha256"))
+            async with http_service(config=document, environ=sim.environment, listener_port=5002) as runtime:
+                async with switch_sdk(runtime) as sdk:
+                    connected = await call(sdk, "connect_node", name="edge")
+                    assert connected["ok"], connected
+                    sid = connected["data"]["session_id"]
+                    manager = runtime.runner.sessions
+                    old_connection = manager._sessions[sid].physical.transport.connection
+                    # The client prefers AES-256 even when the server lists AES-128 first.
+                    assert old_connection.get_extra_info("send_cipher") == "aes256-cbc"
+                    store = manager.factory.store
+                    previous = store.path.read_bytes()
+                    node = runtime.snapshot.nodes[0]
+                    candidate = InventoryCandidate((replace(node, ssh_profile=target_profile),), (), ())
+                    assert await runtime.runner.registry.publish(candidate, await manager.prepare_inventory(candidate))
+                    result = await call(sdk, "execute_command", session_id=sid, command=sim.query)
+                    assert result["error"]["code"] == "SESSION_UNAVAILABLE"
+                    await settle_manager(manager)
+                    assert sid not in manager._sessions and old_connection.is_closed()
+                    assert sim.commands == [sim.initialize, sim.exit]
+                    connected = await call(sdk, "connect_node", name="edge")
+                    assert connected["ok"], connected
+                    new_sid = connected["data"]["session_id"]
+                    assert new_sid != sid
+                    connection = manager._sessions[new_sid].physical.transport.connection
+                    for direction in ("send", "recv"):
+                        assert connection.get_extra_info(direction + "_cipher") == "aes128-ctr"
+                        assert connection.get_extra_info(direction + "_mac") == "hmac-sha1"
+                    assert (await call(sdk, "execute_command", session_id=new_sid, command=sim.query))["ok"]
+                    assert (await call(sdk, "close_session", session_id=new_sid))["ok"]
+                    await settle_manager(manager)
+                    assert not manager._sessions and not manager._pools["edge"].physicals
+                    assert len(sim.ssh.connections) == 2 and sim.ssh.methods == ["password", "password"]
+                    assert sim.commands == [sim.initialize, sim.exit, sim.initialize, sim.query, sim.exit]
+                    assert store.path.read_bytes() == previous
     asyncio.run(scenario())

@@ -61,7 +61,8 @@ def test_reserve_connect_rejects_incompatible_profile_before_allocating_pool(pro
 @pytest.mark.parametrize("os_type,cli_profile,ssh_profile", [
     ("ios", "ios", "standard"), ("vrp", "vrp", "standard"),
     ("vrp", "comware", "standard"), ("ios", "ios", "legacy-ctr"),
-    ("vrp", "comware", "legacy-ctr"),
+    ("vrp", "comware", "legacy-ctr"), ("ios", "ios", "legacy-cbc"),
+    ("vrp", "comware", "legacy-cbc"),
 ])
 def test_switch_connecting_reservations_are_exclusive_and_count_node_capacity(os_type, cli_profile, ssh_profile):
     async def scenario():

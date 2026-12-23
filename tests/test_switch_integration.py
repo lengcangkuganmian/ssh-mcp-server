@@ -9,10 +9,12 @@ import time
 import asyncssh
 import pytest
 
-from inventory_support import settle_manager
+from inventory_support import connect_session, settle_manager
 from switch_support import COMWARE_PAGING_SUCCESS, SwitchSimulator, call, switch_sdk, switch_server
 from ssh_mcp_server.known_hosts import Endpoint, canonical_public_key
 from ssh_mcp_server.models import InventoryCandidate, SwitchTemplate
+from ssh_mcp_server.errors import OperationError
+from test_ssh_integration import context, manager_for
 
 pytestmark = [pytest.mark.http_integration, pytest.mark.ssh_integration]
 
@@ -140,6 +142,84 @@ def test_legacy_restricted_sample_HTTP_round_trip(ssh_service, http_service, os_
                     assert sim.initialize == ("terminal length 0" if os_type == "ios" else "screen-length disable")
                     assert sim.requests == [(None, "vt100", (120, 40, 0, 0))]
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("os_type,cli_profile,profile", [
+    (os_type, cli_profile, profile)
+    for os_type, cli_profile in (("ios", "ios"), ("vrp", "vrp"), ("vrp", "comware"))
+    for profile in (("standard", "legacy-ctr", "legacy-cbc", "legacy-kex")
+                    if os_type == "ios" else ("standard", "legacy-ctr", "legacy-cbc"))
+])
+def test_switch_first_use_restart_and_key_change_without_fingerprint(
+    ssh_service, load, monkeypatch, capsys, os_type, cli_profile, profile,
+):
+    async def scenario():
+        def server_options():
+            return (restricted_server_options(
+                "diffie-hellman-group1-sha1" if profile == "legacy-kex" else "diffie-hellman-group14-sha1",
+                "aes256-cbc" if profile == "legacy-kex" else "aes128-cbc",
+                rsa_only=profile == "legacy-kex") if profile in {"legacy-cbc", "legacy-kex"} else {})
+
+        async with switch_server(ssh_service, os_type, cli_profile=cli_profile,
+                                 server_options=server_options()) as sim:
+            document = sim.document()
+            document["groups"][0]["nodes"][0]["ssh_profile"] = profile
+            snapshot = load(document, env=sim.environment)
+            assert snapshot.nodes[0].host_key_sha256 is None
+            endpoint = Endpoint.from_node(snapshot.nodes[0])
+            public_key = canonical_public_key(sim.ssh.host_key)
+            bad = replace(snapshot, nodes=(replace(snapshot.nodes[0], password="TEST_ONLY_BAD_PASSWORD"),))
+            async with manager_for(bad) as (manager, store):
+                with pytest.raises(OperationError, match="SSH_AUTH_FAILED"):
+                    await connect_session(manager, "edge", context("edge"))
+                assert store.pin_for(endpoint) is None and not store.path.exists()
+                assert not manager._sessions and not sim.requests and not sim.commands
+            assert sim.ssh.methods == ["password"]
+
+            async with manager_for(snapshot) as (manager, store):
+                ctx = context("edge")
+                await connect_session(manager, "edge", ctx)
+                assert store.pin_for(endpoint).public_key == public_key
+                previous = store.path.read_bytes()
+                await ctx.cleanup.aclose()
+
+            # Reload persisted trust in a fresh store and physical connection.
+            async with manager_for(snapshot) as (manager, store):
+                assert store.pin_for(endpoint).public_key == public_key
+                ctx = context("edge")
+                session = await connect_session(manager, "edge", ctx)
+                assert await session.physical.transport.switch_cli.query(sim.query) == ("模拟版本 1\nbody > # text", False)
+                assert store.path.read_bytes() == previous
+                await ctx.cleanup.aclose()
+            assert sim.ssh.methods == ["password"] * 3 and len(sim.ssh.connections) == 3
+            assert sim.commands == [sim.initialize, sim.exit, sim.initialize, sim.query, sim.exit]
+
+            # Keep the configured endpoint and route only to another fixture-owned server.
+            async with switch_server(ssh_service, os_type, cli_profile=cli_profile,
+                                     server_options=server_options()) as changed:
+                assert canonical_public_key(changed.ssh.host_key) != public_key
+                original_connect = asyncssh.connect
+
+                async def routed(host, port, **kwargs):
+                    assert (host, port) == (endpoint.host, endpoint.port)
+                    return await original_connect(host, changed.ssh.port, **kwargs)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(asyncssh, "connect", routed)
+                    async with manager_for(snapshot) as (manager, store):
+                        with pytest.raises(OperationError, match="HOST_KEY_CHANGED"):
+                            await connect_session(manager, "edge", context("edge"))
+                        assert store.pin_for(endpoint).public_key == public_key
+                        assert store.path.read_bytes() == previous
+                        assert not manager._sessions
+                assert len(changed.ssh.connections) == 1
+                assert not changed.ssh.methods and not changed.ssh.users
+                assert not changed.requests and not changed.commands
+            assert snapshot.state.known_hosts.read_bytes() == previous
+
+    asyncio.run(scenario())
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ""
 
 
 @pytest.mark.parametrize("source", ["fingerprint", "known_hosts"])

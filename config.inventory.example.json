@@ -54,14 +54,12 @@
         {
           "name": "example-ios-cbc",
           "host": "ios-cbc.example.invalid",
-          "ssh_profile": "legacy-cbc",
-          "host_key_sha256": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          "ssh_profile": "legacy-cbc"
         },
         {
           "name": "example-ios-kex",
           "host": "ios-kex.example.invalid",
-          "ssh_profile": "legacy-kex",
-          "host_key_sha256": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          "ssh_profile": "legacy-kex"
         }
       ]
     },
@@ -80,8 +78,7 @@
           "name": "example-h3c-cbc",
           "host": "h3c-cbc.example.invalid",
           "template": "h3c-basic",
-          "ssh_profile": "legacy-cbc",
-          "host_key_sha256": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          "ssh_profile": "legacy-cbc"
         }
       ]
     }

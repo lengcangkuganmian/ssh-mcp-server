@@ -82,7 +82,7 @@ def test_example_config_inheritance(tmp_path, keys):
         assert node.username == base.username == 'EXAMPLE_USER' and node.password == base.password
         assert node.template == base.template and node.os_type == base.os_type
         assert node.ssh_profile == source['ssh_profile'] == ssh_profile
-        assert node.host_key_sha256 == source['host_key_sha256'] == 'SHA256:' + 'A' * 43
+        assert node.host_key_sha256 is None and 'host_key_sha256' not in source
         assert node.enable_password is node.private_key is node.passphrase is None
         assert not {'username', 'password', 'enable_password'} & source.keys()
         assert 'ssh_profile' not in next(group['defaults'] for group in raw['groups'] if group['name'] == node.group)

@@ -157,9 +157,35 @@ MY_SSH_PASSWORD=replace-with-your-ssh-password
 | H3C Comware | `vrp` | `h3c-basic` | 显式 `comware` | `display version` |
 
 - 交换机登录必须用 `password: {"env":"变量名"}`，不用私钥或明文。仅 IOS 可另设 `enable_password`，同样只能引用环境，不借用登录密码。该字段可继承、覆盖或在节点用 `null` 取消继承。变量名见 [.env.example](.env.example)。
-- 查询必须同时通过全局 `filter` 和模板 `whitelist`。样例全局空黑名单**不限制服务器命令**，部署前按需收紧。模板不是正则：整行匹配，以完整小写 `show` 或 `display` 开头，词间单个 ASCII 空格，不允许串联、管道、重定向或控制字符。只在已识别的参数位支持 `*`，如 `show vlan id *`（1–4094）或 `show interfaces GigabitEthernet*`（数字编号后缀）；客户端传具体值。新增规则前需核实该设备上的查询语义和输出敏感性。
+- 查询必须同时通过全局 `filter` 和模板 `whitelist`。样例全局空黑名单**不限制服务器命令**，部署前按需收紧。模板不是正则：区分大小写、整行匹配，以完整小写 `show`（IOS）或 `display`（VRP/Comware）开头，词间单个 ASCII 空格，不允许串联、管道、重定向或控制字符。
 - **所有交换机默认首次信任**，包括旧设备兼容档。请在可信网络中首次连接。SSH 认证成功后，服务按主机地址和端口将公钥保存到 `state.known_hosts`（默认 `./runtime/known_hosts`）。重连时公钥一致则静默通过；不一致则在发送密码前返回 `HOST_KEY_CHANGED`，不覆盖原记录。此时请先核实设备是否更换或重新生成了主机密钥。
 - `host_key_sha256` 可省略。若已在节点上指定指纹（`SHA256:` 加不带填充的 Base64 摘要），首次连接也会核对它，且不能与已有信任记录冲突。旧版示例中的全零占位指纹应删除。
+
+#### 交换机白名单通配符
+
+例如，在 `switch_templates` 中为 VRP 设备配置以下模板，再让组或节点引用 `vrp-query`：
+
+```json
+{
+  "vrp-query": {
+    "os_type": "vrp",
+    "whitelist": [
+      "display vlan *",
+      "display interface *",
+      "display ip *",
+      "display arp *",
+      "display mac-address *",
+      "display stp *",
+      "display eth-trunk *"
+    ]
+  }
+}
+```
+
+- 末尾独立的 `*` 匹配零个或多个完整参数。`display ip *` 允许 `display ip` 和 `display ip routing-table summary`，不允许 `display ipv6`。IOS 同理：`show interface *` 不匹配 `show interfaces`。
+- 中间独立的 `*` 匹配一个参数；词内的 `*` 匹配该词内零个或多个字符，不跨空格。没有 `*` 时仅匹配原命令。
+- 兼容原有的两种特殊规则：`show vlan id *` 只接受 1–4094，`show interfaces GigabitEthernet*` 只接受数字接口编号后缀；`display` 同理。白名单各条规则是**或**关系，更宽的规则也可单独放行命令。
+- `*` 只写在模板中，客户端执行时传具体命令。`show *` 或 `display *` 范围很广，可能包含敏感配置；建议按需开放子命令。
 
 #### 旧交换机：只为指定节点选档
 

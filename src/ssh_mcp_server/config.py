@@ -460,7 +460,6 @@ def _node(name, group, values, base, location, template):
         if values["password"] is None or values["template"] not in template or template[values["template"]].os_type != values["os_type"]:
             raise StartupError("CREDENTIALS_INVALID" if values["password"] is None else "CONFIG_SCHEMA_INVALID", location)
         if values["enable_password"] is not None and values["os_type"] != "ios": raise StartupError("CONFIG_SCHEMA_INVALID", (*location, "enable_password"))
-        if profile != "standard" and not values["host_key_sha256"]: raise StartupError("CONFIG_SCHEMA_INVALID", (*location, "host_key_sha256"))
         if values["host_key_sha256"] is not None:
             try:
                 encoded = values["host_key_sha256"].removeprefix("SHA256:")

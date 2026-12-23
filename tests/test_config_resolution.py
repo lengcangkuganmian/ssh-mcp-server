@@ -415,7 +415,7 @@ def test_example_schema_and_temporary_replacements(
             ('example-ios-kex', 'legacy-kex', 'example-ios', 'show version'),
             ('example-h3c-cbc', 'legacy-cbc', 'example-vrp', 'display version')):
         node = by_name[name]
-        assert node.ssh_profile == profile and node.host_key_sha256 == 'SHA256:' + 'A' * 43
+        assert node.ssh_profile == profile and node.host_key_sha256 is None
         assert node.host == name.removeprefix('example-') + '.example.invalid'
         assert node.group == group and node.username == 'EXAMPLE_USER'
         assert node.password == 'TEST_ONLY_REPLACEMENT' and node.enable_password is None

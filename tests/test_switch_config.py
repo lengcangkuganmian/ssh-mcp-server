@@ -49,20 +49,31 @@ def test_switch_password_must_be_environment_reference(load):
         load(switch_document(password={"value": "TEST_ONLY_SWITCH_VALUE"}))
 
 
-def test_switch_ssh_profile_requires_canonical_fingerprint(load, environment):
+@pytest.mark.parametrize("os_type,template,profile", [
+    (os_type, template, profile)
+    for os_type, template in (("ios", "ios-basic"), ("vrp", "vrp-basic"), ("vrp", "h3c"))
+    for profile in (("standard", "legacy-ctr", "legacy-cbc", "legacy-kex")
+                    if os_type == "ios" else ("standard", "legacy-ctr", "legacy-cbc"))
+])
+def test_switch_ssh_profile_allows_first_use_and_validates_explicit_fingerprint(
+    load, environment, os_type, template, profile,
+):
     environment["TEST_ONLY_SWITCH_PASSWORD"] = "TEST_ONLY_SWITCH_SECRET"
-    document = switch_document()
-    document["groups"][0]["nodes"][0].update({
-        "ssh_profile": "legacy-cbc",
-        "host_key_sha256": "SHA256:" + base64.b64encode(b"x" * 32).decode().rstrip("="),
-    })
+    document = switch_document(os_type=os_type, template=template)
+    entry = document["groups"][0]["nodes"][0]
+    entry["ssh_profile"] = profile
     node = load(document, environment).nodes[0]
-    assert node.ssh_profile == "legacy-cbc"
-    assert node.host_key_sha256.startswith("SHA256:")
+    assert node.ssh_profile == profile and node.host_key_sha256 is None
 
-    document["groups"][0]["nodes"][0]["host_key_sha256"] += "="
-    with pytest.raises(StartupError, match="CONFIG_SCHEMA_INVALID"):
-        load(document, environment)
+    fingerprint = "SHA256:" + base64.b64encode(b"x" * 32).decode().rstrip("=")
+    entry["host_key_sha256"] = fingerprint
+    assert load(document, environment).nodes[0].host_key_sha256 == fingerprint
+
+    for invalid in (fingerprint + "=", fingerprint.removeprefix("SHA256:"),
+                    "SHA256:" + "A" * 42, "SHA256:" + "A" * 42 + "B", ""):
+        entry["host_key_sha256"] = invalid
+        with pytest.raises(StartupError, match="CONFIG_SCHEMA_INVALID"):
+            load(document, environment)
 
 
 def test_switch_enable_password_is_ios_env_only_and_null_cancels(load, environment):

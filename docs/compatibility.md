@@ -37,7 +37,7 @@ B 和 C 中，原生 VRP 与旧 IOS 实际协商 AES-256-CTR，YunShan 为 AES-2
 
 | 节点档位 | 客户端约束 | 验证边界 |
 | --- | --- | --- |
-| `standard` | 库默认算法；未指定指纹时沿用首次信任 | 默认模拟端为 ChaCha20-Poly1305 |
+| `standard` | 库默认算法 | 默认模拟端为 ChaCha20-Poly1305 |
 | `legacy-ctr` | 仅 AES-CTR（256、192、128） | 默认模拟端为 AES-256-CTR |
 | `legacy-cbc` | IOS / VRP 风格，仅 `aes256-cbc`、`aes128-cbc`，优先 256；KEX、MAC 沿用库默认值 | D 覆盖 IOS 和 Comware，不推断其他 VRP 设备 |
 | `legacy-kex` | 仅 IOS，固定 `diffie-hellman-group1-sha1` / `aes256-cbc` / `hmac-sha1` | VRP（含 Comware）连接前拒绝；不是通用兼容档 |
@@ -57,7 +57,9 @@ B 和 C 中，原生 VRP 与旧 IOS 实际协商 AES-256-CTR，YunShan 为 AES-2
 
 ### 风险与撤销
 
-所有非标准档均要求在节点配置独立核实的 `host_key_sha256`。与指纹或已有 `known_hosts` 冲突时，在密码认证前拒绝，不覆盖信任，不自动降档。固定主机身份不能消除 CBC、旧 SHA-1 组合及弱 group1 的风险。仅为确需兼容的节点启用；上游已对部分有限域 DH 支持发出弃用警告，升级依赖或更换运行平台后要重新验证。
+所有档位均默认首次信任，无需配置 `host_key_sha256`。请在可信网络中首次连接；SSH 认证成功后，服务自动将主机公钥保存到 `known_hosts`。后续公钥与记录不一致，或与节点上显式指定的指纹冲突时，在密码认证前返回 `HOST_KEY_CHANGED`，不覆盖记录，不自动降档。
+
+固定主机身份不能消除 CBC、旧 SHA-1 组合及弱 group1 的风险。仅为确需兼容的节点启用；上游已对部分有限域 DH 支持发出弃用警告，升级依赖或更换运行平台后要重新验证。
 
 撤销时保留可信指纹和信任记录，移除节点的 `ssh_profile` 或改回 `standard`；停止接入则移除节点。核对清单热更新已成功（无效候选整批回退），旧 ID 退役，在途操作按原规则收尾；新连接按新策略重新协商，可能失败。`test_real_legacy_profile_hot_update_retires_ID_and_renegotiates` 与 `test_mixed_node_profiles_keep_negotiation_and_rejection_isolated` 分别验证退役和多档隔离。
 

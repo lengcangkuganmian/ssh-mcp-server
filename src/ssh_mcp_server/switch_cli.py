@@ -43,8 +43,9 @@ def require_supported(node):
             or node.template.cli_profile not in (
                 {"ios"} if node.os_type == "ios" else {"vrp", "comware"})):
         raise OperationError("SWITCH_UNSUPPORTED")
-    if (node.ssh_profile not in {"standard", "legacy-ctr", "legacy-cbc"}
-            or (node.ssh_profile in {"legacy-ctr", "legacy-cbc"} and not node.host_key_sha256)):
+    if (node.ssh_profile not in {"standard", "legacy-ctr", "legacy-cbc", "legacy-kex"}
+            or (node.ssh_profile != "standard" and not node.host_key_sha256)
+            or (node.ssh_profile == "legacy-kex" and node.os_type != "ios")):
         raise OperationError("SSH_PROFILE_INCOMPATIBLE")
 
 

@@ -39,11 +39,17 @@ def switch_node(template):
     )
 
 
-@pytest.mark.parametrize("profile", ["legacy-ctr", "legacy-cbc", "legacy-kex"])
-def test_reserve_connect_rejects_incompatible_profile_before_allocating_pool(profile):
+@pytest.mark.parametrize("os_type,cli_profile,profile,pinned", [
+    ("ios", "ios", "legacy-ctr", False), ("ios", "ios", "legacy-cbc", False),
+    ("ios", "ios", "legacy-kex", False), ("vrp", "vrp", "legacy-kex", True),
+    ("vrp", "comware", "legacy-kex", True),
+])
+def test_reserve_connect_rejects_incompatible_profile_before_allocating_pool(os_type, cli_profile, profile, pinned):
     async def scenario():
-        node = replace(switch_node(SwitchTemplate("ios-basic", "ios", "ios", ("show version",))),
-                       ssh_profile=profile)
+        query = "show version" if os_type == "ios" else "display version"
+        node = replace(switch_node(SwitchTemplate("basic", os_type, cli_profile, (query,))),
+                       os_type=os_type, ssh_profile=profile,
+                       host_key_sha256="TEST_ONLY_PIN" if pinned else None)
         limits = Limits(5, 5, 1, 1024)
         manager = SessionManager(Catalog((node,)), NoConnectFactory(), limits)
         await manager.start()
@@ -63,6 +69,7 @@ def test_reserve_connect_rejects_incompatible_profile_before_allocating_pool(pro
     ("vrp", "comware", "standard"), ("ios", "ios", "legacy-ctr"),
     ("vrp", "comware", "legacy-ctr"), ("ios", "ios", "legacy-cbc"),
     ("vrp", "comware", "legacy-cbc"),
+    ("ios", "ios", "legacy-kex"),
 ])
 def test_switch_connecting_reservations_are_exclusive_and_count_node_capacity(os_type, cli_profile, ssh_profile):
     async def scenario():

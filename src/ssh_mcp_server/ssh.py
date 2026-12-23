@@ -98,13 +98,17 @@ class AsyncSSHConnectionFactory:
         node, endpoint, key = prepared.node, prepared.endpoint, prepared.key
         require_supported(node)
         observer = connection = None
-        # Apply only this switch's explicit cipher profile; all other defaults stay intact.
+        # Apply only this switch's explicit profile; all other defaults stay intact.
         profile_options = {}
         if node.os_type in {"ios", "vrp"}:
             if node.ssh_profile == "legacy-ctr":
                 profile_options["encryption_algs"] = ("aes256-ctr", "aes192-ctr", "aes128-ctr")
             elif node.ssh_profile == "legacy-cbc":
                 profile_options["encryption_algs"] = ("aes256-cbc", "aes128-cbc")
+            elif node.ssh_profile == "legacy-kex":
+                profile_options.update(
+                    kex_algs=("diffie-hellman-group1-sha1",),
+                    encryption_algs=("aes256-cbc",), mac_algs=("hmac-sha1",))
         published = False
         try:
             async with asyncio.timeout_at(deadline):

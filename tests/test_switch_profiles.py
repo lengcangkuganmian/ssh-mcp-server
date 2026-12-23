@@ -100,17 +100,21 @@ def test_incompatible_switch_advertisement_is_sanitized_without_auth_or_retry(ss
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("profile,pinned", [("legacy-ctr", False), ("legacy-cbc", False),
-                                             ("legacy-kex", False), ("legacy-kex", True)])
-def test_factory_itself_rejects_incompatible_profile_before_network(load, monkeypatch, profile, pinned):
+@pytest.mark.parametrize("os_type,cli_profile,profile,pinned", [
+    ("ios", "ios", "legacy-ctr", False), ("ios", "ios", "legacy-cbc", False),
+    ("ios", "ios", "legacy-kex", False), ("vrp", "vrp", "legacy-kex", True),
+    ("vrp", "comware", "legacy-kex", True),
+])
+def test_factory_itself_rejects_incompatible_profile_before_network(load, monkeypatch, os_type, cli_profile, profile, pinned):
     async def scenario():
         from switch_support import SwitchSimulator
         sim = SwitchSimulator()
         document = {
-            "switch_templates": {"basic": {"os_type": "ios", "whitelist": ["show version"]}},
+            "switch_templates": {"basic": {"os_type": os_type, "cli_profile": cli_profile,
+                "whitelist": ["show version" if os_type == "ios" else "display version"]}},
             "groups": [{"name": "lab", "nodes": [{"name": "edge", "host": "127.0.0.1",
                 "username": "TEST_USER", "password": {"env": "TEST_SWITCH_PASSWORD"},
-                "os_type": "ios", "template": "basic"}]}]}
+                "os_type": os_type, "template": "basic"}]}]}
         snapshot = load(document, env=sim.environment)
         node = replace(snapshot.nodes[0], ssh_profile=profile,
                        host_key_sha256="TEST_ONLY_PIN" if pinned else None)
@@ -138,6 +142,7 @@ def test_factory_itself_rejects_incompatible_profile_before_network(load, monkey
     ("ios", "standard"), ("vrp", "standard"),
     ("ios", "legacy-ctr"), ("vrp", "legacy-ctr"),
     ("ios", "legacy-cbc"), ("vrp", "legacy-cbc"),
+    ("ios", "legacy-kex"),
 ])
 def test_connection_profiles_preserve_other_asyncssh_arguments(load, monkeypatch, os_type, profile):
     async def scenario():
@@ -169,7 +174,11 @@ def test_connection_profiles_preserve_other_asyncssh_arguments(load, monkeypatch
         assert callable(kwargs.pop("client_factory"))
         assert 0 < kwargs.pop("connect_timeout") <= snapshot.limits.connect_timeout_s
         assert 0 < kwargs.pop("login_timeout") <= snapshot.limits.connect_timeout_s
-        if profile != "standard":
+        if profile == "legacy-kex":
+            assert kwargs.pop("kex_algs") == ("diffie-hellman-group1-sha1",)
+            assert kwargs.pop("encryption_algs") == ("aes256-cbc",)
+            assert kwargs.pop("mac_algs") == ("hmac-sha1",)
+        elif profile != "standard":
             assert kwargs.pop("encryption_algs") == (
                 ("aes256-cbc", "aes128-cbc") if profile == "legacy-cbc"
                 else ("aes256-ctr", "aes192-ctr", "aes128-ctr"))

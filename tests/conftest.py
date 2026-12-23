@@ -191,8 +191,12 @@ def ssh_service(isolated):
                       accept_key=True, none_auth=False, auth_gate=None, blackhole=False,
                       process_factory=None, password_source=None,
                       encoding="utf-8", line_editor=True, connection_hook=None,
-                      kex_algs=(), encryption_algs=(), mac_algs=()):
+                      kex_algs=(), encryption_algs=(), mac_algs=(), host_key_algorithms=None):
         host_key = host_key or asyncssh.generate_private_key("ssh-ed25519")
+        server_key = host_key
+        if host_key_algorithms is not None:
+            server_key = asyncssh.load_keypairs([host_key])[0]
+            server_key.host_key_algorithms = host_key_algorithms
         connections, methods, users, handlers = [], [], [], set()
         auth_entered = asyncio.Event()
         accepted = asyncio.Event()
@@ -246,7 +250,7 @@ def ssh_service(isolated):
             else:
                 listener = await asyncssh.listen(
                     "127.0.0.1", 0, config=None, server_factory=TestServer,
-                    server_host_keys=[host_key], process_factory=process_factory,
+                    server_host_keys=[server_key], process_factory=process_factory,
                     encoding=encoding, line_editor=line_editor,
                     kex_algs=kex_algs, encryption_algs=encryption_algs, mac_algs=mac_algs,
                 )

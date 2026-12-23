@@ -64,7 +64,7 @@ def helper_functions():
     """Execute only pure definitions, never the installed runtime helper body."""
     tree = ast.parse(artifacts.HELPER)
     functions = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                 and node.name in {'envelope', 'exercise_five_tools'}]
+                 and node.name in {'envelope', 'exercise_five_tools', 'exercise_switch'}]
     namespace = {'json': json, 'uuid': uuid,
                  'TOOLS': ['list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege']}
     exec(compile(ast.Module(body=functions, type_ignores=[]), '<pure-helper-functions>', 'exec'), namespace)
@@ -125,7 +125,7 @@ def test_artifact_helper_five_tool_sequence_and_strict_schema(mutation):
             asyncio.run(operation)
     else:
         assert asyncio.run(operation) == 'TEST_ONLY_ID'
-        assert calls == [(1, 'list_nodes', {}), (1, 'connect_node', {'name': 'smoke'}),
+        assert calls == [(1, 'list_nodes', {'name': 'smoke'}), (1, 'connect_node', {'name': 'smoke'}),
             (2, 'execute_command', {'session_id': 'TEST_ONLY_ID', 'command': 'artifact-smoke'}),
             (2, 'set_switch_privilege', {'session_id': 'TEST_ONLY_ID', 'enabled': True}),
             (2, 'close_session', {'session_id': 'TEST_ONLY_ID', 'force': False})]
@@ -195,7 +195,8 @@ def fake_process_boundary(monkeypatch, wheel, calls, failure=None):
                     'distribution': str(prefix / 'Lib/site-packages'), 'version': '0.1.0',
                     'tools': ['list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege'],
                     **{key: True for key in artifacts.CHECKS if not key.startswith('cli_')},
-                    'ssh_connections': 1, 'exec_count': 1, 'sessions': 0, 'physicals': 0,
+                    'ssh_connections': 2, 'exec_count': 1, 'pty_count': 1, 'privilege_changes': 2,
+                    'credential_submissions': 1, 'sessions': 0, 'physicals': 0,
                     'reservations': 0, 'owned_tasks': 0})
             self.returncode = 0
             return output.encode(), None
@@ -363,3 +364,68 @@ def test_offline_cache_failure_is_explicit_without_network_fallback(tmp_path, mo
     assert all(result['environments']['wheel'][key] is False for key in artifacts.CHECKS)
     assert 'PRIVATE_DIAGNOSTIC' not in json.dumps(result)
     assert not any('install' in process.command for process, _ in calls)
+
+
+@pytest.mark.async_runtime
+@pytest.mark.parametrize('mutation', [None, 'no-change', 'wrong-mode', 'leaked-output', 'denial-success', 'not-closed'])
+def test_artifact_helper_positive_switch_contract(mutation):
+    cli = SimpleNamespace(mode='user')
+    manager = SimpleNamespace(_sessions={'TEST_SWITCH_ID': SimpleNamespace(physical=SimpleNamespace(
+        transport=SimpleNamespace(switch_cli=cli)))})
+    calls, queries = [], []
+    class Session:
+        async def initialize(self):
+            return SimpleNamespace(serverInfo=SimpleNamespace(version='0.1.0'))
+        async def call_tool(self, name, arguments):
+            calls.append((name, arguments))
+            code = None
+            if name == 'list_nodes':
+                data = {'nodes': [{'name': 'switch-smoke', 'group': 'switch-group', 'tags': [], 'description': '', 'os_type': 'ios'}]}
+            elif name == 'connect_node':
+                data = {'session_id': 'TEST_SWITCH_ID', 'mode': 'user'}
+            elif name == 'execute_command':
+                data = None
+                if arguments['command'] == 'show version':
+                    queries.append(arguments)
+                    data = {'stdout': f'artifact-switch 中文 {len(queries)}\nbody > # text', 'stderr': '',
+                            'exit_code': None, 'timed_out': False, 'output_limited': False,
+                            'duration_ms': 1, 'remote_process_may_continue': True}
+                    if mutation == 'leaked-output':
+                        data['stdout'] += 'Password: TEST_ONLY_ENABLE_PASSWORD'
+                elif mutation != 'denial-success':
+                    code = 'COMMAND_REJECTED'
+            elif name == 'set_switch_privilege':
+                mode = 'privileged' if arguments['enabled'] else 'user'
+                cli.mode = 'user' if mutation == 'wrong-mode' else mode
+                data = {'mode': mode, 'changed': mutation != 'no-change', 'reason': None}
+            else:
+                data = {'session_id': 'TEST_SWITCH_ID', 'closed': mutation != 'not-closed'}
+            payload = {'ok': code is None, 'operation_id': str(uuid.uuid4()), 'data': data,
+                       'error': {'code': code} if code else None, 'audit_warning': False}
+            return SimpleNamespace(structuredContent=payload, content=[SimpleNamespace(text=json.dumps(payload))], isError=code is not None)
+    @asynccontextmanager
+    async def client():
+        yield Session()
+    operation = helper_functions()['exercise_switch'](client, '0.1.0', manager)
+    if mutation:
+        with pytest.raises(AssertionError):
+            asyncio.run(operation)
+    else:
+        assert asyncio.run(operation) == 'TEST_SWITCH_ID'
+        assert [name for name, _ in calls] == ['list_nodes', 'connect_node', 'execute_command',
+            'set_switch_privilege', 'execute_command', 'execute_command', 'set_switch_privilege', 'execute_command', 'close_session']
+
+
+@pytest.mark.parametrize('field,value', [('switch_pty', False), ('switch_privilege', False),
+    ('pty_count', 0), ('privilege_changes', 0), ('credential_submissions', 2), ('ssh_connections', 1)])
+def test_positive_switch_evidence_required_in_summary(tmp_path, field, value):
+    summary = {'package': str(tmp_path / 'Lib/site-packages/ssh_mcp_server/__init__.py'),
+        'distribution': str(tmp_path / 'Lib/site-packages'), 'version': '0.1.0',
+        'tools': ['list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege'],
+        **{key: True for key in artifacts.CHECKS if not key.startswith('cli_')},
+        'ssh_connections': 2, 'exec_count': 1, 'pty_count': 1, 'privilege_changes': 2,
+        'credential_submissions': 1, 'sessions': 0, 'physicals': 0, 'reservations': 0, 'owned_tasks': 0}
+    artifacts.validate_summary(summary, tmp_path, '0.1.0')
+    summary[field] = value
+    with pytest.raises(AssertionError):
+        artifacts.validate_summary(summary, tmp_path, '0.1.0')

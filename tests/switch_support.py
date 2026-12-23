@@ -29,6 +29,7 @@ class SwitchSimulator:
         self.init_error, self.query_fault = init_error, query_fault
         self.fragment_size = fragment_size
         self.commands, self.requests = [], []
+        self.init_entered = asyncio.Event()
         self.query_entered, self.exited = asyncio.Event(), asyncio.Event()
         self.init_gate = self.query_gate = None
         self.privilege_gate = None
@@ -106,6 +107,7 @@ class SwitchSimulator:
             await self.write(proc, ("wrong-echo" if command in {"enable", "disable"}
                                    and self.privilege_fault == "bad_echo" else command) + "\r\n")
             if command == self.initialize:
+                self.init_entered.set()
                 if self.init_gate is not None:
                     await self.init_gate.wait()
                 if self.init_error:

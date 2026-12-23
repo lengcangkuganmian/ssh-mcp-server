@@ -131,8 +131,8 @@ def test_incompatible_switch_profile_never_connects_or_execs(ssh_service, http_s
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("phase", ["connect_node", "execute_command", "set_switch_privilege"])
-def test_switch_started_audit_failure_has_zero_remote_actions(ssh_service, http_service, monkeypatch, phase):
+@pytest.mark.parametrize("phase", ["connect_node", "execute_command", "set_switch_privilege", "close_session"])
+def test_switch_started_audit_failure_has_zero_remote_actions(ssh_service, http_service, monkeypatch, capsys, phase):
     async def scenario():
         async with switch_server(ssh_service, enable_configured=True) as sim:
             async with http_service(config=sim.document(), environ=sim.environment, listener_port=5002) as runtime:
@@ -145,22 +145,33 @@ def test_switch_started_audit_failure_has_zero_remote_actions(ssh_service, http_
                     append = runtime.sink.append
                     async def fail_started(record):
                         if record.event == "started" and record.tool == phase:
-                            raise RuntimeError("PRIVATE_AUDIT_DIAGNOSTIC")
+                            raise RuntimeError("PRIVATE_AUDIT_DIAGNOSTIC " + sim.password + " " + sim.enable_password)
                         await append(record)
                     with monkeypatch.context() as patch:
                         patch.setattr(runtime.sink, "append", fail_started)
                         arguments = {"name": "edge"} if sid is None else {"session_id": sid, "command": sim.query}
                         if phase == "set_switch_privilege":
                             arguments = {"session_id": sid, "enabled": True}
+                        if phase == "close_session":
+                            arguments = {"session_id": sid}
                         result = await call(sdk, phase, **arguments)
                     assert result["error"]["code"] == "AUDIT_UNAVAILABLE"
                     assert sim.commands == before
                     if sid is None:
                         assert not sim.ssh.connections
+                        await settle_manager(runtime.runner.sessions)
+                        assert not runtime.runner.sessions._pools["edge"].physicals
                     else:
                         session = runtime.runner.sessions._sessions[sid]
                         assert session.idle_since == idle and session.state == "IDLE"
                         assert (await call(sdk, "close_session", session_id=sid))["ok"]
+                evidence = json.dumps(result) + runtime.snapshot.logging.path.read_text(encoding="utf-8")
+                captured = capsys.readouterr()
+                evidence += captured.out + captured.err
+                for private in ("PRIVATE_AUDIT_DIAGNOSTIC", sim.password, sim.enable_password, sim.token):
+                    assert private not in evidence
+                if sid is not None:
+                    assert sid not in evidence
     asyncio.run(scenario())
 
 

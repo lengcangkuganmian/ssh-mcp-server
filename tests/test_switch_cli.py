@@ -3,6 +3,7 @@
 import asyncio
 from collections import deque
 import time
+import secrets
 
 import pytest
 
@@ -360,14 +361,18 @@ def test_privilege_rejects_unexpected_first_dialogue_without_secret(reply):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("challenge", [b"Password:", b"\r\nPassword required, but none set\r\nPassword: "])
 @pytest.mark.parametrize("reply", [
     b"\r\nPassword:", b"\r\n% Access denied\r\nedge>", b"\r\nother#",
     b"\r\nedge(config)#", b"TEST_ONLY_ENABLE\r\nedge#", b"\r\n[edge]", b"",
+    b"\r\n\r\nPassword required, but none set\r\nPassword:",
+    b"\r\n\r\nPassword required, but none set\r\nedge#",
+    b"\r\nedge#\r\nresidual\r\nedge#",
 ])
-def test_privilege_second_phase_never_replies_or_exposes_credential(reply):
+def test_privilege_second_phase_never_replies_or_exposes_credential(challenge, reply):
     async def scenario():
         terminal = BytesTerminal(responses=[
-            [b"terminal length 0\r\nedge>"], [b"enable\r\nPassword:"], [reply]])
+            [b"terminal length 0\r\nedge>"], [b"enable\r\n" + challenge], [reply]])
         cli = dialogue(terminal)
         await cli.initialize(time.monotonic() + 1)
         with pytest.raises(OperationError) as failure:
@@ -613,4 +618,97 @@ def test_prompt_without_echo_fails_on_eof_or_timeout(os_type, prompt, paging, qu
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("framing", ["whole", "split", "bytes"])
+@pytest.mark.parametrize("echo", [b"enable", b"edge>enable", b"edge> enable"])
+@pytest.mark.parametrize("spaces", [b"", b" ", b"   "])
+def test_privilege_fixed_IOS_challenge_round_trip(framing, echo, spaces):
+    async def scenario():
+        secret = secrets.token_urlsafe(24)
+        reply = echo + b"\r\n\r\nPassword required, but none set\r\nPassword:" + spaces
+        chunks = ([reply] if framing == "whole" else
+                  [reply[:12], reply[12:-6], reply[-6:]] if framing == "split" else
+                  [bytes([byte]) for byte in reply])
+        terminal = BytesTerminal(responses=[
+            [b"terminal length 0\r\nedge>"], chunks, [b"\r\nedge#"],
+            [b"show version\r\nallowed\r\nedge#"], [b"disable\r\nedge>"],
+        ])
+        cli = dialogue(terminal)
+        await cli.initialize(time.monotonic() + 1)
+        try:
+            await asyncio.wait_for(cli.set_privilege(True, secret), 1)
+        except OperationError as failure:
+            assert terminal.writes == [b"terminal length 0\n", b"enable\n"]
+            pytest.fail(f"fixed IOS challenge rejected: {failure}; credential_writes=0", pytrace=False)
+        assert cli.synced and not cli.discarded and cli.prompt == "edge#" and cli.mode == "privileged"
+        assert await cli.query("show version") == ("allowed", False)
+        await cli.set_privilege(False, None)
+        assert cli.synced and cli.prompt == "edge>" and cli.mode == "user"
+        terminal.written.clear()
+        closing = asyncio.create_task(cli.logout(time.monotonic() + 1))
+        await asyncio.wait_for(terminal.written.wait(), 1)
+        terminal.closed.set()
+        await asyncio.wait_for(closing, 1)
+        assert terminal.writes == [b"terminal length 0\n", b"enable\n", (secret + "\n").encode(),
+                                   b"show version\n", b"disable\n", b"exit\n"]
+        assert terminal.pending.empty() and terminal.active_reads == 0
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("framing", ["whole", "split", "bytes"])
+@pytest.mark.parametrize("reply", [
+    b"enable\r\n\r\nPassword required, but none set!\r\nPassword:",
+    b"enable\r\n\r\npassword required, but none set\r\nPassword:",
+    b"enable\r\n\r\nPassword required, but none set \r\nPassword:",
+    b"enable\r\n\r\nWarning: password required\r\nPassword:",
+    b"enable\r\nPassword required, but none set\r\nPassword:",
+    b"enable\r\n\r\n\r\nPassword required, but none set\r\nPassword:",
+    b"enable\r\n\r\nPassword required, but none set\r\n\r\nPassword:",
+    b"enable\n\nPassword required, but none set\nPassword:",
+    b"enable\r\rPassword required, but none set\rPassword:",
+    b"enable\r\n\r\nPassword required, but none set\r\nPassword required, but none set\r\nPassword:",
+    b"enable\r\n\r\nextra\r\nPassword required, but none set\r\nPassword:",
+    b"enable\r\n\r\nPassword required, but none set\r\nextra\r\nPassword:",
+    b"enable\r\n\r\n\x1b[32mPassword required, but none set\x1b[0m\r\nPassword:",
+    b"enable\r\n\r\nPassword required, but none set\x00\r\nPassword:",
+    b"enable\r\n\r\nPassword required, but none set\x08\r\nPassword:",
+    b"enable\r\n\r\nPassword required, but none set\r\n\x1b[0mPassword:",
+    b"enable\r\n\r\nPassword required, but none set\r\nPassword:\x1b[0m",
+    b"enable\r\n\r\nPassword required, but none set\r\nPassword:\t",
+    b"enable\r\n\r\nPassword required, but none set\r\nPassword:\xc2\xa0",
+    b"\x1b[0menable\r\n\r\nPassword required, but none set\r\nPassword:",
+    b" enable\r\n\r\nPassword required, but none set\r\nPassword:",
+    b"enable\r\n\r\nPassword required, but none set\r\nPassword:\r\nPassword:",
+    b"enable\r\n\r\nPassword required, but none set\r\nEnable password:",
+    b"enable\r\n\r\nPassword required, but none set\r\n% Access denied\r\nPassword:",
+    b"enable\r\n\r\nPassword required, but none set\r\nedge#",
+    b"enable\r\n\r\nPassword required, but none set\r\nProceed [confirm]",
+    b"enable\r\n\r\nPassword required, but none set\r\n--More--",
+    b"enabl\r\n\r\nPassword required, but none set\r\nPassword:",
+    b"old\r\nenable\r\n\r\nPassword required, but none set\r\nPassword:",
+    b"enable\r\n\r\nPassword required, but none set\r\n",
+    b"enable\r\n\r\nPassword required, but none set\r\nPasswor",
+    b"enable\r\n\r\nPassword required, but none set\r\nPassword: \r\nresidual",
+    b"enable\r\n\r\nPassword required, but none set\r\nPassword: extra",
+])
+def test_privilege_fixed_IOS_challenge_rejects_variants_without_secret(framing, reply):
+    async def scenario():
+        secret = secrets.token_urlsafe(24)
+        chunks = ([reply] if framing == "whole" else
+                  [reply[:12], reply[12:-6], reply[-6:]] if framing == "split" else
+                  [bytes([byte]) for byte in reply])
+        terminal = BytesTerminal(responses=[[b"terminal length 0\r\nedge>"], chunks])
+        cli = dialogue(terminal)
+        await cli.initialize(time.monotonic() + 1)
+        with pytest.raises((OperationError, TimeoutError)) as failure:
+            await asyncio.wait_for(cli.set_privilege(True, secret), 0.1)
+        assert secret not in str(failure.value)
+        assert cli.discarded and not cli.synced and terminal.closed.is_set()
+        with pytest.raises(OperationError, match="SESSION_UNAVAILABLE"):
+            await cli.set_privilege(True, secret)
+        await cli.logout(time.monotonic() + 1)
+        assert terminal.writes == [b"terminal length 0\n", b"enable\n"]
+        assert terminal.active_reads == 0
     asyncio.run(scenario())

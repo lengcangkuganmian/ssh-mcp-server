@@ -298,7 +298,11 @@ class SwitchCLI:
                     continue
                 body = clean[:len(clean) - len(clean.rsplit("\n", 1)[-1])]
                 if tail == "Password:" and enabled and not submitted:
-                    if self._body(body, command):
+                    # This one IOS notice is a challenge only in its exact raw
+                    # CRLF frame; normalization must not hide additional data.
+                    if (self._body(body, command)
+                            and text.rstrip(" ") != echo + (
+                                "\r\n\r\nPassword required, but none set\r\nPassword:")):
                         raise OperationError("SWITCH_PRIVILEGE_FAILED")
                     candidate = "password"
                 elif tail == target:

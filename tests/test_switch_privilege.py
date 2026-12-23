@@ -12,11 +12,17 @@ from switch_support import call, switch_sdk, switch_server
 pytestmark = [pytest.mark.http_integration, pytest.mark.ssh_integration]
 
 
-@pytest.mark.parametrize("direct", [False, True])
-def test_HTTP_privilege_round_trip_is_per_ID_and_preserves_whitelist(ssh_service, http_service, direct):
+@pytest.mark.parametrize("direct,challenge,fragment_size", [
+    (False, None, 3), (True, None, 3),
+    (False, "\r\nPassword required, but none set\r\nPassword: ", 4096),
+    (False, "\r\nPassword required, but none set\r\nPassword: ", 3),
+    (False, "\r\nPassword required, but none set\r\nPassword: ", 1),
+])
+def test_HTTP_privilege_round_trip_is_per_ID_and_preserves_whitelist(
+        ssh_service, http_service, capsys, direct, challenge, fragment_size):
     async def scenario():
-        async with switch_server(ssh_service, enable_configured=True,
-                                 privilege_fault="direct" if direct else None) as sim:
+        async with switch_server(ssh_service, enable_configured=True, enable_challenge=challenge,
+                                 fragment_size=fragment_size, privilege_fault="direct" if direct else None) as sim:
             async with http_service(config=sim.document(max_connections_per_node=2),
                                     environ=sim.environment, listener_port=5002) as runtime:
                 async with switch_sdk(runtime) as sdk:
@@ -34,9 +40,13 @@ def test_HTTP_privilege_round_trip_is_per_ID_and_preserves_whitelist(ssh_service
                     b = (await call(sdk, "connect_node", name="edge"))["data"]["session_id"]
                     manager = runtime.runner.sessions
                     result = await call(sdk, "set_switch_privilege", session_id=a, enabled=True)
+                    if not result["ok"]:
+                        assert not sim.credentials
+                        pytest.fail("IOS round trip rejected; credential_writes=0", pytrace=False)
                     assert result["ok"] and result["data"] == {"mode": "privileged", "changed": True, "reason": None}
                     assert sim.credentials == ([] if direct else [sim.enable_password])
                     assert manager._sessions[a].physical.transport.switch_cli.mode == "privileged"
+                    assert manager._sessions[a].physical.transport.switch_cli.prompt == "lab-edge#"
                     assert manager._sessions[b].physical.transport.switch_cli.mode == "user"
                     assert len(sim.ssh.connections) == 2 and len(sim.requests) == 2
                     before = list(sim.commands)
@@ -65,9 +75,10 @@ def test_HTTP_privilege_round_trip_is_per_ID_and_preserves_whitelist(ssh_service
                 assert [row["event"] for row in privilege] == ["started", "finished"] * 3
                 assert [row["inputs"] for row in privilege] == [{"enabled": True}] * 4 + [{"enabled": False}] * 2
                 assert all(row["session_ref"] == hashlib.sha256(a.encode()).hexdigest() for row in privilege)
-                evidence = json.dumps(rows) + json.dumps(result) + json.dumps(down)
-                assert all(private not in evidence for private in (sim.enable_password, sim.password, a, b,
-                                                                    "Password:", "PRIVATE_LOGIN_BANNER"))
+                captured = capsys.readouterr()
+                evidence = json.dumps(rows) + json.dumps(result) + json.dumps(down) + captured.out + captured.err
+                assert all(private not in evidence for private in (sim.enable_password, sim.password, sim.token, a, b,
+                            "Password:", "Password required, but none set", "PRIVATE_LOGIN_BANNER"))
     asyncio.run(scenario())
 
 
@@ -106,15 +117,18 @@ def test_HTTP_disable_requires_no_enable_credential(ssh_service, http_service):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("fault,credential_count", [
-    ("repeat", 1), ("reject", 1), ("wrong_view", 1), ("wrong_name", 1), ("echo_secret", 1),
-    ("unexpected_password", 0), ("bad_echo", 0), ("timeout", 0), ("disable_password", 0),
-])
+@pytest.mark.parametrize("fault,credential_count,challenge", [
+    (fault, count, None) for fault, count in [
+        ("repeat", 1), ("reject", 1), ("wrong_view", 1), ("wrong_name", 1), ("echo_secret", 1),
+        ("unexpected_password", 0), ("bad_echo", 0), ("timeout", 0), ("disable_password", 0),
+    ]
+] + [(fault, 1, "\r\nPassword required, but none set\r\nPassword: ")
+     for fault in ("repeat", "reject", "wrong_view", "wrong_name", "echo_secret")])
 def test_HTTP_privilege_faults_discard_ID_without_retry_or_dialogue_leak(
-        ssh_service, http_service, capsys, fault, credential_count):
+        ssh_service, http_service, capsys, fault, credential_count, challenge):
     async def scenario():
         async with switch_server(ssh_service, enable_configured=True, privilege_fault=fault,
-                                 privileged=fault == "disable_password") as sim:
+                                 privileged=fault == "disable_password", enable_challenge=challenge) as sim:
             async with http_service(config=sim.document(command_timeout_s=0.3), environ=sim.environment, listener_port=5002) as runtime:
                 async with switch_sdk(runtime) as sdk:
                     sid = (await call(sdk, "connect_node", name="edge"))["data"]["session_id"]
@@ -134,7 +148,7 @@ def test_HTTP_privilege_faults_discard_ID_without_retry_or_dialogue_leak(
                 captured = capsys.readouterr()
                 evidence += captured.out + captured.err
                 assert all(private not in evidence for private in (sim.enable_password, sim.password, sid,
-                                                                    "Password:", "% Access denied", "wrong-echo"))
+                            "Password:", "Password required, but none set", "% Access denied", "wrong-echo"))
     asyncio.run(scenario())
 
 
@@ -246,4 +260,49 @@ def test_HTTP_server_privilege_fails_without_exec_and_keeps_server_response(ssh_
                     assert query["ok"] and query["data"]["stdout"] == "server-output" and query["data"]["exit_code"] == 0
                     assert (await call(sdk, "close_session", session_id=sid))["ok"]
                     assert seen == ["read"] and len(ssh.connections) == 1
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fragment_size", [4096, 3, 1])
+@pytest.mark.parametrize("challenge", [
+    "Warning: enable password needed\r\nPassword:",
+    "\r\nPassword required, but none set!\r\nPassword:",
+    "\r\nPassword required, but none set\r\nPassword required, but none set\r\nPassword:",
+    "\r\nPassword required, but none set\r\nextra\r\nPassword:",
+    "\r\nPassword required, but none set\r\n\r\nPassword:",
+    "\r\n\x1b[32mPassword required, but none set\x1b[0m\r\nPassword:",
+    "\r\nPassword required, but none set\x00\r\nPassword:",
+    "\r\nPassword required, but none set\r\nPassword:\r\nPassword:",
+    "\r\nPassword required, but none set\r\n% Access denied\r\nPassword:",
+    "\r\nPassword required, but none set\r\nlab-edge#",
+    "\r\nPassword required, but none set\r\n--More--",
+    "\r\nPassword required, but none set\r\nProceed [confirm]",
+    "\r\nPassword required, but none set\r\n",
+])
+def test_HTTP_privilege_visible_body_never_submits_or_leaks(
+        ssh_service, http_service, capsys, fragment_size, challenge):
+    async def scenario():
+        async with switch_server(ssh_service, enable_configured=True, enable_challenge=challenge,
+                                 fragment_size=fragment_size) as sim:
+            async with http_service(config=sim.document(command_timeout_s=0.3), environ=sim.environment,
+                                    listener_port=5002) as runtime:
+                async with switch_sdk(runtime) as sdk:
+                    sid = (await call(sdk, "connect_node", name="edge"))["data"]["session_id"]
+                    result = await call(sdk, "set_switch_privilege", session_id=sid, enabled=True)
+                    assert not result["ok"] and result["data"] is None
+                    assert result["error"]["code"] in {
+                        "SWITCH_PRIVILEGE_FAILED", "SWITCH_DESYNCHRONIZED", "OPERATION_TIMEOUT"}
+                    await settle_manager(runtime.runner.sessions)
+                    assert sid not in runtime.runner.sessions._sessions
+                    assert not runtime.runner.sessions._pools["edge"].physicals
+                    later = await call(sdk, "set_switch_privilege", session_id=sid, enabled=True)
+                    assert later["error"]["code"] == "SESSION_UNAVAILABLE"
+                    assert sim.commands == [sim.initialize, "enable"] and not sim.credentials
+                    assert len(sim.ssh.connections) == 1
+                evidence = runtime.snapshot.logging.path.read_text(encoding="utf-8")
+                captured = capsys.readouterr()
+                evidence += json.dumps(result) + json.dumps(later) + captured.out + captured.err
+                assert all(private not in evidence for private in (
+                    sim.enable_password, sim.password, sim.token, sid, "Password:",
+                    "Password required, but none set", "Warning: enable password needed", "PRIVATE_LOGIN_BANNER"))
     asyncio.run(scenario())

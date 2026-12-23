@@ -16,6 +16,11 @@
     "ssh_keepalive_interval_s": 15
   },
   "filter": {"mode": "blacklist", "blacklist": [], "whitelist": []},
+  "switch_templates": {
+    "ios-basic": {"os_type": "ios", "whitelist": ["show version"]},
+    "vrp-basic": {"os_type": "vrp", "whitelist": ["display version"]},
+    "h3c-basic": {"os_type": "vrp", "cli_profile": "comware", "whitelist": ["display version"]}
+  },
   "logging": {
     "destination": "file",
     "path": "./runtime/operations.jsonl",

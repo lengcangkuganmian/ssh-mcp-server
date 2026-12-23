@@ -61,7 +61,7 @@ def test_H1_same_sdk_client_new_calls_new_inventory_old_command_old_target(
                                 await session.initialize()
                                 assert session_id() is None
                                 tools = await session.list_tools()
-                                assert [t.name for t in tools.tools] == ['list_nodes', 'connect_node', 'execute_command', 'close_session']
+                                assert [t.name for t in tools.tools] == ['list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege']
                                 sid = (await session.call_tool('connect_node', {'name': 'node'})).structuredContent['data']['session_id']
                                 pending = asyncio.create_task(session.call_tool('execute_command', {'session_id': sid, 'command': 'long'}))
                                 try:

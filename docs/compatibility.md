@@ -1,6 +1,86 @@
 # 兼容性与验证记录
 
-当前四工具契约沿用文末 **TASK-012 四工具契约更新与待验证范围**；TASK-013 交付工作包开发证据及最新 **审查前独立验证与审查断言补强** 见 TASK-013 节。审查前独立验证为 1335 passed、0 failed、7 个原有平台 skip，离线新构建及双安装通过；审查后的定向补强为 22 passed。两者均不预先代替主 agent 后续对最终代码的全量/构建/双安装验收。历史各节中的“当前”“本次”仅指该节任务和执行时间，计数/产物/实测原样保留；TASK-011 两工具及更早文件传输步骤不再是当前操作说明。
+## 当前契约：五工具与交换机只读接入
+
+调用及配置见 [README](../README.md)。`list_nodes`、`connect_node`、`execute_command`、`close_session` 保留原参数；新增 `set_switch_privilege(session_id, enabled)`，只接收会话 ID 和严格布尔值。服务器（未标系统、Linux、Windows）仍使用无 PTY 的独立 `exec`，误调权限工具返回 `SWITCH_UNSUPPORTED`，不发远端命令。本轮不增加服务器真机覆盖。
+
+### 交互与版本查询
+
+`os_type` 描述 CLI 风格，不是固件鉴定。交换机每个 ID 独占 SSH 连接及持续 shell（`vt100`，120 列 × 40 行）。服务端自行确认初始视图、关闭本会话分页并等到原提示符返回，不猜模板、不改持久配置。下表的分页和退出命令均为内部动作，不是客户端可调用的查询。
+
+| 设备类别 | `os_type` / `cli_profile` | 初始视图 | 会话分页初始化 | 查询 / 正常退出 |
+| --- | --- | --- | --- | --- |
+| Cisco IOS | `ios` / `ios` | `名称>` 或 `名称#` | `terminal length 0` | `show version` / `exit` |
+| 原生 VRP、FutureMatrix、Huawei YunShan OS | `vrp` / `vrp` | `<名称>` | `screen-length 0 temporary` | `display version` / `quit` |
+| H3C Comware | `vrp` / `comware` | `<名称>` | `screen-length disable` | `display version` / `quit` |
+
+Comware 的 `% Screen-length configuration is disabled for current user.` 仅在分页初始化中按完整成功行识别。初始化失败不发 ID。查询成功返回 `stdout` 正文和 `exit_code: null`，不以短暂静默、孤立的 `>` 或 `#` 当作结束。裸 PTY 仍有边界限制：正文行与完整提示符恰好相同、后续分片尚未到达时，无法可靠区分二者。失步时丢弃会话，不自动应答、重连或重发。只有同步且空闲时才正常退出。
+
+### MCP 真机证据（仅限相应提交与获准目标）
+
+每个只读会话均通过正式 HTTP MCP 客户端发现、连接，在同一 ID 连续查询版本两次并正常关闭。各阶段有重复设备，不累加为独立设备总数。
+
+| 阶段 / 提交 | 通过范围 | 身份核验与限制 |
+| --- | --- | --- |
+| A · `87135d9` | FutureMatrix 原生 VRP，`standard` 1 台通过 | 经当次授权使用隔离库首次信任，未独立核实身份。 |
+| B · `44224dc` | 3 台、4 个组合通过：原生 VRP 和 YunShan 各 `standard`；同一旧 IOS 分别 `legacy-ctr`、`standard` | 原生 VRP 与 IOS 对照已有 OpenSSH 公钥及隔离信任库。YunShan 经当次授权比对历史 RSA 采集值，非带外核验。H3C 明确跳过，B 仅部分覆盖。 |
+| C · `8e32099` | 原生 VRP、YunShan、旧 IOS 各 1 台，均 `standard`，3 台通过 | 经当次授权首次信任，未独立核验。首次 VRP 退出后同步标志断言不当，改为退出前查同步、退出后查连接释放，单独获准补验通过。未回归权限、旧档或 H3C。 |
+| D · `cf8796e` | 原先未覆盖的 4 台旧设备分别通过，详见下表 | H3C 此次另获授权，不回填 B。仅验证只读操作，未测升降权。 |
+
+B 和 C 中，原生 VRP 与旧 IOS 实际协商 AES-256-CTR，YunShan 为 AES-256-GCM。各次版本正文未见回显、提示符、分页残留或串流，验证了关闭、资源释放和审计脱敏。**只有 B** 在一台旧 IOS 上额外实测 `user → privileged → user`：服务端仅响应一次索密，两次 `changed: true`，恢复用户态；特权态未执行查询或配置。不是对 C 提交的权限实测，也不是对其他设备、命令或固件的保证。以上授权不延续至新的验证。
+
+### 旧设备：四类证据分别看
+
+**历史采集。** 采集客户端曾与两台 IOS 协商 group14 / AES-256-CBC，与一台 H3C 协商 group14 / AES-128-CBC，与另一台 IOS 协商 group1 / AES-256-CBC；均为 SHA-1 版 KEX 和 `hmac-sha1`。设备广告是候选列表，不是最终协商值。例如最后一台只广告 group1 和 `ssh-rsa`，但有多个 cipher 和 MAC 候选。历史采集既不是 MCP 验收，也不是可信指纹来源。
+
+**库能力与节点策略。** 锁定的 AsyncSSH 2.24.1 支持这三种组合，但默认不启用 AES-CBC 或 group1。默认客户端连接仅提供上述 CBC 的回环端，或仅指定 CBC 连接只提供 group1 的回环端，均在认证前协商失败。`ssh_profile` 只作用于一条连接，不改变终端模板、主机签名策略、其他节点或服务器。
+
+| 节点档位 | 客户端约束 | 验证边界 |
+| --- | --- | --- |
+| `standard` | 库默认算法；未指定指纹时沿用首次信任 | 默认模拟端为 ChaCha20-Poly1305 |
+| `legacy-ctr` | 仅 AES-CTR（256、192、128） | 默认模拟端为 AES-256-CTR |
+| `legacy-cbc` | IOS / VRP 风格，仅 `aes256-cbc`、`aes128-cbc`，优先 256；KEX、MAC 沿用库默认值 | D 覆盖 IOS 和 Comware，不推断其他 VRP 设备 |
+| `legacy-kex` | 仅 IOS，固定 `diffie-hellman-group1-sha1` / `aes256-cbc` / `hmac-sha1` | VRP（含 Comware）连接前拒绝；不是通用兼容档 |
+
+**本机回环。** `tests/test_switch_profiles.py` 验证标准档和 CTR 档在受限 IOS 端均能协商 group14-sha1 / AES-128-CTR / HMAC-SHA1，对仅 CBC、仅 group1 或仅截断 MAC 的相应反例则拒绝。`tests/test_switch_integration.py` 的 `test_legacy_restricted_sample_HTTP_round_trip` 用真实 AsyncSSH 和正式 HTTP MCP 客户端：`faf6c57` 覆盖 CBC 三例，`cf8796e` 加入 K1，四例均完成登录、分页、两查和退出。每例仅提供下表对应的一种 KEX、cipher、MAC；握手成功且双端收发参数匹配，不是完整广告重放。C1/C2 是分别运行的相同能力样本。仅 K1 模拟端限制临时密钥并确认选中 `ssh-rsa` 签名，不能据此推断真机签名。
+
+**D · HTTP MCP 真机实测（`cf8796e`，4/4）。** 下表取自本次连接的 KEX 事件和双向 cipher / MAC，不沿用历史值。四台主机公钥类型均为 `ssh-rsa`，**主机签名算法均未知**。三台 IOS 的已有 OpenSSH RSA 公钥及节点指纹均匹配；H3C 当次经授权仅比对历史 RSA 指纹，**未独立核验身份**，不能作为后续信任依据。
+
+| 设备代号 | 节点档 / CLI | 实际 KEX | 双向 cipher / MAC | 同一 ID 两次查询（每次正文） | 退出 |
+| --- | --- | --- | --- | --- | --- |
+| IOS-C1 | `legacy-cbc` / `ios` | `diffie-hellman-group14-sha1` | `aes256-cbc` / `hmac-sha1` | `show version`，2767 字符、63 行 | `exit`，已释放 |
+| IOS-C2 | `legacy-cbc` / `ios` | `diffie-hellman-group14-sha1` | `aes256-cbc` / `hmac-sha1` | `show version`，2680 字符、64 行 | `exit`，已释放 |
+| H3C-C1 | `legacy-cbc` / `vrp` + `comware` | `diffie-hellman-group14-sha1` | `aes128-cbc` / `hmac-sha1` | `display version`，409 字符、13 行 | `quit`，已释放 |
+| IOS-K1 | `legacy-kex` / `ios` | `diffie-hellman-group1-sha1` | `aes256-cbc` / `hmac-sha1` | `show version`，2763 字符、65 行 | `exit`，已释放 |
+
+每台仅连接一次，均完成上列对应的分页初始化，返回 `user` / `whitelist`。8 次正文均无回显、提示符、分页残留、截断或超时，`stderr` 为空、`exit_code: null`。17 次工具调用均有成对脱敏审计，SSH、会话及容量已释放。未测 D 设备的权限切换、其他命令或故障注入；原 TCP 拒绝目标未重试，不推断其余未抽测资产可用。
+
+### 风险与撤销
+
+所有非标准档均要求在节点配置独立核实的 `host_key_sha256`。与指纹或已有 `known_hosts` 冲突时，在密码认证前拒绝，不覆盖信任，不自动降档。固定主机身份不能消除 CBC、旧 SHA-1 组合及弱 group1 的风险。仅为确需兼容的节点启用；上游已对部分有限域 DH 支持发出弃用警告，升级依赖或更换运行平台后要重新验证。
+
+撤销时保留可信指纹和信任记录，移除节点的 `ssh_profile` 或改回 `standard`；停止接入则移除节点。核对清单热更新已成功（无效候选整批回退），旧 ID 退役，在途操作按原规则收尾；新连接按新策略重新协商，可能失败。`test_real_legacy_profile_hot_update_retires_ID_and_renegotiates` 与 `test_mixed_node_profiles_keep_negotiation_and_rejection_isolated` 分别验证退役和多档隔离。
+
+### 本地复验入口
+
+Windows / Python 3.14 下串行运行，确保开发端口 `127.0.0.1:5002` 空闲。只用回环模拟 SSH、临时凭据和独立工作目录，不读取部署清单。`tests/test_examples.py` 覆盖公开样例与 README 的服务器、IOS 调用；`tests/test_switch_*.py` 覆盖三种终端交互、权限、分片、并发、审计、超时及清理。故障注入和并发压力只在本地进行。
+
+```powershell
+uv sync --locked --python 3.14
+uv lock --check --python 3.14
+$work = New-Item -ItemType Directory -Path (Join-Path $env:TEMP (New-Guid).Guid)
+uv run --locked python -m pytest -q -rs --basetemp "$work\tests"
+uv build --out-dir "$work\dist"
+$wheel = (Get-Item "$work\dist\*.whl").FullName
+$sdist = (Get-Item "$work\dist\*.tar.gz").FullName
+uv run --locked python scripts\verify_artifacts.py --wheel $wheel --sdist $sdist --output-dir "$work\verify" --offline
+```
+
+`--offline` 要求本机已有依赖及构建缓存。验证脚本分别安装直接构建的 wheel 和由 sdist 重建的 wheel。核对 `result.json` 中两个环境的安装来源、CLI、五工具 HTTP、服务器 `exec`、标准 IOS 终端与权限切换、审计和清理结果。每个安装环境还须分别通过 IOS CBC、Comware CBC 和 IOS KEX 三个受限回环样本（两台同能力 IOS CBC 共用一个样本），每例两次版本查询并正常退出。安装或协商成功本身不算通过；产物回环不能替代 D 真机验证。
+
+---
+
+**以下为历史记录。** “当前”“本次”仅指所在章节的任务和执行时间。早期文件传输、两工具、四工具说明及旧测试计数不代表现行契约。
 
 ## Windows 本地基线
 

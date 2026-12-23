@@ -496,7 +496,7 @@ def test_C5_http_started_sink_failure_has_zero_remote_effects(
             async with http_service(config=document) as live:
                 manager = live.runner.sessions
                 async with httpx.AsyncClient(trust_env=False, timeout=5) as client:
-                    sid = await connect(client, live) if tool in ('execute_command', 'close_session') else 'unknown'
+                    sid = await connect(client, live) if tool in ('execute_command', 'close_session', 'set_switch_privilege') else 'unknown'
                     logical = manager._sessions.get(sid)
                     if logical is not None:
                         physicals.append(logical.physical)
@@ -511,7 +511,8 @@ def test_C5_http_started_sink_failure_has_zero_remote_effects(
                         before = len(seen), len(ssh.connections)
                         args = {'list_nodes': {}, 'connect_node': {'name': 'node'},
                             'execute_command': {'session_id': sid, 'command': 'never'},
-                            'close_session': {'session_id': sid, 'force': case == 'busy-force'}}[tool]
+                            'close_session': {'session_id': sid, 'force': case == 'busy-force'},
+                            'set_switch_privilege': {'session_id': sid, 'enabled': True}}[tool]
                         fault.arm(tool, 'started')
                         result = await raw_call(client, live.url, tool, args, 'AUDIT_UNAVAILABLE')
                         assert result['data'] is None and not result['audit_warning']

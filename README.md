@@ -1,6 +1,6 @@
 # ssh-mcp-server
 
-通过 Streamable HTTP 提供 SSH 访问的 MCP 服务。需要 Python >= 3.14 和已安装的 `uv`。
+通过 Streamable HTTP 提供五个 MCP 工具。服务器使用独立 SSH `exec`；已登记的 IOS、VRP 风格交换机使用持续终端，只接受模板允许的查询。需要 Python >= 3.14 和 `uv`。设备和连接档的实测范围见[兼容性记录](docs/compatibility.md)。
 
 ## 启动
 
@@ -21,7 +21,7 @@ SSH_MCP_BEARER_TOKEN=replace-with-your-own-random-token
 
 Token 应为非空字符串，只包含 ASCII 字母、数字、`.`、`_`、`~`、`+`、`/`、`-`，末尾可带 `=`，不能包含空白。Token 必须通过环境变量或 `.env` 提供，不放入 JSON。
 
-**复制样例后不能直接启动**：节点清单包含不存在的示例私钥 `./secrets/EXAMPLE_KEY`。请替换或删除相关私钥、口令配置（包括组内 `defaults` 中的配置），并填写真实节点信息；也可以先将 `config.inventory.json` 替换为空清单：
+**复制样例后不能直接启动**：删除不用的示例组和节点，替换保留节点的地址、用户名、所有引用的环境占位值和示例私钥 `./secrets/EXAMPLE_KEY`（包括组内 `defaults`）。默认删除三个旧设备示例；确需保留时，务必将全零指纹占位值替换为逐台独立核实的主机指纹。如只读查询不需要 IOS 提权，删除节点的 `enable_password` 引用，不要留空值。也可以先将 `config.inventory.json` 替换为空清单：
 
 ```json
 {"groups": []}
@@ -33,7 +33,7 @@ Token 应为非空字符串，只包含 ASCII 字母、数字、`.`、`_`、`~`�
 uv run --locked ssh-mcp-server --config .\config.json
 ```
 
-在 MCP 客户端中选择 Streamable HTTP，配置地址 `http://127.0.0.1:8765/mcp`，并在每次请求中携带请求头 `Authorization: Bearer <服务Token>`。
+在 MCP 客户端中选择 Streamable HTTP，配置地址 `http://127.0.0.1:8765/mcp`（样例端口；本仓库开发验证时将 `http.port` 和客户端地址同步改为 `5002`），并在每次请求中携带请求头 `Authorization: Bearer <服务Token>`。不要把服务 Token、SSH 密码或提权口令放进工具参数。
 
 ## AI 工具调用流程
 
@@ -42,6 +42,10 @@ uv run --locked ssh-mcp-server --config .\config.json
 1. 不知道节点名或组名时，第一步**仅调用 `list_nodes({})`（或无参数）**。无需用户提供 `group`/`host`，不要猜参数；返回按配置顺序排列的全部公开节点元数据，不会连接 SSH。
 2. 只有已知精确值时才可选筛选，例如 `group`。`name`、`group`、标签均精确匹配且区分大小写，字段间为 AND，标签间为 ALL；`tags: []` 不限制标签。不筛选应省略整个字段，不用空串、空格、`null`、`all` 或 `*` 表示全部；`all`/`*` 仍是合法普通字面值，不是通配符。不接受 `item`/`host`，也不自动修剪或归一化参数。
 3. 从结果中选择全局唯一的 `name` 调用 `connect_node`，不需要 `group`，不能用 `host`/`item` 替代。保存返回的 `data.session_id`，用于执行命令和关闭连接。
+
+### 服务器：独立执行
+
+未指定 `os_type` 或指定 `linux`、`windows` 时，每次 `execute_command` 都在独立的无 PTY 通道执行，不保留上次的工作目录；连接响应不增加交换机字段。
 
 以下为按顺序发送的 `tools/call` 参数示例（每行是独立的 JSON 对象）；`example-group`/`example-node` 须替换为实际列表返回值，`<returned-session-id>` 须替换为连接返回值。第二步筛选可跳过，示例不含主机或凭据：
 
@@ -53,9 +57,30 @@ uv run --locked ssh-mcp-server --config .\config.json
 {"name":"close_session","arguments":{"session_id":"<returned-session-id>"}}
 ```
 
-- `INVALID_ARGUMENT`：先检查对应工具参数；发现节点用不带筛选的 `list_nodes({})`，再使用返回的 `name` 连接；仅执行/关闭需要先连接取得 `session_id`，列清单无需先连接。
+- `INVALID_ARGUMENT`：检查参数；`execute_command`、`set_switch_privilege`、`close_session` 都需要已连接的 `session_id`，列清单无需先连接。
 - 成功但 `data.nodes` 为空：移除所有过滤，调用 `list_nodes({})` 查全部；无过滤仍空则当前清单无节点，不要继续猜 `group`/`name`/`host`。服务不会自动放宽筛选或额外查询/连接。
 - 每次响应的首个 JSON 文本与 `structuredContent` 相同；仅成功空列表会附加第二个固定文本块说明上述恢复方法，仍为 `isError: false`，不会改变数据或输出结构。
+
+### 交换机：查询与可选的 IOS 权限切换
+
+以下示例假设发现了 `example-ios-node`，连接返回 `mode: user` 和 `query_mode: whitelist`。**仅查询时跳过两行 `set_switch_privilege`**。只有获得授权且已配置独立提权凭据时才演示升降权；VRP 家族查询改用 `display version`，不调用权限工具。
+
+```json
+{"name":"list_nodes","arguments":{}}
+{"name":"connect_node","arguments":{"name":"example-ios-node"}}
+{"name":"execute_command","arguments":{"session_id":"<returned-session-id>","command":"show version"}}
+{"name":"set_switch_privilege","arguments":{"session_id":"<returned-session-id>","enabled":true}}
+{"name":"set_switch_privilege","arguments":{"session_id":"<returned-session-id>","enabled":false}}
+{"name":"close_session","arguments":{"session_id":"<returned-session-id>"}}
+```
+
+逐步检查 `ok` 和 `data`，不要整段盲发。连接成功时保存 `data.session_id`，用它替换后续占位符；无论客户端是否出错，都在清理路径尝试关闭已创建的会话，检查 `closed: true`。
+
+- `connect_node` 等到终端提示符和本会话分页初始化成功才返回 ID，不自动提权。IOS 登录后也可能已是 `privileged`。每个交换机 ID 独占一条 SSH 连接，受 `max_connections_per_node` 限制；服务器继续按 `max_sessions_per_connection` 复用连接。
+- `execute_command` 每次只传一条查询。成功时 `stdout` 为正文，不含横幅、命令回显及尾部提示符；`stderr` 为空、`exit_code` 为 `null`，不是进程退出码。`COMMAND_REJECTED` 为本地拒绝，不写终端、不续闲置时间；`SWITCH_DEVICE_ERROR` 为设备报错，终端仍同步时可继续使用。
+- `set_switch_privilege` 只接受 ID 和必填布尔值 `enabled`。服务端仅在本次提权收到预期索密时提交一次口令。确认同名提示符后，成功切换返回 `changed: true`、`reason: null` 和实际 `mode`（提权 `privileged`、降权 `user`）。权限只属于该 ID，不扩大白名单。禁止用查询接口发送 `enable`、`disable`、配置命令或答复提示。
+- `ok: true` 但 `changed: false` 表示未发送切换命令：已在目标态 `already_in_mode`、未配置提权 `not_configured`、VRP 不适用 `not_applicable`。以实际 `mode` 为准。服务器调用该工具返回 `SWITCH_UNSUPPORTED`，不执行远端命令。
+- 查询和权限切换在同一 ID 上互斥（`SESSION_BUSY`）。`close_session` 默认 `force: false`；强关仅取消该 ID 的在途操作，远端结果可能未知。异常索密、确认、分页、超时、输出超限或断线可能使终端失步。遇到权限不确定、`SWITCH_DESYNCHRONIZED` 或 `SESSION_UNAVAILABLE` 时停止输入，不自动重发，核实状态后再显式连接。
 
 ## 配置文件
 
@@ -71,9 +96,9 @@ uv run --locked ssh-mcp-server --config .\config.json
 }
 ```
 
-默认读取启动工作目录中的 `config.json`，可用 `--config` 指定其他文件。`inventory_file` 相对于**服务配置文件所在目录**解析。
+默认读取启动工作目录中的 `config.json`，可用 `--config` 指定其他文件。`inventory_file` 相对于**服务配置文件所在目录**解析。也可将 `groups` 直接写在 `config.json`，与 `inventory_file` 二选一。交换机模板 `switch_templates` 始终放在服务配置顶层。
 
-其他可选服务字段见 `config.example.json`。例如，修改监听地址和端口：
+其他可选服务字段见 [config.example.json](config.example.json)。添加交换机时请保留其中对应的模板；下例只展示如何修改监听地址和端口：
 
 ```json
 {
@@ -87,7 +112,9 @@ uv run --locked ssh-mcp-server --config .\config.json
 
 ### 节点清单：config.inventory.json
 
-根对象只包含 `groups` 数组；每组必填 `name` 和 `nodes`。每个节点需要 `name`、`host`、`username`，并至少提供 `password` 或 `private_key` 一种认证方式。组名不能重复，节点名须全局唯一。
+分离清单的根对象只包含 `groups` 数组；每组必填 `name` 和 `nodes`。每个节点需要 `name`、`host`、`username` 和认证信息。组名不能重复，节点名须全局唯一。公共字段可写在组内 `defaults`，节点显式字段优先。`port` 默认 `22`，`encoding` 默认 `utf-8`，还可配置 `tags` 和 `description`。
+
+#### 服务器认证
 
 密码认证示例，请替换主机和用户名：
 
@@ -115,11 +142,38 @@ uv run --locked ssh-mcp-server --config .\config.json
 MY_SSH_PASSWORD=replace-with-your-ssh-password
 ```
 
-密码支持 `{"env":"MY_SSH_PASSWORD"}` 或 `{"value":"实际密码"}`，二选一；推荐使用 `env` 避免在 JSON 中保存明文。引用的环境变量必须存在且非空。
+服务器密码支持 `env` 引用或兼容旧配置的 `value` 字面值，二选一。请只使用环境引用，避免明文落入 JSON。引用的变量必须存在且非空。
 
 私钥认证时，将节点中的 `password` 换为 `"private_key": "./secrets/my_key"`；加密私钥还需配置 `"passphrase": {"env":"MY_KEY_PASSPHRASE"}`，并在 `.env` 中设置对应口令。相对私钥路径以**节点清单所在目录**为基准，私钥文件须存在且可读取。
 
-节点可选字段包括 `port`（默认 `22`）、`encoding`（默认 `utf-8`）、`os_type`（`linux` 或 `windows`）、`tags` 和 `description`。组内可用 `defaults` 设置公共节点字段，节点显式字段覆盖组内默认值。
+#### 交换机模板与信任
+
+配套的 [config.inventory.example.json](config.inventory.example.json) 用 `os_type` 表示命令风格，用 `template` 引用同类型、非空的白名单。两者都可以从组继承；节点只能换模板，不能追加规则。`example-vrp` 组展示了 H3C 仅覆盖 `template` 的用法。
+
+| 设备 | `os_type` | `template` | 模板 `cli_profile` | 样例唯一查询 |
+| --- | --- | --- | --- | --- |
+| Cisco IOS | `ios` | `ios-basic` | 默认 `ios` | `show version` |
+| 华为 / FutureMatrix / YunShan OS | `vrp` | `vrp-basic` | 默认 `vrp` | `display version` |
+| H3C Comware | `vrp` | `h3c-basic` | 显式 `comware` | `display version` |
+
+- 交换机登录必须用 `password: {"env":"变量名"}`，不用私钥或明文。仅 IOS 可另设 `enable_password`，同样只能引用环境，不借用登录密码。该字段可继承、覆盖或在节点用 `null` 取消继承。变量名见 [.env.example](.env.example)。
+- 查询必须同时通过全局 `filter` 和模板 `whitelist`。样例全局空黑名单**不限制服务器命令**，部署前按需收紧。模板不是正则：整行匹配，以完整小写 `show` 或 `display` 开头，词间单个 ASCII 空格，不允许串联、管道、重定向或控制字符。只在已识别的参数位支持 `*`，如 `show vlan id *`（1–4094）或 `show interfaces GigabitEthernet*`（数字编号后缀）；客户端传具体值。新增规则前需核实该设备上的查询语义和输出敏感性。
+- `ssh_profile` 和 `host_key_sha256` **只能逐节点设置**，不同于模板的 `cli_profile`。`standard` 为默认档；建议预先独立核实主机公钥指纹，格式为 `SHA256:` 加不带填充的 Base64 摘要。标准档不设指纹时沿用首次信任。已记录的 `known_hosts` 和指定指纹必须同时满足，冲突时在认证前停止，不覆盖信任记录。
+
+#### 旧交换机：只为指定节点选档
+
+优先使用 `standard`。只有确认设备能力、核实主机身份并接受旧协议风险后，才在清单的**节点**上同时填写 `ssh_profile` 和 `host_key_sha256`，不能放在组 `defaults`。三个旧设备样例的 `SHA256:` 后均为 43 个 `A`，仅演示格式，不是可信指纹。它们继承组的登录密码引用，不启用 IOS 提权。
+
+| `ssh_profile` | 适用范围 | 清单示例 |
+| --- | --- | --- |
+| `standard`（默认） | 沿用 AsyncSSH 默认策略 | `example-ios-node`、`example-vrp-node`、`example-h3c-node` |
+| `legacy-ctr` | 仅限 AES-CTR，不增加库默认范围外的算法 | 按需逐节点指定 |
+| `legacy-cbc` | IOS 或 VRP 风格；仅 AES-256/128-CBC，密钥交换和 MAC 仍用库默认值 | `example-ios-cbc`、`example-h3c-cbc`（另选 `h3c-basic`） |
+| `legacy-kex` | 仅 IOS，限 group1-sha1、AES-256-CBC 和 HMAC-SHA1 的组合 | `example-ios-kex` |
+
+这些设置不改变其他节点、服务器或系统默认值。CBC 和旧密钥交换存在风险，尤其是 group1；指纹核验不能消除协议风险。档位不适用或算法不匹配时可返回 `SSH_PROFILE_INCOMPATIBLE`，服务不会换档重试或回退 `exec`。四台旧设备的[真机结果和未测范围](docs/compatibility.md)仅适用于相应提交和只读路径，不能按型号外推。
+
+**撤销兼容档**：将该节点的 `ssh_profile` 改为 `standard` 或移除此字段，保留已核实的指纹及 `known_hosts`。若要停用节点，从清单移除它。确认整批热更新成功后再按需新建连接；无效候选会保留上一版，不能视为撤销成功。连接档、指纹、模板或有效凭据改变后旧 ID 退役，在途操作按原规则收尾。若设备不支持标准档，撤销后可能无法重连。模板定义和环境快照在启动时冻结，修改后须重启。
 
 ### 环境文件：.env
 

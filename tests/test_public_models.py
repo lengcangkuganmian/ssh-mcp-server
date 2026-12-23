@@ -106,11 +106,12 @@ def test_retired_runtime_surface_and_public_codes_are_absent():
     assert not set(schema['$defs']) & {'TransferInput', 'TransferData'}
 
 
-def test_M1_four_dtos_required_strict_and_no_connection_overrides():
-    from ssh_mcp_server.models import ConnectNodeInput, ExecuteCommandInput, CloseSessionInput
+def test_M1_five_dtos_required_strict_and_no_connection_overrides():
+    from ssh_mcp_server.models import ConnectNodeInput, ExecuteCommandInput, CloseSessionInput, SetSwitchPrivilegeInput
     for model, required in ((ConnectNodeInput, {'name'}),
                             (ExecuteCommandInput, {'session_id', 'command'}),
-                            (CloseSessionInput, {'session_id'})):
+                            (CloseSessionInput, {'session_id'}),
+                            (SetSwitchPrivilegeInput, {'session_id', 'enabled'})):
         schema = model.model_json_schema()
         assert set(schema['required']) == required and schema['additionalProperties'] is False
     for value in (0, 1, 'true', None):
@@ -120,3 +121,25 @@ def test_M1_four_dtos_required_strict_and_no_connection_overrides():
     for key in ('name', 'host', 'port', 'username', 'password'):
         with pytest.raises(ValidationError):
             ExecuteCommandInput.model_validate({'session_id': 'opaque', 'command': 'x', key: 'secret'})
+
+
+@pytest.mark.parametrize('value', [0, 1, 'true', 'false', None, [], {}])
+def test_privilege_input_requires_strict_bool(value):
+    from ssh_mcp_server.models import SetSwitchPrivilegeInput
+    with pytest.raises(ValidationError):
+        SetSwitchPrivilegeInput(session_id='opaque', enabled=value)
+
+
+@pytest.mark.parametrize('values', [
+    {'mode': 'config', 'changed': True, 'reason': None},
+    {'mode': 'user', 'changed': 1, 'reason': None},
+    {'mode': 'user', 'changed': True, 'reason': 'already_in_mode'},
+    {'mode': 'user', 'changed': False, 'reason': None},
+    {'mode': 'user', 'changed': False, 'reason': 'arbitrary'},
+    {'mode': 'user', 'changed': False, 'reason': 'not_configured', 'stdout': 'PRIVATE_INPUT'},
+])
+def test_privilege_result_rejects_inconsistent_or_extra_fields(values):
+    from ssh_mcp_server.models import SetSwitchPrivilegeData
+    with pytest.raises(ValidationError) as failure:
+        SetSwitchPrivilegeData.model_validate(values)
+    assert 'PRIVATE_INPUT' not in str(failure.value)

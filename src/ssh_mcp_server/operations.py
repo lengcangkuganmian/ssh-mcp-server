@@ -145,7 +145,7 @@ class OperationRunner:
                 try:
                     # CommandService owns its own deadline and bounded cleanup. Its
                     # worker is never the outer MCP request or this audit owner.
-                    if context.tool == "execute_command" and admission is not None and hasattr(admission, "request_stop"):
+                    if context.tool in {"execute_command", "set_switch_privilege"} and admission is not None and hasattr(admission, "request_stop"):
                         if activate is not None:
                             await activate(context, admission)
                         outcome = await invoke(context)

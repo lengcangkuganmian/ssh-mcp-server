@@ -5,7 +5,7 @@ from types import MappingProxyType
 from collections.abc import Mapping
 from ssh_mcp_server.errors import OperationError
 from ssh_mcp_server.models import (
-    ListNodesData, ListNodesInput, PublicNode, ResolvedNode,
+    ListNodesData, ListNodesInput, ListSwitchCommandData, PublicNode, ResolvedNode,
 )
 
 
@@ -43,3 +43,10 @@ class Catalog:
             return self._by_name[name]
         except KeyError:
             raise OperationError("NODE_NOT_FOUND") from None
+
+    def list_switch_command(self, name: str) -> ListSwitchCommandData:
+        """Project the effective template without applying execution policy."""
+        node = self.require_node(name)
+        if node.os_type not in {"ios", "vrp"} or node.template is None:
+            raise OperationError("SWITCH_UNSUPPORTED")
+        return ListSwitchCommandData(name=node.name, whitelist=node.template.whitelist)

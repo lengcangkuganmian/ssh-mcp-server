@@ -20,7 +20,7 @@ from conftest import FAKE_TOKEN
 from inventory_support import settle_manager
 from test_http_integration import EMPTY_LIST_GUIDANCE, protocol_headers
 
-TOOLS = ('list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege')
+TOOLS = ('list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege', 'list_switch_command')
 TARGETS = ('file', 'console', 'both-file', 'both-console')
 
 

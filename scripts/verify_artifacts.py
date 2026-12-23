@@ -20,7 +20,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_MODULES = {'sessions', 'commands', 'ssh', 'inventory', 'reload', 'inventory_watch', 'switch_cli'}
-CHECKS = ('cli_help', 'cli_version', 'installed_origin', 'five_tools', 'ssh_exec', 'switch_pty', 'switch_privilege', 'legacy_interop', 'audit', 'cleanup')
+CHECKS = ('cli_help', 'cli_version', 'installed_origin', 'six_tools', 'ssh_exec', 'switch_pty', 'switch_privilege', 'legacy_interop', 'audit', 'cleanup')
 HELPER = r'''import asyncio, hashlib, json, socket, sys, uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -34,7 +34,7 @@ from ssh_mcp_server import app
 from ssh_mcp_server.known_hosts import HostKeyStore, canonical_public_key
 from ssh_mcp_server.inventory_watch import _PENDING_WINDOWS
 
-TOOLS = ["list_nodes", "connect_node", "execute_command", "close_session", "set_switch_privilege"]
+TOOLS = ["list_nodes", "connect_node", "execute_command", "close_session", "set_switch_privilege", "list_switch_command"]
 LEGACY_SAMPLES = (
     ("ios-cbc", "ios", "ios", "legacy-cbc", "diffie-hellman-group14-sha1", "aes256-cbc"),
     ("comware-cbc", "vrp", "comware", "legacy-cbc", "diffie-hellman-group14-sha1", "aes128-cbc"),
@@ -63,23 +63,27 @@ def envelope(result, code=None):
     assert payload["ok"] is (code is None)
     return payload["data"]
 
-async def exercise_five_tools(client, expected_version):
+async def exercise_six_tools(client, expected_version):
     """Use two independent initialized SDK clients, carrying only the logical ID."""
     async with client() as session:
         init = await session.initialize()
         assert init.serverInfo.version == expected_version
         tools = (await session.list_tools()).tools
         assert [tool.name for tool in tools] == TOOLS
-        required = [[], ["name"], ["session_id", "command"], ["session_id"], ["session_id", "enabled"]]
-        properties = [{"name", "group", "tags"}, {"name"}, {"session_id", "command"}, {"session_id", "force"}, {"session_id", "enabled"}]
+        required = [[], ["name"], ["session_id", "command"], ["session_id"], ["session_id", "enabled"], ["name"]]
+        properties = [{"name", "group", "tags"}, {"name"}, {"session_id", "command"}, {"session_id", "force"}, {"session_id", "enabled"}, {"name"}]
         for tool, keys, fields in zip(tools, required, properties, strict=True):
             schema = tool.inputSchema
             assert schema["type"] == "object" and schema["additionalProperties"] is False
             assert schema.get("required", []) == keys and set(schema["properties"]) == fields
         assert tools[3].inputSchema["properties"]["force"] == {"type": "boolean", "default": False}
         assert tools[4].inputSchema["properties"]["enabled"] == {"type": "boolean"}
+        assert tools[5].inputSchema["properties"]["name"] == tools[1].inputSchema["properties"]["name"]
+        assert tools[5].annotations.readOnlyHint is True
+        assert tools[5].annotations.destructiveHint is False and tools[5].annotations.openWorldHint is False
         nodes = envelope(await session.call_tool("list_nodes", {"name": "smoke"}))["nodes"]
         assert nodes == [{"name": "smoke", "group": "smoke-group", "tags": [], "description": ""}]
+        assert envelope(await session.call_tool("list_switch_command", {"name": "smoke"}), "SWITCH_UNSUPPORTED") is None
         connected = envelope(await session.call_tool("connect_node", {"name": "smoke"}))
         session_id = connected["session_id"]
         assert type(session_id) is str and session_id and connected["idle_timeout_s"] == 1800
@@ -99,6 +103,8 @@ async def exercise_switch(client, expected_version, manager):
         assert (await session.initialize()).serverInfo.version == expected_version
         nodes = envelope(await session.call_tool("list_nodes", {"name": "switch-smoke"}))["nodes"]
         assert nodes == [{"name": "switch-smoke", "group": "switch-group", "tags": [], "description": "", "os_type": "ios"}]
+        assert envelope(await session.call_tool("list_switch_command", {"name": "switch-smoke"})) == {
+            "name": "switch-smoke", "whitelist": ["show version"]}
         connected = envelope(await session.call_tool("connect_node", {"name": "switch-smoke"}))
         sid = connected["session_id"]
         cli = manager._sessions[sid].physical.transport.switch_cli
@@ -255,7 +261,7 @@ async def standard_main():
                         assert get_id() is None
                         yield session
                         assert get_id() is None
-        session_id = await exercise_five_tools(client, expected)
+        session_id = await exercise_six_tools(client, expected)
         switch_id = await exercise_switch(client, expected, manager)
         assert switch_commands == ["terminal length 0", "show version", "enable", "show version", "disable", "exit"]
         assert credentials == ["TEST_ONLY_ENABLE_PASSWORD"] and len(switch_requests) == 1
@@ -333,7 +339,7 @@ async def standard_main():
     log.rename(moved)
     rows = [json.loads(line) for line in moved.read_text(encoding="utf-8").splitlines()]
     reference = hashlib.sha256(session_id.encode()).hexdigest()
-    for tool, count in zip(TOOLS, [2, 2, 6, 2, 3], strict=True):
+    for tool, count in zip(TOOLS, [2, 2, 6, 2, 3, 2], strict=True):
         selected = [r for r in rows if r.get("tool") == tool]
         assert [r["event"] for r in selected] == ["started", "finished"] * count
         for i in range(0, len(selected), 2):
@@ -358,7 +364,7 @@ async def standard_main():
     assert all(secret not in serialized for secret in [session_id, switch_id, "TEST_ONLY_PASSWORD", "TEST_ONLY_ENABLE_PASSWORD",
         "TEST_ONLY_SMOKE_TOKEN", "artifact-ok", "artifact-switch", "PRIVATE_LOGIN_BANNER", "Password:"])
     return {"package": str(package), "distribution": str(dist), "version": expected, "tools": TOOLS,
-        "installed_origin": True, "five_tools": True, "ssh_exec": True, "switch_pty": True, "switch_privilege": True,
+        "installed_origin": True, "six_tools": True, "ssh_exec": True, "switch_pty": True, "switch_privilege": True,
         "audit": True, "cleanup": True, "ssh_connections": len(accepted), "exec_count": len(observations),
         "pty_count": len(switch_requests), "privilege_changes": 2, "credential_submissions": len(credentials),
         "sessions": 0, "physicals": 0, "reservations": 0, "owned_tasks": 0}
@@ -916,12 +922,12 @@ def exact_evidence(actual, expected):
 
 def validate_summary(summary, venv, expected):
     assert set(summary) == {'package', 'distribution', 'version', 'tools', 'installed_origin',
-        'five_tools', 'ssh_exec', 'switch_pty', 'switch_privilege', 'audit', 'cleanup', 'ssh_connections', 'exec_count',
+        'six_tools', 'ssh_exec', 'switch_pty', 'switch_privilege', 'audit', 'cleanup', 'ssh_connections', 'exec_count',
         'pty_count', 'privilege_changes', 'credential_submissions',
         'sessions', 'physicals', 'reservations', 'owned_tasks', 'legacy_interop', 'legacy_samples'}
     assert all(summary.get(key) is True for key in CHECKS if not key.startswith('cli_'))
     assert summary['version'] == expected
-    assert summary['tools'] == ['list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege']
+    assert summary['tools'] == ['list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege', 'list_switch_command']
     for key in ('package', 'distribution'):
         path = Path(summary[key]).resolve()
         assert path.is_relative_to(venv.resolve()) and not path.is_relative_to(ROOT)

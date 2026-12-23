@@ -28,7 +28,7 @@ def test_HTTP_privilege_round_trip_is_per_ID_and_preserves_whitelist(
                 async with switch_sdk(runtime) as sdk:
                     tools = (await sdk.list_tools()).tools
                     assert [tool.name for tool in tools] == ["list_nodes", "connect_node", "execute_command",
-                                                            "close_session", "set_switch_privilege"]
+                                                            "close_session", "set_switch_privilege", "list_switch_command"]
                     schema = tools[4].inputSchema
                     assert schema["required"] == ["session_id", "enabled"]
                     assert schema["additionalProperties"] is False

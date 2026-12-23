@@ -26,7 +26,7 @@ from ssh_mcp_server.models import (
     CommandData, ConfigSnapshot, ExecuteCommandInput, ListNodesData, ListNodesInput,
     SecurityRecord, ToolResult, ConnectNodeInput, ConnectNodeData,
     CloseSessionInput, CloseSessionData, InvocationBinding, InventoryGeneration,
-    SetSwitchPrivilegeInput, SetSwitchPrivilegeData,
+    SetSwitchPrivilegeInput, SetSwitchPrivilegeData, ListSwitchCommandInput, ListSwitchCommandData,
 )
 from ssh_mcp_server.operations import OperationOutcome, OperationRunner
 
@@ -88,7 +88,7 @@ class McpAdapter:
                 "name、group 精确匹配且区分大小写；多个筛选条件按 AND 组合，tags 中所有标签均须匹配（ALL），"
                 "空 tags 数组不限制标签。all 和 * 在 name/group 中均为普通字面值，不是通配符；无匹配时返回空列表。"
                 "不接受 item/host 参数，不做参数归一化。客户端应先调用 list_nodes 获取节点 name，"
-                "再 connect_node 获得 session_id，使用 ID 执行和关闭；"
+                "交换机可在连接前用 list_switch_command 只读查看模板白名单；再 connect_node 获得 session_id，使用 ID 执行和关闭；"
                 "本工具不验证 SSH 连通性，也不返回连接信息或凭据。"
             ),
             inputSchema=_tool_schema(),
@@ -100,7 +100,8 @@ class McpAdapter:
         self.command_tool = types.Tool(
             name="execute_command", description=("使用显式 session_id 执行命令；服务器使用独立无 PTY exec。"
                 "IOS/VRP 使用持续终端，仅接受全局策略和模板同时允许的单条只读查询；"
-                "交换机仅返回查询正文，exit_code 为 null，失步后需显式重新连接。"),
+                "交换机仅返回查询正文，exit_code 为 null，失步后需显式重新连接。"
+                "连接前可用 list_switch_command 查看模板白名单，执行仍受全局过滤约束。"),
             inputSchema={"type": "object", "additionalProperties": False,
                          "required": ["session_id", "command"], "properties": {
                              "session_id": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -137,6 +138,18 @@ class McpAdapter:
                              "session_id": {"type": "string", "minLength": 1, "maxLength": 128},
                              "enabled": {"type": "boolean"}}},
             outputSchema=ToolResult[SetSwitchPrivilegeData].model_json_schema())
+        self.switch_command_tool = types.Tool(
+            name="list_switch_command", description=(
+                "只读查看交换机当前有效模板的命令白名单，供连接前使用；不建立 SSH、不需要会话。"
+                "仅接受取自 list_nodes 的全局唯一精确节点名 name，区分大小写；不能用 host/group/session_id 替代。"
+                "按配置顺序返回原样字符串（包括 *），不展开，不与全局 filter 重算；"
+                "查询结果不代表绕过全局过滤，执行仍须全局策略与模板同时允许。"),
+            inputSchema={"type": "object", "additionalProperties": False,
+                         "required": ["name"], "properties": self.connect_tool.inputSchema["properties"]},
+            outputSchema=ToolResult[ListSwitchCommandData].model_json_schema(),
+            annotations=types.ToolAnnotations(
+                readOnlyHint=True, destructiveHint=False, openWorldHint=False,
+            ))
         self.server.request_handlers[types.ListToolsRequest] = self._list_tools
         self.server.request_handlers[types.CallToolRequest] = self._call_tool
         for kind, handler in tuple(self.server.request_handlers.items()):
@@ -180,7 +193,8 @@ class McpAdapter:
 
     async def _list_tools(self, request: types.ListToolsRequest) -> types.ServerResult:
         return types.ServerResult(types.ListToolsResult(tools=[
-            self.tool, self.connect_tool, self.command_tool, self.close_tool, self.privilege_tool]))
+            self.tool, self.connect_tool, self.command_tool, self.close_tool, self.privilege_tool,
+            self.switch_command_tool]))
 
     async def _call_tool(self, request: types.CallToolRequest) -> types.ServerResult:
         """Every tools/call business and serialization failure stays in its envelope."""
@@ -210,14 +224,14 @@ class McpAdapter:
     async def _dispatch_tool(self, request):
         params, safe_inputs = request.params, {}
         name, args = params.name, request.params.arguments or {}
-        known = {"list_nodes", "connect_node", "execute_command", "close_session", "set_switch_privilege"}
+        known = {"list_nodes", "connect_node", "execute_command", "close_session", "set_switch_privilege", "list_switch_command"}
         tool_name = name if name in known else "unknown"
         models = {"list_nodes": ListNodesInput, "connect_node": ConnectNodeInput,
                   "execute_command": ExecuteCommandInput, "close_session": CloseSessionInput,
-                  "set_switch_privilege": SetSwitchPrivilegeInput}
+                  "set_switch_privilege": SetSwitchPrivilegeInput, "list_switch_command": ListSwitchCommandInput}
         data_models = {"list_nodes": ListNodesData, "connect_node": ConnectNodeData,
                        "execute_command": CommandData, "close_session": CloseSessionData,
-                       "set_switch_privilege": SetSwitchPrivilegeData}
+                       "set_switch_privilege": SetSwitchPrivilegeData, "list_switch_command": ListSwitchCommandData}
         parsed = admission = None
         sessions = self.runner.sessions
 
@@ -249,7 +263,7 @@ class McpAdapter:
                 return (self.runner.registry.current if self.runner.registry is not None else
                         sessions.generation() if sessions is not None else
                         InventoryGeneration(1, self.catalog, {}, ()))
-            if name == "list_nodes":
+            if name in {"list_nodes", "list_switch_command"}:
                 if sessions is not None:
                     async with sessions.state_lock:
                         context.binding = InvocationBinding(generation(), None, None)
@@ -278,6 +292,11 @@ class McpAdapter:
                 if not isinstance(result, ListNodesData):
                     raise TypeError
                 return OperationOutcome(data=result)
+            if name == "list_switch_command":
+                result = context.binding.generation.catalog.list_switch_command(parsed.name)
+                if not isinstance(result, ListSwitchCommandData):
+                    raise TypeError
+                return OperationOutcome(data=result)
             if name == "connect_node":
                 return OperationOutcome(data=await sessions.activate_connect(admission))
             if name == "close_session":
@@ -301,7 +320,8 @@ class McpAdapter:
                    "close_session": self.snapshot.limits.shutdown_grace_s}.get(name)
         envelope = await self.runner.run(tool_name, {
             "list_nodes": "list", "connect_node": "connect", "execute_command": "execute",
-            "close_session": "close", "set_switch_privilege": "privilege"}.get(name, "unknown"), safe_inputs, invoke,
+            "close_session": "close", "set_switch_privilege": "privilege",
+            "list_switch_command": "list"}.get(name, "unknown"), safe_inputs, invoke,
             timeout_s=timeout, prepare=prepare, finalize=finalize)
         return envelope, ToolResult[data_models.get(name, ListNodesData)]
 

@@ -512,7 +512,8 @@ def test_C5_http_started_sink_failure_has_zero_remote_effects(
                         args = {'list_nodes': {}, 'connect_node': {'name': 'node'},
                             'execute_command': {'session_id': sid, 'command': 'never'},
                             'close_session': {'session_id': sid, 'force': case == 'busy-force'},
-                            'set_switch_privilege': {'session_id': sid, 'enabled': True}}[tool]
+                            'set_switch_privilege': {'session_id': sid, 'enabled': True},
+                            'list_switch_command': {'name': 'node'}}[tool]
                         fault.arm(tool, 'started')
                         result = await raw_call(client, live.url, tool, args, 'AUDIT_UNAVAILABLE')
                         assert result['data'] is None and not result['audit_warning']

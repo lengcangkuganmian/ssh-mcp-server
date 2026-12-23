@@ -45,7 +45,7 @@ def test_official_HTTP_5002_switch_readonly_round_trip(ssh_service, http_service
                 async with switch_sdk(runtime) as sdk:
                     tools = (await sdk.list_tools()).tools
                     assert [tool.name for tool in tools] == [
-                        "list_nodes", "connect_node", "execute_command", "close_session", "set_switch_privilege"]
+                        "list_nodes", "connect_node", "execute_command", "close_session", "set_switch_privilege", "list_switch_command"]
                     assert tools[2].inputSchema["required"] == ["session_id", "command"]
                     found = await call(sdk, "list_nodes")
                     assert found["ok"] and found["data"]["nodes"][0]["os_type"] == os_type

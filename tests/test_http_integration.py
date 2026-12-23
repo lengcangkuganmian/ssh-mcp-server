@@ -68,7 +68,7 @@ def test_official_sdk_real_http_auth_origin_and_lifecycle(http_service, origin, 
                         assert initialized.serverInfo.version == "0.1.0"
                         assert session_id() is None
                         tools = await session.list_tools()
-                        assert [tool.name for tool in tools.tools] == ["list_nodes", "connect_node", "execute_command", "close_session", "set_switch_privilege"]
+                        assert [tool.name for tool in tools.tools] == ["list_nodes", "connect_node", "execute_command", "close_session", "set_switch_privilege", "list_switch_command"]
                         schema = tools.tools[0].inputSchema
                         assert set(schema["properties"]) == {"name", "group", "tags"}
                         assert schema["additionalProperties"] is False
@@ -90,7 +90,7 @@ def test_official_sdk_real_http_auth_origin_and_lifecycle(http_service, origin, 
                     async with ClientSession(read, write) as session:
                         await session.initialize()
                         assert get_id() is None
-                        assert [t.name for t in (await session.list_tools()).tools] == ['list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege']
+                        assert [t.name for t in (await session.list_tools()).tools] == ['list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege', 'list_switch_command']
                         await session.send_ping()
             assert len(requests) == len(responses) and set(requests) == {'POST'}
             path = runtime.snapshot.logging.path
@@ -579,7 +579,7 @@ def test_list_nodes_discovery_schema_and_filter_matrix(http_service, discovery_i
 
     async def scenario():
         async with discovery_session(http_service, config) as (session, tools, calls, _):
-            assert [tool.name for tool in tools] == ["list_nodes", "connect_node", "execute_command", "close_session", "set_switch_privilege"]
+            assert [tool.name for tool in tools] == ["list_nodes", "connect_node", "execute_command", "close_session", "set_switch_privilege", "list_switch_command"]
             tool = tools[0]
             assert tool.description.startswith(
                 "不知道节点名或组名时，第一步仅调用 list_nodes({})（或无参数）")

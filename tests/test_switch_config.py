@@ -107,3 +107,36 @@ def test_catalog_public_projection_exposes_switch_os_without_secrets(load, envir
     assert all(set(row) == {"name", "group", "tags", "description", "os_type"} for row in rows.values())
     assert all("TEST_ONLY_SWITCH_SECRET" not in repr(row) for row in rows.values())
     assert all("ios-basic" not in repr(row) and "vrp-basic" not in repr(row) for row in rows.values())
+
+
+@pytest.mark.parametrize("os_type,name,profile,prefix", [
+    ("ios", "ios-basic", "ios", "show"),
+    ("vrp", "vrp-basic", "vrp", "display"),
+    ("vrp", "h3c", "comware", "display"),
+])
+def test_switch_config_loads_generic_wildcards(load, environment, os_type, name, profile, prefix):
+    environment["TEST_ONLY_SWITCH_PASSWORD"] = "TEST_ONLY_SWITCH_SECRET"
+    document = switch_document(os_type=os_type, template=name)
+    rules = [f"{prefix} *", f"{prefix} interface *", f"{prefix} arbitrary* * detail**",
+             f"{prefix} interface Eth*-Trunk*", f"{prefix} vlan.*"]
+    if os_type == "vrp":
+        rules += [f"display {word} *"
+                  for word in ("vlan", "ip", "arp", "mac-address", "stp", "eth-trunk")]
+    document["switch_templates"][name]["whitelist"] = rules
+    switch = load(document, environment).nodes[0].template
+    assert switch.os_type == os_type and switch.cli_profile == profile
+    assert switch.whitelist == tuple(rules)
+
+
+@pytest.mark.parametrize("rule", [
+    "sho* version", "SHOW *", "display *", "show", "show *; reboot", "show * | include x",
+    "show * > file", "show [a-z]*", "show *\nversion", "show  *", "show Version",
+])
+def test_switch_config_rejects_invalid_wildcards_at_rule_location(load, environment, rule):
+    environment["TEST_ONLY_SWITCH_PASSWORD"] = "TEST_ONLY_SWITCH_SECRET"
+    document = switch_document()
+    document["switch_templates"]["ios-basic"]["whitelist"] = ["show version", rule]
+    with pytest.raises(StartupError, match="CONFIG_SCHEMA_INVALID") as error:
+        load(document, environment)
+    assert error.value.location == ("switch_templates", "<unknown>", "whitelist", 1)
+    assert rule not in str(error.value)

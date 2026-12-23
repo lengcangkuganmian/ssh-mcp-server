@@ -49,21 +49,13 @@ def _valid_query_tokens(parts: list[str]) -> bool:
 
 
 def validate_switch_rule(os_type: str, rule: str) -> None:
-    """Validate one literal switch query or one documented numeric pattern."""
+    """Validate a literal query or a safe, case-sensitive wildcard rule."""
     if type(os_type) is not str or os_type not in _SWITCH_PREFIX:
         raise _invalid_switch_rule()
     parts = _tokens(rule)
     if parts is None or len(parts) < 2 or parts[0] != _SWITCH_PREFIX[os_type]:
         raise _invalid_switch_rule()
-    prefix = parts[0]
-    if "*" in rule:
-        if rule not in (
-            f"{prefix} vlan id *",
-            f"{prefix} interfaces GigabitEthernet*",
-        ):
-            raise _invalid_switch_rule()
-        return
-    if not _valid_query_tokens(parts):
+    if "*" not in rule and not _valid_query_tokens(parts):
         raise _invalid_switch_rule()
 
 
@@ -73,7 +65,25 @@ def _valid_switch_command(os_type: str, command: object) -> bool:
     parts = _tokens(command)
     if parts is None or len(parts) < 2 or parts[0] != _SWITCH_PREFIX[os_type]:
         return False
-    return "*" not in command and _valid_query_tokens(parts)
+    return "*" not in command
+
+
+def _matches_token(token: str, pattern: str) -> bool:
+    """Match literal chunks in order, without regex or wildcard backtracking."""
+    if "*" not in pattern:
+        return token == pattern
+    head, *middle, tail = pattern.split("*")
+    if not token.startswith(head) or not token.endswith(tail):
+        return False
+    start, end = len(head), len(token) - len(tail)
+    if start > end:
+        return False
+    for chunk in middle:
+        position = token.find(chunk, start, end)
+        if position < 0:
+            return False
+        start = position + len(chunk)
+    return True
 
 
 def _matches_switch_rule(os_type: str, command: str, rule: str) -> bool:
@@ -90,13 +100,23 @@ def _matches_switch_rule(os_type: str, command: str, rule: str) -> bool:
             return False
         return 1 <= vlan <= 4094 and command_parts[3].isascii() and command_parts[3].isdigit()
     if rule == f"{prefix} interfaces GigabitEthernet*":
-        if len(command_parts) != 3 or command_parts[:2] != [prefix, "interfaces"]:
+        if (len(command_parts) != 3 or command_parts[:2] != [prefix, "interfaces"]
+                or not command_parts[2].startswith("GigabitEthernet")):
             return False
         suffix = command_parts[2][len("GigabitEthernet"):]
         if not _INTERFACE_SUFFIX.fullmatch(suffix):
             return False
         return all(int(part) <= 9999 for part in suffix.split("/"))
-    return False
+    rule_parts = rule.split(" ")
+    if rule_parts[-1] == "*":
+        # Only a final standalone star may consume zero or more whole tokens.
+        rule_parts = rule_parts[:-1]
+        if len(command_parts) < len(rule_parts):
+            return False
+    elif len(command_parts) != len(rule_parts):
+        return False
+    return all(_matches_token(token, pattern)
+               for token, pattern in zip(command_parts, rule_parts))
 
 
 @dataclass(frozen=True, slots=True)

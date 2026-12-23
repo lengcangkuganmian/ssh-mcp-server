@@ -404,10 +404,25 @@ def test_example_schema_and_temporary_replacements(
                     environment[source["env"]] = "TEST_ONLY_REPLACEMENT"
     write_config(inventory, "config.inventory.json")
     nodes = load_config(write_config(data), environment).nodes
-    assert len(nodes) == 6
+    assert len(nodes) == 9
     assert nodes[3].enable_password == 'TEST_ONLY_REPLACEMENT'
-    assert [node.template.name for node in nodes[3:]] == ['ios-basic', 'vrp-basic', 'h3c-basic']
-    assert [node.template.cli_profile for node in nodes[3:]] == ['ios', 'vrp', 'comware']
+    assert [node.template.name for node in nodes[3:]] == [
+        'ios-basic', 'ios-basic', 'ios-basic', 'vrp-basic', 'h3c-basic', 'h3c-basic']
+    assert [node.template.cli_profile for node in nodes[3:]] == ['ios', 'ios', 'ios', 'vrp', 'comware', 'comware']
+    by_name = {node.name: node for node in nodes}
+    for name, profile, group, query in (
+            ('example-ios-cbc', 'legacy-cbc', 'example-ios', 'show version'),
+            ('example-ios-kex', 'legacy-kex', 'example-ios', 'show version'),
+            ('example-h3c-cbc', 'legacy-cbc', 'example-vrp', 'display version')):
+        node = by_name[name]
+        assert node.ssh_profile == profile and node.host_key_sha256 == 'SHA256:' + 'A' * 43
+        assert node.host == name.removeprefix('example-') + '.example.invalid'
+        assert node.group == group and node.username == 'EXAMPLE_USER'
+        assert node.password == 'TEST_ONLY_REPLACEMENT' and node.enable_password is None
+        assert node.template.whitelist == (query,)
+    assert all(by_name[name].ssh_profile == 'standard' for name in (
+        'example-key-node', 'example-password-node', 'example-windows-node',
+        'example-ios-node', 'example-vrp-node', 'example-h3c-node'))
     env_copy = tmp_path / ".env"
     env_copy.write_bytes((ROOT / ".env.example").read_bytes())
     merged = load_environment(env_copy, explicit=True, environ={})

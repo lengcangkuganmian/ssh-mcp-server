@@ -101,9 +101,10 @@ def test_incompatible_switch_advertisement_is_sanitized_without_auth_or_retry(ss
 
 
 @pytest.mark.parametrize("os_type,cli_profile,profile,pinned", [
-    ("ios", "ios", "legacy-ctr", False), ("ios", "ios", "legacy-cbc", False),
-    ("ios", "ios", "legacy-kex", False), ("vrp", "vrp", "legacy-kex", True),
-    ("vrp", "comware", "legacy-kex", True),
+    ("ios", "ios", "unknown", False),
+    ("vrp", "vrp", "legacy-kex", False), ("vrp", "vrp", "legacy-kex", True),
+    ("vrp", "comware", "legacy-kex", False), ("vrp", "comware", "legacy-kex", True),
+    ("vrp", "comware", "unknown", True),
 ])
 def test_factory_itself_rejects_incompatible_profile_before_network(load, monkeypatch, os_type, cli_profile, profile, pinned):
     async def scenario():
@@ -155,8 +156,7 @@ def test_connection_profiles_preserve_other_asyncssh_arguments(load, monkeypatch
         if switch:
             document["switch_templates"] = {"basic": {"os_type": os_type, "whitelist": [query]}}
             document["groups"][0]["nodes"][0]["template"] = "basic"
-            document["groups"][0]["nodes"][0].update(
-                ssh_profile=profile, host_key_sha256="SHA256:" + "A" * 43)
+            document["groups"][0]["nodes"][0]["ssh_profile"] = profile
         snapshot = load(document, env={"SSH_MCP_BEARER_TOKEN": "TEST_TOKEN", "TEST_PASSWORD": "TEST_PASSWORD"})
         seen = []
 

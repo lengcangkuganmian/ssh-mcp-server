@@ -398,12 +398,16 @@ def test_example_schema_and_temporary_replacements(
         for entry in [group.get("defaults", {}), *group["nodes"]]:
             if entry.get("private_key"):
                 entry["private_key"] = str(keys[0])
-            for field in ("password", "passphrase"):
+            for field in ("password", "passphrase", "enable_password"):
                 source = entry.get(field)
                 if source and "env" in source:
                     environment[source["env"]] = "TEST_ONLY_REPLACEMENT"
     write_config(inventory, "config.inventory.json")
-    assert load_config(write_config(data), environment).nodes
+    nodes = load_config(write_config(data), environment).nodes
+    assert len(nodes) == 6
+    assert nodes[3].enable_password == 'TEST_ONLY_REPLACEMENT'
+    assert [node.template.name for node in nodes[3:]] == ['ios-basic', 'vrp-basic', 'h3c-basic']
+    assert [node.template.cli_profile for node in nodes[3:]] == ['ios', 'vrp', 'comware']
     env_copy = tmp_path / ".env"
     env_copy.write_bytes((ROOT / ".env.example").read_bytes())
     merged = load_environment(env_copy, explicit=True, environ={})

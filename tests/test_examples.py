@@ -46,7 +46,7 @@ def test_example_config_inheritance(tmp_path, keys):
     raw_service.pop('limits')
     config.write_text(json.dumps(raw_service), encoding='utf-8')
     assert asdict(prepare(config, env, env_file_explicit=True, environ={}).limits) == limits
-    key, password, windows, ios, vrp, h3c = snapshot.nodes
+    key, password, windows, ios, ios_cbc, ios_kex, vrp, h3c, h3c_cbc = snapshot.nodes
     assert key.tags == ("example", "linux") and key.private_key is not None
     assert password.tags == () and password.private_key is None and password.passphrase is None
     assert password.password == "TEST_PASSWORD"
@@ -73,6 +73,20 @@ def test_example_config_inheritance(tmp_path, keys):
     assert vrp.group == h3c.group == 'example-vrp' and vrp.enable_password is h3c.enable_password is None
     assert raw['groups'][3]['defaults']['template'] == 'vrp-basic'
     assert raw['groups'][3]['nodes'][1]['template'] == 'h3c-basic'
+    for node, source, base, ssh_profile, host in (
+            (ios_cbc, raw['groups'][2]['nodes'][1], ios, 'legacy-cbc', 'ios-cbc.example.invalid'),
+            (ios_kex, raw['groups'][2]['nodes'][2], ios, 'legacy-kex', 'ios-kex.example.invalid'),
+            (h3c_cbc, raw['groups'][3]['nodes'][2], h3c, 'legacy-cbc', 'h3c-cbc.example.invalid')):
+        assert node.name == source['name'] == 'example-' + host.removesuffix('.example.invalid')
+        assert node.host == host and node.group == base.group
+        assert node.username == base.username == 'EXAMPLE_USER' and node.password == base.password
+        assert node.template == base.template and node.os_type == base.os_type
+        assert node.ssh_profile == source['ssh_profile'] == ssh_profile
+        assert node.host_key_sha256 == source['host_key_sha256'] == 'SHA256:' + 'A' * 43
+        assert node.enable_password is node.private_key is node.passphrase is None
+        assert not {'username', 'password', 'enable_password'} & source.keys()
+        assert 'ssh_profile' not in next(group['defaults'] for group in raw['groups'] if group['name'] == node.group)
+    assert all(node.ssh_profile == 'standard' for node in (key, password, windows, ios, vrp, h3c))
     assert set(raw_service['switch_templates']) == {'ios-basic', 'vrp-basic', 'h3c-basic'}
     assert set(fake_environment.values()) <= set(snapshot.known_secrets)
     assert all(line.split("=", 1)[1].startswith("REPLACE_ME_") for line in

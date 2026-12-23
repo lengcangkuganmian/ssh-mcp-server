@@ -1,4 +1,4 @@
-"""Node-scoped SSH policy and actual loopback negotiation, without weak crypto."""
+"""Node-scoped SSH policy and actual loopback negotiation."""
 
 import asyncio
 from dataclasses import replace
@@ -100,18 +100,24 @@ def test_incompatible_switch_advertisement_is_sanitized_without_auth_or_retry(ss
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("profile", ["legacy-ctr", "legacy-cbc", "legacy-kex"])
-def test_factory_itself_rejects_incompatible_profile_before_network(load, monkeypatch, profile):
+@pytest.mark.parametrize("os_type,cli_profile,profile,pinned", [
+    ("ios", "ios", "legacy-ctr", False), ("ios", "ios", "legacy-cbc", False),
+    ("ios", "ios", "legacy-kex", False), ("vrp", "vrp", "legacy-kex", True),
+    ("vrp", "comware", "legacy-kex", True),
+])
+def test_factory_itself_rejects_incompatible_profile_before_network(load, monkeypatch, os_type, cli_profile, profile, pinned):
     async def scenario():
         from switch_support import SwitchSimulator
         sim = SwitchSimulator()
         document = {
-            "switch_templates": {"basic": {"os_type": "ios", "whitelist": ["show version"]}},
+            "switch_templates": {"basic": {"os_type": os_type, "cli_profile": cli_profile,
+                "whitelist": ["show version" if os_type == "ios" else "display version"]}},
             "groups": [{"name": "lab", "nodes": [{"name": "edge", "host": "127.0.0.1",
                 "username": "TEST_USER", "password": {"env": "TEST_SWITCH_PASSWORD"},
-                "os_type": "ios", "template": "basic"}]}]}
+                "os_type": os_type, "template": "basic"}]}]}
         snapshot = load(document, env=sim.environment)
-        node = replace(snapshot.nodes[0], ssh_profile=profile)
+        node = replace(snapshot.nodes[0], ssh_profile=profile,
+                       host_key_sha256="TEST_ONLY_PIN" if pinned else None)
         calls = []
 
         async def forbidden(*args, **kwargs):
@@ -131,8 +137,14 @@ def test_factory_itself_rejects_incompatible_profile_before_network(load, monkey
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("os_type", [None, "linux", "windows", "ios", "vrp"])
-def test_standard_connection_preserves_original_asyncssh_arguments(load, monkeypatch, os_type):
+@pytest.mark.parametrize("os_type,profile", [
+    (None, "standard"), ("linux", "standard"), ("windows", "standard"),
+    ("ios", "standard"), ("vrp", "standard"),
+    ("ios", "legacy-ctr"), ("vrp", "legacy-ctr"),
+    ("ios", "legacy-cbc"), ("vrp", "legacy-cbc"),
+    ("ios", "legacy-kex"),
+])
+def test_connection_profiles_preserve_other_asyncssh_arguments(load, monkeypatch, os_type, profile):
     async def scenario():
         switch = os_type in {"ios", "vrp"}
         query = "show version" if os_type == "ios" else "display version"
@@ -143,6 +155,8 @@ def test_standard_connection_preserves_original_asyncssh_arguments(load, monkeyp
         if switch:
             document["switch_templates"] = {"basic": {"os_type": os_type, "whitelist": [query]}}
             document["groups"][0]["nodes"][0]["template"] = "basic"
+            document["groups"][0]["nodes"][0].update(
+                ssh_profile=profile, host_key_sha256="SHA256:" + "A" * 43)
         snapshot = load(document, env={"SSH_MCP_BEARER_TOKEN": "TEST_TOKEN", "TEST_PASSWORD": "TEST_PASSWORD"})
         seen = []
 
@@ -160,6 +174,14 @@ def test_standard_connection_preserves_original_asyncssh_arguments(load, monkeyp
         assert callable(kwargs.pop("client_factory"))
         assert 0 < kwargs.pop("connect_timeout") <= snapshot.limits.connect_timeout_s
         assert 0 < kwargs.pop("login_timeout") <= snapshot.limits.connect_timeout_s
+        if profile == "legacy-kex":
+            assert kwargs.pop("kex_algs") == ("diffie-hellman-group1-sha1",)
+            assert kwargs.pop("encryption_algs") == ("aes256-cbc",)
+            assert kwargs.pop("mac_algs") == ("hmac-sha1",)
+        elif profile != "standard":
+            assert kwargs.pop("encryption_algs") == (
+                ("aes256-cbc", "aes128-cbc") if profile == "legacy-cbc"
+                else ("aes256-ctr", "aes192-ctr", "aes128-ctr"))
         assert kwargs == dict(username="TEST_USER", config=None, known_hosts=((), (), ()),
             client_keys=None, client_certs=[], password="TEST_PASSWORD", public_key_auth=False,
             password_auth=True, preferred_auth=["password"], kbdint_auth=False,

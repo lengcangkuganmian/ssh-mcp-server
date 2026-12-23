@@ -50,6 +50,18 @@
           "name": "example-ios-node",
           "host": "ios.example.invalid",
           "enable_password": {"env": "EXAMPLE_IOS_ENABLE_PASSWORD"}
+        },
+        {
+          "name": "example-ios-cbc",
+          "host": "ios-cbc.example.invalid",
+          "ssh_profile": "legacy-cbc",
+          "host_key_sha256": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "name": "example-ios-kex",
+          "host": "ios-kex.example.invalid",
+          "ssh_profile": "legacy-kex",
+          "host_key_sha256": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         }
       ]
     },
@@ -63,7 +75,14 @@
       },
       "nodes": [
         {"name": "example-vrp-node", "host": "vrp.example.invalid"},
-        {"name": "example-h3c-node", "host": "h3c.example.invalid", "template": "h3c-basic"}
+        {"name": "example-h3c-node", "host": "h3c.example.invalid", "template": "h3c-basic"},
+        {
+          "name": "example-h3c-cbc",
+          "host": "h3c-cbc.example.invalid",
+          "template": "h3c-basic",
+          "ssh_profile": "legacy-cbc",
+          "host_key_sha256": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
       ]
     }
   ]

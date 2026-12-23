@@ -15,7 +15,7 @@ class SwitchSimulator:
 
     def __init__(self, os_type="ios", *, privileged=False, init_error=False,
                  query_fault=None, fragment_size=3, enable_configured=False, privilege_fault=None,
-                 cli_profile=None, init_body=None, version=None):
+                 cli_profile=None, init_body=None, version=None, enable_challenge=None):
         self.os_type = os_type
         self.cli_profile = cli_profile or os_type
         self.init_body = (COMWARE_PAGING_SUCCESS if self.cli_profile == "comware" else "") if init_body is None else init_body
@@ -35,6 +35,7 @@ class SwitchSimulator:
         self.privilege_gate = None
         self.privilege_entered = asyncio.Event()
         self.privilege_fault = privilege_fault
+        self.enable_challenge = enable_challenge
         self.enable_configured = enable_configured
         self.enable_password = secrets.token_urlsafe(24)
         self.credentials = []
@@ -104,8 +105,11 @@ class SwitchSimulator:
                 self.exited.set()
                 proc.exit(0)
                 return
-            await self.write(proc, ("wrong-echo" if command in {"enable", "disable"}
-                                   and self.privilege_fault == "bad_echo" else command) + "\r\n")
+            echo = ("wrong-echo" if command in {"enable", "disable"}
+                    and self.privilege_fault == "bad_echo" else command) + "\r\n"
+            challenge = self.enable_challenge if command == "enable" and self.privilege_fault != "direct" else None
+            if challenge is None:
+                await self.write(proc, echo)
             if command == self.initialize:
                 self.init_entered.set()
                 if self.init_gate is not None:
@@ -123,7 +127,8 @@ class SwitchSimulator:
                     return
                 if command == "enable" and self.privilege_fault != "direct":
                     awaiting_password = True
-                    await self.write(proc, "Password:" if self.privilege_fault != "unexpected_password"
+                    await self.write(proc, echo + challenge if challenge is not None else
+                                     "Password:" if self.privilege_fault != "unexpected_password"
                                      else "Enable password:")
                     continue
                 if command == "disable" and self.privilege_fault == "disable_password":

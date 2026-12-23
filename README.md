@@ -1,10 +1,19 @@
 # ssh-mcp-server
 
-通过 Streamable HTTP 提供五个 MCP 工具。服务器使用独立 SSH `exec`；已登记的 IOS、VRP 风格交换机使用持续终端，只接受模板允许的查询。需要 Python >= 3.14 和 `uv`。设备和连接档的实测范围见[兼容性记录](docs/compatibility.md)。
+基于 Streamable HTTP 的 SSH MCP 服务，提供 **6 个 MCP 工具**，用于向 AI 客户端安全暴露受控的 SSH 操作能力：
 
-## 启动
+- **服务器（Linux / Windows）**：每次命令在独立无 PTY 的 SSH `exec` 通道执行，支持连接复用与命令过滤。
+- **交换机（Cisco IOS / 华为 VRP / H3C Comware）**：使用持续 PTY 终端，仅允许执行模板白名单内的只读查询，可选支持 Cisco IOS 视图升降权。
 
-在 PowerShell 中进入仓库目录，安装依赖并复制配置：
+运行环境要求：**Python >= 3.14**、**`uv`**。
+
+---
+
+## 1. 用法
+
+### 1.1 安装与启动
+
+在项目目录中安装依赖并复制示例配置：
 
 ```powershell
 uv sync --locked --python 3.14
@@ -13,15 +22,10 @@ Copy-Item .\config.example.json .\config.json
 Copy-Item .\config.inventory.example.json .\config.inventory.json
 ```
 
-编辑 `.env`，设置自己的服务 Token：
+复制示例后，启动前需完成两步准备：
 
-```dotenv
-SSH_MCP_BEARER_TOKEN=replace-with-your-own-random-token
-```
-
-Token 应为非空字符串，只包含 ASCII 字母、数字、`.`、`_`、`~`、`+`、`/`、`-`，末尾可带 `=`，不能包含空白。Token 必须通过环境变量或 `.env` 提供，不放入 JSON。
-
-**复制样例后不能直接启动**：删除不用的示例组和节点，替换保留节点的地址、用户名、所有引用的环境占位值和示例私钥 `./secrets/EXAMPLE_KEY`（包括组内 `defaults`）。交换机无需预填主机指纹。如只读查询不需要 IOS 提权，删除节点的 `enable_password` 引用，不要留空值。也可以先将 `config.inventory.json` 替换为空清单：
+1. **配置服务 Token**：编辑 `.env`，将 `SSH_MCP_BEARER_TOKEN` 改为自定义随机字符串（ASCII 字母、数字及 `._~+/-`，末尾可带 `=`，不能含空白）。
+2. **准备节点清单**：示例清单中的主机地址、用户名、私钥路径（`./secrets/EXAMPLE_KEY`）及环境变量均为占位值，**不能直接启动**。请按需修改为真实节点，或先将 `config.inventory.json` 置为空清单以验证启动：
 
 ```json
 {"groups": []}
@@ -33,22 +37,48 @@ Token 应为非空字符串，只包含 ASCII 字母、数字、`.`、`_`、`~`�
 uv run --locked ssh-mcp-server --config .\config.json
 ```
 
-在 MCP 客户端中选择 Streamable HTTP，配置地址 `http://127.0.0.1:8765/mcp`（样例端口；本仓库开发验证时将 `http.port` 和客户端地址同步改为 `5002`），并在每次请求中携带请求头 `Authorization: Bearer <服务Token>`。不要把服务 Token、SSH 密码或提权口令放进工具参数。
+常用命令行参数：
 
-## AI 工具调用流程
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--config PATH` | `./config.json` | 指定服务配置文件路径（相对当前工作目录解析） |
+| `--env-file PATH` | `./.env` | 指定环境变量文件；未显式传入且 `./.env` 不存在时，仅读取系统环境变量 |
+| `--version` | — | 查看版本号 |
+| `--help` | — | 查看命令行帮助 |
 
-更新服务后，客户端需重新获取工具定义（`tools/list`；必要时刷新或重连），避免沿用缓存说明。
+### 1.2 接入 MCP 客户端
 
-1. 不知道节点名或组名时，第一步**仅调用 `list_nodes({})`（或无参数）**。无需用户提供 `group`/`host`，不要猜参数；返回按配置顺序排列的全部公开节点元数据，不会连接 SSH。
-2. 只有已知精确值时才可选筛选，例如 `group`。`name`、`group`、标签均精确匹配且区分大小写，字段间为 AND，标签间为 ALL；`tags: []` 不限制标签。不筛选应省略整个字段，不用空串、空格、`null`、`all` 或 `*` 表示全部；`all`/`*` 仍是合法普通字面值，不是通配符。不接受 `item`/`host`，也不自动修剪或归一化参数。
-3. 选定全局唯一的 `name`。对于交换机（`os_type` 为 `ios` 或 `vrp`），可先用 `list_switch_command` 查看白名单，无需连接。
-4. 要执行命令时，用该 `name` 调用 `connect_node`，不需要 `group`，不能用 `host`/`item` 替代。保存返回的 `data.session_id`，用于执行命令和关闭连接。
+在支持 **Streamable HTTP** 的 MCP 客户端中填写：
 
-### 服务器：独立执行
+- **服务地址**：`http://127.0.0.1:8765/mcp`（端口与地址以 `config.json` 的 `http` 配置为准）
+- **认证请求头**：`Authorization: Bearer <你的 SSH_MCP_BEARER_TOKEN>`
 
-未指定 `os_type` 或指定 `linux`、`windows` 时，每次 `execute_command` 都在独立的无 PTY 通道执行，不保留上次的工作目录；连接响应不增加交换机字段。
+> 提示：服务 Token、SSH 密码、私钥口令和 IOS 提权口令全部由服务端托管，不要放入工具参数；升级或修改服务后，请让客户端重新刷新工具列表。
 
-以下为按顺序发送的 `tools/call` 参数示例（每行是独立的 JSON 对象）；`example-group`/`example-node` 须替换为实际列表返回值，`<returned-session-id>` 须替换为连接返回值。第二步筛选可跳过，示例不含主机或凭据：
+### 1.3 MCP 工具一览
+
+| 工具 | 用途 | 必填参数 | 可选参数 |
+| --- | --- | --- | --- |
+| `list_nodes` | 列出已配置节点（只读，不连 SSH） | 无 | `name`、`group`、`tags` |
+| `list_switch_command` | 查看交换机生效模板的命令白名单（只读，不连 SSH） | `name` | 无 |
+| `connect_node` | 连接节点并创建逻辑会话，返回 `session_id` | `name` | 无 |
+| `execute_command` | 在指定会话上执行一条命令或交换机查询 | `session_id`、`command` | 无 |
+| `set_switch_privilege` | 切换 Cisco IOS 会话的用户/特权视图 | `session_id`、`enabled` | 无 |
+| `close_session` | 关闭逻辑会话并回收资源 | `session_id` | `force`（默认 `false`） |
+
+使用要点：
+
+- **统一返回结构**：所有工具均返回 `{ "ok", "operation_id", "data", "error", "audit_warning" }`。
+- **先发现再连接**：不确定节点名时直接调用 `list_nodes({})` 获取全部节点；筛选条件（`name`、`group`、`tags`）均为区分大小写的精确匹配（多条件为 AND，`tags` 须全部命中；不支持通配符，不筛选请直接省略字段，不要传 `null`、空串、`all` 或 `*`）。
+- **节点名全局唯一**：`connect_node` 和 `list_switch_command` 只需传 `list_nodes` 返回的 `name`，无需传 `group` 或 `host`。
+
+### 1.4 典型调用流程
+
+#### 服务器（Linux / Windows）
+
+未指定 `os_type`，或设为 `linux`、`windows` 的节点均按服务器处理。每次 `execute_command` 都在独立无 PTY 通道执行，**不保留工作目录和环境变量**。
+
+按顺序调用的示例（将 `example-group`、`example-node` 和 `<returned-session-id>` 替换为实际返回值）：
 
 ```json
 {"name":"list_nodes","arguments":{}}
@@ -58,21 +88,19 @@ uv run --locked ssh-mcp-server --config .\config.json
 {"name":"close_session","arguments":{"session_id":"<returned-session-id>"}}
 ```
 
-- `INVALID_ARGUMENT`：检查参数；`execute_command`、`set_switch_privilege`、`close_session` 都需要已连接的 `session_id`，列清单无需先连接。
-- 成功但 `data.nodes` 为空：移除所有过滤，调用 `list_nodes({})` 查全部；无过滤仍空则当前清单无节点，不要继续猜 `group`/`name`/`host`。服务不会自动放宽筛选或额外查询/连接。
-- 每次响应的首个 JSON 文本与 `structuredContent` 相同；仅成功空列表会附加第二个固定文本块说明上述恢复方法，仍为 `isError: false`，不会改变数据或输出结构。
+- 命令返回非零退出码时，`ok` 为 `false`、`error.code` 为 `REMOTE_EXIT_NONZERO`，`data` 中仍包含 `stdout`、`stderr` 和 `exit_code`。
+- 使用完毕或客户端出错时，都应调用 `close_session` 释放会话（否则会等待空闲超时自动回收）。
 
-### 交换机：查询与可选的 IOS 权限切换
+#### 交换机（IOS / VRP / Comware）
 
-`list_switch_command` 只接受 `list_nodes` 返回的精确节点名 `name`，不建立 SSH 连接，也不需要 `session_id`。它按配置顺序原样返回当前节点生效模板的规则（包括继承或覆盖后的 `*`），不展开通配符。例如，若模板包含两条规则，响应中的 `data` 可以是：
+`os_type` 为 `ios` 或 `vrp` 的节点按交换机处理：
 
-```json
-{"name":"example-ios-node","whitelist":["show version","show interface *"]}
-```
+1. 连接前可调用 `list_switch_command` 查看该节点模板允许的命令规则（按配置原样返回，含 `*`；执行时需填入具体命令，不要直接传 `*`）。
+2. `connect_node` 会打开持续终端并自动关闭分页，成功后返回 `session_id`、当前视图 `mode`（`user` / `privileged`）及 `query_mode: "whitelist"`；连接时不会自动提权。
+3. `execute_command` 每次只执行一条查询，返回正文 `stdout`（已去除横幅、命令回显与尾部提示符），`stderr` 为空、`exit_code` 为 `null`。
+4. **仅 Cisco IOS** 支持 `set_switch_privilege` 切换视图（`enabled: true` 提权需配置 `enable_password`，`false` 降权）；权限仅对当前 `session_id` 生效，**不会扩大命令白名单**。VRP / Comware 无需调用此工具（调用会返回 `changed: false, reason: "not_applicable"`）。
 
-客户端可据此选择 `show interface status` 等具体命令，不要直接发送 `*`。这份清单不探测设备实际支持的语法，也不代替全局 `filter` 和设备权限检查。节点不存在返回 `NODE_NOT_FOUND`，非交换机返回 `SWITCH_UNSUPPORTED`，参数格式错误返回 `INVALID_ARGUMENT`。
-
-以下示例假设发现了 `example-ios-node`，连接返回 `mode: user` 和 `query_mode: whitelist`。**仅查询时跳过两行 `set_switch_privilege`**。只有获得授权且已配置独立提权凭据时才演示升降权；VRP 家族查询改用 `display version`，不调用权限工具。
+完整示例（仅只读查询时跳过两条 `set_switch_privilege`；VRP/Comware 查询使用 `display ...`）：
 
 ```json
 {"name":"list_nodes","arguments":{}}
@@ -84,21 +112,50 @@ uv run --locked ssh-mcp-server --config .\config.json
 {"name":"close_session","arguments":{"session_id":"<returned-session-id>"}}
 ```
 
-逐步检查 `ok` 和 `data`，不要整段盲发。连接成功时保存 `data.session_id`，用它替换后续占位符；无论客户端是否出错，都在清理路径尝试关闭已创建的会话，检查 `closed: true`。
+- 同一 `session_id` 同时只允许执行一个操作（查询或切换权限），并发调用会返回 `SESSION_BUSY`。
+- 正常退出请用 `close_session`（`force: false`）；若需中断在途操作可传 `force: true`（远端状态可能未知）。
+- 遇到 `SWITCH_DEVICE_ERROR`（设备报错但终端仍同步）可继续查询；遇到 `SWITCH_DESYNCHRONIZED` 或 `SESSION_UNAVAILABLE` 时会话已作废，需重新 `connect_node`。
 
-- `connect_node` 等到终端提示符和本会话分页初始化成功才返回 ID，不自动提权。IOS 登录后也可能已是 `privileged`。每个交换机 ID 独占一条 SSH 连接，受 `max_connections_per_node` 限制；服务器继续按 `max_sessions_per_connection` 复用连接。
-- `execute_command` 每次只传一条查询。成功时 `stdout` 为正文，不含横幅、命令回显及尾部提示符；`stderr` 为空、`exit_code` 为 `null`，不是进程退出码。`COMMAND_REJECTED` 为本地拒绝，不写终端、不续闲置时间；`SWITCH_DEVICE_ERROR` 为设备报错，终端仍同步时可继续使用。
-- `set_switch_privilege` 只接受 ID 和必填布尔值 `enabled`。服务端仅在本次提权收到预期索密时提交一次口令。确认同名提示符后，成功切换返回 `changed: true`、`reason: null` 和实际 `mode`（提权 `privileged`、降权 `user`）。权限只属于该 ID，不扩大白名单。禁止用查询接口发送 `enable`、`disable`、配置命令或答复提示。
-- `ok: true` 但 `changed: false` 表示未发送切换命令：已在目标态 `already_in_mode`、未配置提权 `not_configured`、VRP 不适用 `not_applicable`。以实际 `mode` 为准。服务器调用该工具返回 `SWITCH_UNSUPPORTED`，不执行远端命令。
-- 查询和权限切换在同一 ID 上互斥（`SESSION_BUSY`）。`close_session` 默认 `force: false`；强关仅取消该 ID 的在途操作，远端结果可能未知。异常索密、确认、分页、超时、输出超限或断线可能使终端失步。遇到权限不确定、`SWITCH_DESYNCHRONIZED` 或 `SESSION_UNAVAILABLE` 时停止输入，不自动重发，核实状态后再显式连接。
+### 1.5 常见错误码速查
 
-## 配置文件
+| 错误码 | 常见原因 | 处理方式 |
+| --- | --- | --- |
+| `INVALID_ARGUMENT` | 参数缺失、类型错误、传了多余字段或 `null` | 对照工具参数表修正调用 |
+| `NODE_NOT_FOUND` | 节点名不存在或大小写不匹配 | 调用 `list_nodes({})` 核对精确 `name` |
+| `COMMAND_REJECTED` | 被全局 `filter` 或交换机模板白名单拒绝 | 检查过滤规则或先调用 `list_switch_command` |
+| `SESSION_ID_REQUIRED` / `SESSION_UNAVAILABLE` | 未传 `session_id`，或会话已过期/关闭/配置变更 | 重新调用 `connect_node` 获取新会话 |
+| `SESSION_BUSY` | 同一 `session_id` 上已有操作在执行 | 等待前序操作完成，或使用 `force: true` 强制关闭 |
+| `HOST_KEY_CHANGED` | 目标主机 SSH 公钥与本地信任记录或指纹不符 | 核实设备是否重装/换钥，确认安全后再处理 `known_hosts` |
+| `SSH_PROFILE_INCOMPATIBLE` | 交换机 SSH 算法与当前 `ssh_profile` 不兼容 | 核对设备支持的算法后再为该节点调整 `ssh_profile` |
+| `SWITCH_DESYNCHRONIZED` | 交换机出现异常提示、分页、超时或输出超限导致失步 | 停止使用旧会话，核实状态后重新 `connect_node` |
+| `AUDIT_UNAVAILABLE` | 审计日志写入失败，服务进入保护状态拒绝后续操作 | 排查日志磁盘/权限/控制台输出问题后重启服务 |
 
-`config.json` 和 `config.inventory.json` 必须保存为 **UTF-8 无 BOM 的严格 JSON**，不能包含注释、尾随逗号或重复键；不接受未知字段。
+---
 
-### 服务配置：config.json
+## 2. 配置方法
 
-推荐的最小配置：
+配置由三个文件组成（仓库中均提供对应示例文件）：
+
+- **`.env`**：存放服务 Token 和节点密码/口令（参考 [.env.example](.env.example)）。
+- **`config.json`**：服务监听、限额、命令过滤、交换机模板与审计日志配置（参考 [config.example.json](config.example.json)）。
+- **`config.inventory.json`**：节点分组与连接信息清单（参考 [config.inventory.example.json](config.inventory.example.json)）。
+
+> **JSON 格式要求**：`config.json` 和 `config.inventory.json` 必须为 **UTF-8 无 BOM 的严格 JSON**，不能包含注释、尾随逗号、重复键或未定义字段。
+
+### 2.1 环境变量（`.env`）
+
+```dotenv
+SSH_MCP_BEARER_TOKEN=replace-with-your-own-random-token
+MY_SSH_PASSWORD=replace-with-your-ssh-password
+```
+
+- `SSH_MCP_BEARER_TOKEN` 为必填项，只能通过环境变量或 `.env` 提供，不能写入 JSON。
+- 清单中通过 `{"env": "变量名"}` 引用的变量必须存在且非空。
+- **优先级**：进程环境变量高于 `.env`（变量名匹配不区分大小写）。
+
+### 2.2 服务配置（`config.json`）
+
+最简配置只需指定节点清单文件：
 
 ```json
 {
@@ -106,39 +163,165 @@ uv run --locked ssh-mcp-server --config .\config.json
 }
 ```
 
-默认读取启动工作目录中的 `config.json`，可用 `--config` 指定其他文件。`inventory_file` 相对于**服务配置文件所在目录**解析。也可将 `groups` 直接写在 `config.json`，与 `inventory_file` 二选一。交换机模板 `switch_templates` 始终放在服务配置顶层。
+- `inventory_file` 与内联 `groups` **二选一**，推荐使用独立的 `inventory_file`（也支持将 `groups` 直接写在 `config.json` 中）。
+- `config.json` 内的相对路径（`inventory_file`、`state.known_hosts`、`logging.path`）均以 **`config.json` 所在目录**为基准解析。
 
-其他可选服务字段见 [config.example.json](config.example.json)。添加交换机时请保留其中对应的模板；下例只展示如何修改监听地址和端口：
+下面列出全部可选配置项及默认值：
+
+#### `http`：HTTP 监听与来源限制
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `host` | `"127.0.0.1"` | 监听地址 |
+| `port` | `8765` | 监听端口（`1–65535`） |
+| `allowed_origins` | `[]` | 允许的浏览器 `Origin` 精确白名单（如 `["http://localhost:3000"]`，不支持通配符或路径）；非浏览器客户端不带 `Origin` 头时不受影响 |
+
+#### `state`：主机密钥信任存储
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `known_hosts` | `"./runtime/known_hosts"` | 主机公钥持久化路径（服务启动时会占用同级 `.lock` 文件，禁止多实例共用同一文件，且不可与日志文件路径冲突） |
+
+> 所有服务器与交换机默认采用**首次信任（TOFU）**：请在可信网络中完成首次连接，认证成功后服务会按 `host + port` 记录公钥；后续连接若公钥变化，会在发送密码前拒绝并返回 `HOST_KEY_CHANGED`，不会覆盖旧记录。
+
+#### `limits`：超时与并发限额
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `connect_timeout_s` | `15` | SSH 建连与交换机初始化超时（秒） |
+| `command_timeout_s` | `60` | 单次命令执行或交换机权限切换超时（秒） |
+| `shutdown_grace_s` | `5` | 服务停机与会话关闭宽限时间（秒） |
+| `max_output_bytes` | `1048576` | 单次命令最大原始输出字节数（默认 1 MiB，`stdout + stderr` 合计） |
+| `max_sessions_per_connection` | `10` | 服务器单条物理 SSH 连接可复用的最大逻辑会话数（交换机固定为单会话独占连接） |
+| `max_connections_per_node` | `5` | 单个节点允许的最大物理 SSH 连接数 |
+| `session_idle_timeout_s` | `1800` | 逻辑会话空闲自动关闭时间（秒，默认 30 分钟） |
+| `ssh_keepalive_interval_s` | `15` | SSH Keepalive 心跳间隔（秒） |
+
+#### `filter`：全局命令过滤
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `mode` | `"blacklist"` | 过滤模式：`blacklist`（命中任一正则即拒绝）或 `whitelist`（须整行匹配任一正则才放行） |
+| `blacklist` | `[]` | 黑名单正则列表（使用 `re.search` 匹配） |
+| `whitelist` | `[]` | 白名单正则列表（使用 `re.fullmatch` 匹配） |
+
+> 注意：默认的空黑名单**不限制任何服务器命令**，生产环境请按需配置过滤规则。交换机命令须**同时通过**全局 `filter` 和自身模板的 `whitelist`。无论当前模式如何，两个列表中的正则语法在启动时都会校验。
+
+#### `logging`：JSONL 审计日志
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `destination` | `"file"` | 输出目标：`file`（仅文件）、`console`（标准输出）或 `both`（同时输出） |
+| `path` | `"./runtime/operations.jsonl"` | JSONL 日志文件路径（`destination` 为 `file` 或 `both` 时生效） |
+| `max_bytes` | `10485760` | 单个日志文件轮转大小阈值（默认 10 MiB） |
+| `backup_count` | `5` | 轮转保留的备份文件数量（`0` 表示轮转时直接清空重来） |
+| `redact_patterns` | `[]` | 额外脱敏正则列表，命中内容在审计日志中替换为 `[REDACTED]` |
+
+> 服务端会自动保护 Token、密码、口令、私钥及交换机交互内容不落入审计日志。审计采用 **fail-closed** 策略：一旦写入失败，后续操作会被拒绝（`AUDIT_UNAVAILABLE`），需修复后重启。
+
+#### `switch_templates`：交换机只读模板
+
+所有交换机节点都必须引用 `config.json` 顶层 `switch_templates` 中定义的模板。每个模板包含：
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `os_type` | 是 | 命令风格：`ios` 或 `vrp` |
+| `cli_profile` | 否 | 终端适配配置：省略时与 `os_type` 相同；H3C Comware 设备需在 `os_type: "vrp"` 下显式设为 `"comware"` |
+| `whitelist` | 是 | 非空、无重复的允许命令列表 |
+
+常见设备对照：
+
+| 设备类型 | `os_type` | `cli_profile` | 示例模板名 | 命令前缀 |
+| --- | --- | --- | --- | --- |
+| Cisco IOS | `ios` | `ios`（默认） | `ios-basic` | `show` |
+| 华为 VRP / FutureMatrix / YunShan OS | `vrp` | `vrp`（默认） | `vrp-basic` | `display` |
+| H3C Comware | `vrp` | `comware` | `h3c-basic` | `display` |
+
+**模板白名单规则**（非正则表达式，区分大小写、整行匹配）：
+
+- 仅允许 ASCII 字符、词间单个空格；禁止管道、重定向、命令串联和控制字符。
+- 必须以小写 `show`（IOS）或 `display`（VRP / Comware）开头，且至少带一个后续词。
+- 支持通配符 `*`：
+  - **末尾独立的 `*`**：匹配 **0 个或多个**完整参数。例如 `display ip *` 放行 `display ip` 和 `display ip routing-table summary`，但不匹配 `display ipv6`；`show interface *` 不匹配 `show interfaces`。
+  - **中间独立的 `*`**：匹配 **1 个**完整参数。
+  - **词内的 `*`**：匹配该词内 0 个或多个字符，不跨空格。
+  - **内置安全特例**：`show/display vlan id *` 仅匹配 `1–4094` 的整数；`show/display interfaces GigabitEthernet*` 仅匹配数字接口编号后缀（如 `0/0/1`）。
+- 模板内多条规则为 **OR** 关系。`show *` / `display *` 范围过大（可能暴露敏感配置），建议按子命令最小化开放：
 
 ```json
 {
-  "inventory_file": "./config.inventory.json",
-  "http": {
-    "host": "127.0.0.1",
-    "port": 8765
+  "switch_templates": {
+    "vrp-query": {
+      "os_type": "vrp",
+      "whitelist": [
+        "display version",
+        "display vlan *",
+        "display interface *",
+        "display ip *",
+        "display arp *",
+        "display mac-address *"
+      ]
+    }
   }
 }
 ```
 
-### 节点清单：config.inventory.json
+### 2.3 节点清单（`config.inventory.json`）
 
-分离清单的根对象只包含 `groups` 数组；每组必填 `name` 和 `nodes`。每个节点需要 `name`、`host`、`username` 和认证信息。组名不能重复，节点名须全局唯一。公共字段可写在组内 `defaults`，节点显式字段优先。`port` 默认 `22`，`encoding` 默认 `utf-8`，还可配置 `tags` 和 `description`。
+清单根对象仅包含 `groups` 数组。每组必填 `name` 和 `nodes`，可选 `defaults`（供组内节点继承公共配置）：
 
-#### 服务器认证
+- **唯一性**：组名不能重复；节点 `name` 必须**全局唯一**（1–128 个字符，首尾不含空白）。
+- **继承与覆盖**：节点显式配置的字段覆盖组 `defaults`。若需取消组内继承的可空字段（如 `password`、`private_key`、`passphrase`、`os_type`、`template`、`enable_password`），可在节点中显式写为 `null`。
 
-密码认证示例，请替换主机和用户名：
+#### 节点字段一览
+
+| 字段 | 适用对象 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `name` | 全部 | 是 | — | 全局唯一节点名 |
+| `host` | 全部 | 是 | — | IP 或域名 |
+| `port` | 全部 | 否 | `22` | SSH 端口（`1–65535`） |
+| `username` | 全部 | 是 | — | SSH 登录用户名 |
+| `os_type` | 全部 | 否 | `null` | `linux`、`windows`（或省略）为服务器；`ios`、`vrp` 为交换机 |
+| `encoding` | 全部 | 否 | `"utf-8"` | 输出文本解码编码（中文 Windows 常用 `"gbk"`） |
+| `tags` | 全部 | 否 | `[]` | 标签数组（无重复） |
+| `description` | 全部 | 否 | `""` | 节点说明 |
+| `password` | 全部 | 见说明 | `null` | 密码引用 `{"env": "变量名"}`；服务器至少配置 `password` 或 `private_key` 之一，交换机**必填**且仅允许 `env` 引用 |
+| `private_key` | 仅服务器 | 见说明 | `null` | 私钥文件路径（相对路径以**清单文件所在目录**为基准） |
+| `passphrase` | 仅服务器 | 否 | `null` | 加密私钥口令 `{"env": "变量名"}`（须与 `private_key` 同用） |
+| `template` | 仅交换机 | 是 | — | 引用的 `switch_templates` 名称（`os_type` 须一致） |
+| `enable_password` | 仅 IOS | 否 | `null` | 提权口令 `{"env": "变量名"}`；仅允许 `env` 引用，不复用登录密码 |
+| `ssh_profile` | 仅交换机 | 否 | `"standard"` | 旧设备 SSH 算法兼容档，**只能写在节点上**，不能放组 `defaults` |
+| `host_key_sha256` | 仅交换机 | 否 | `null` | 可选静态指纹固定（`SHA256:<无填充Base64>`），**只能写在节点上**，不能放组 `defaults` |
+
+> 服务器的 `password` 和 `passphrase` 虽兼容旧版字面值 `{"value": "..."}`，但强烈建议统一使用 `{"env": "变量名"}`，避免明文凭据进入 JSON。
+
+#### 示例一：服务器节点（密码认证 & 私钥认证）
 
 ```json
 {
   "groups": [
     {
-      "name": "my-servers",
+      "name": "prod-linux",
+      "defaults": {
+        "username": "ops",
+        "private_key": "./secrets/ops_ed25519",
+        "passphrase": {"env": "OPS_KEY_PASSPHRASE"},
+        "os_type": "linux",
+        "tags": ["prod", "linux"]
+      },
       "nodes": [
         {
-          "name": "my-node",
-          "host": "YOUR_SSH_HOST",
-          "username": "YOUR_SSH_USER",
-          "password": {"env": "MY_SSH_PASSWORD"}
+          "name": "app-01",
+          "host": "10.0.1.10",
+          "description": "应用服务器 1"
+        },
+        {
+          "name": "bastion-pw",
+          "host": "10.0.1.20",
+          "private_key": null,
+          "passphrase": null,
+          "password": {"env": "BASTION_PASSWORD"},
+          "tags": ["prod", "password"]
         }
       ]
     }
@@ -146,78 +329,62 @@ uv run --locked ssh-mcp-server --config .\config.json
 }
 ```
 
-在 `.env` 中补充节点密码：
-
-```dotenv
-MY_SSH_PASSWORD=replace-with-your-ssh-password
-```
-
-服务器密码支持 `env` 引用或兼容旧配置的 `value` 字面值，二选一。请只使用环境引用，避免明文落入 JSON。引用的变量必须存在且非空。
-
-私钥认证时，将节点中的 `password` 换为 `"private_key": "./secrets/my_key"`；加密私钥还需配置 `"passphrase": {"env":"MY_KEY_PASSPHRASE"}`，并在 `.env` 中设置对应口令。相对私钥路径以**节点清单所在目录**为基准，私钥文件须存在且可读取。
-
-#### 交换机模板与信任
-
-配套的 [config.inventory.example.json](config.inventory.example.json) 用 `os_type` 表示命令风格，用 `template` 引用同类型、非空的白名单。两者都可以从组继承；节点只能换模板，不能追加规则。`example-vrp` 组展示了 H3C 仅覆盖 `template` 的用法。
-
-| 设备 | `os_type` | `template` | 模板 `cli_profile` | 样例唯一查询 |
-| --- | --- | --- | --- | --- |
-| Cisco IOS | `ios` | `ios-basic` | 默认 `ios` | `show version` |
-| 华为 / FutureMatrix / YunShan OS | `vrp` | `vrp-basic` | 默认 `vrp` | `display version` |
-| H3C Comware | `vrp` | `h3c-basic` | 显式 `comware` | `display version` |
-
-- 交换机登录必须用 `password: {"env":"变量名"}`，不用私钥或明文。仅 IOS 可另设 `enable_password`，同样只能引用环境，不借用登录密码。该字段可继承、覆盖或在节点用 `null` 取消继承。变量名见 [.env.example](.env.example)。
-- 查询必须同时通过全局 `filter` 和模板 `whitelist`。样例全局空黑名单**不限制服务器命令**，部署前按需收紧。模板不是正则：区分大小写、整行匹配，以完整小写 `show`（IOS）或 `display`（VRP/Comware）开头，词间单个 ASCII 空格，不允许串联、管道、重定向或控制字符。
-- **所有交换机默认首次信任**，包括旧设备兼容档。请在可信网络中首次连接。SSH 认证成功后，服务按主机地址和端口将公钥保存到 `state.known_hosts`（默认 `./runtime/known_hosts`）。重连时公钥一致则静默通过；不一致则在发送密码前返回 `HOST_KEY_CHANGED`，不覆盖原记录。此时请先核实设备是否更换或重新生成了主机密钥。
-- `host_key_sha256` 可省略。若已在节点上指定指纹（`SHA256:` 加不带填充的 Base64 摘要），首次连接也会核对它，且不能与已有信任记录冲突。旧版示例中的全零占位指纹应删除。
-
-#### 交换机白名单通配符
-
-例如，在 `switch_templates` 中为 VRP 设备配置以下模板，再让组或节点引用 `vrp-query`：
+#### 示例二：交换机节点（含 H3C 覆盖模板与 IOS 提权）
 
 ```json
 {
-  "vrp-query": {
-    "os_type": "vrp",
-    "whitelist": [
-      "display vlan *",
-      "display interface *",
-      "display ip *",
-      "display arp *",
-      "display mac-address *",
-      "display stp *",
-      "display eth-trunk *"
-    ]
-  }
+  "groups": [
+    {
+      "name": "campus-ios",
+      "defaults": {
+        "username": "netops",
+        "password": {"env": "IOS_PASSWORD"},
+        "os_type": "ios",
+        "template": "ios-basic"
+      },
+      "nodes": [
+        {
+          "name": "sw-core-01",
+          "host": "10.10.0.1",
+          "enable_password": {"env": "IOS_ENABLE_PASSWORD"}
+        }
+      ]
+    },
+    {
+      "name": "campus-vrp",
+      "defaults": {
+        "username": "netops",
+        "password": {"env": "VRP_PASSWORD"},
+        "os_type": "vrp",
+        "template": "vrp-basic"
+      },
+      "nodes": [
+        {"name": "hw-acc-01", "host": "10.10.1.1"},
+        {"name": "h3c-acc-01", "host": "10.10.1.2", "template": "h3c-basic"}
+      ]
+    }
+  ]
 }
 ```
 
-- 末尾独立的 `*` 匹配零个或多个完整参数。`display ip *` 允许 `display ip` 和 `display ip routing-table summary`，不允许 `display ipv6`。IOS 同理：`show interface *` 不匹配 `show interfaces`。
-- 中间独立的 `*` 匹配一个参数；词内的 `*` 匹配该词内零个或多个字符，不跨空格。没有 `*` 时仅匹配原命令。
-- 兼容原有的两种特殊规则：`show vlan id *` 只接受 1–4094，`show interfaces GigabitEthernet*` 只接受数字接口编号后缀；`display` 同理。白名单各条规则是**或**关系，更宽的规则也可单独放行命令。
-- `*` 只写在模板中，客户端执行时传具体命令。`show *` 或 `display *` 范围很广，可能包含敏感配置；建议按需开放子命令。
+#### 旧交换机兼容档（`ssh_profile`）
 
-#### 旧交换机：只为指定节点选档
+默认请保持 `standard`。仅在确认老旧交换机不支持现代 SSH 算法并接受相应风险时，才为**指定单个节点**开启兼容档：
 
-优先使用 `standard`。只有确认设备需要旧协议并接受其风险后，才在清单的**节点**上指定 `ssh_profile`。它和可选的 `host_key_sha256` 都不能放在组 `defaults`。三个旧设备样例继承组的登录密码引用，不启用 IOS 提权。
-
-| `ssh_profile` | 适用范围 | 清单示例 |
+| `ssh_profile` | 适用范围 | 协商算法限制 |
 | --- | --- | --- |
-| `standard`（默认） | 沿用 AsyncSSH 默认策略 | `example-ios-node`、`example-vrp-node`、`example-h3c-node` |
-| `legacy-ctr` | 仅限 AES-CTR，不增加库默认范围外的算法 | 按需逐节点指定 |
-| `legacy-cbc` | IOS 或 VRP 风格；仅 AES-256/128-CBC，密钥交换和 MAC 仍用库默认值 | `example-ios-cbc`、`example-h3c-cbc`（另选 `h3c-basic`） |
-| `legacy-kex` | 仅 IOS，限 group1-sha1、AES-256-CBC 和 HMAC-SHA1 的组合 | `example-ios-kex` |
+| `standard`（默认） | 所有交换机 | 沿用 AsyncSSH 默认安全策略 |
+| `legacy-ctr` | IOS / VRP / Comware | 仅限制加密算法为 `aes256/192/128-ctr` |
+| `legacy-cbc` | IOS / VRP / Comware | 加密算法改为 `aes256-cbc` / `aes128-cbc`，KEX 与 MAC 保持默认 |
+| `legacy-kex` | **仅 IOS** | `diffie-hellman-group1-sha1` + `aes256-cbc` + `hmac-sha1`（安全风险较高，谨慎使用） |
 
-这些设置不改变其他节点、服务器或系统默认值。CBC 和旧密钥交换存在风险，尤其是 group1；指纹核验不能消除协议风险。档位不适用或算法不匹配时可返回 `SSH_PROFILE_INCOMPATIBLE`，服务不会换档重试或回退 `exec`。四台旧设备的[真机结果和未测范围](docs/compatibility.md)仅适用于相应提交和只读路径，不能按型号外推。
+- `ssh_profile` 只影响该节点，不影响其他设备或全局默认值；算法不匹配时返回 `SSH_PROFILE_INCOMPATIBLE`，不会降级重试。
+- 如需撤销兼容档，将节点的 `ssh_profile` 改为 `standard` 或删除该字段即可（保留 `known_hosts` 记录）；配置生效后旧会话自动退役。
+- `host_key_sha256` 可省略（默认使用首次信任 TOFU）；如在节点上指定了指纹，连接时会同时校验它，且不能与已有 `known_hosts` 记录冲突。
 
-**撤销兼容档**：将该节点的 `ssh_profile` 改为 `standard` 或移除此字段，保留 `known_hosts` 及已配置的可信指纹。若要停用节点，从清单移除它。确认整批热更新成功后再按需新建连接；无效候选会保留上一版，不能视为撤销成功。连接档、指纹、模板或有效凭据改变后旧 ID 退役，在途操作按原规则收尾。若设备不支持标准档，撤销后可能无法重连。模板定义和环境快照在启动时冻结，修改后须重启。
+### 2.4 配置生效方式
 
-### 环境文件：.env
-
-默认从**启动工作目录**读取 `.env`，可用 `--env-file` 指定其他文件：
-
-```powershell
-uv run --locked ssh-mcp-server --config .\config.json --env-file .\.env
-```
-
-进程环境变量优先于 `.env`。修改 Token、环境变量或服务配置后，重启服务生效。
+| 修改内容 | 生效方式 | 说明 |
+| --- | --- | --- |
+| `config.inventory.json`（及单文件模式下的 `groups`） | **自动热更新** | Windows / Linux 原生监听文件变更；新配置校验失败时自动拒绝并保留上一有效版本。节点连接参数变更或节点删除后，旧 `session_id` 会退役（在途操作正常收尾），新调用需重新连接 |
+| `.env` / 环境变量、`config.json`（`http`、`state`、`limits`、`filter`、`logging`、`switch_templates`） | **重启生效** | 环境快照与服务级配置在启动时冻结 |

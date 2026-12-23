@@ -130,13 +130,15 @@ class SwitchCLI:
                 else:
                     raise OperationError("SWITCH_DESYNCHRONIZED")
 
-    async def _receive(self, *, initial=False, used=0):
+    async def _receive(self, command=None, *, initial=False, used=0):
         decoder = codecs.getincrementaldecoder(self.encoding)(errors="replace")
         text, candidate = "", None
         while True:
             chunk = await self._read(ready=candidate is not None)
             if chunk is None:
                 body, tail, match = candidate
+                if match is None:
+                    raise OperationError("SWITCH_DESYNCHRONIZED")
                 if initial:
                     self.prompt = tail
                     self.mode = ("privileged" if self.os_type == "ios" and match[2] == "#"
@@ -159,17 +161,25 @@ class SwitchCLI:
             # An incomplete ANSI sequence cannot be a terminal prompt.
             if "\x1b" in tail:
                 continue
+            if not initial:
+                _, newline, _ = clean.lstrip(" \n").partition("\n")
+                if newline:
+                    self._body(clean, command)
+                elif tail == self.prompt:
+                    # This may still be the prefix of the expected echo.
+                    continue
             match = (_IOS if self.os_type == "ios" else _VRP).fullmatch(tail)
             other = (_VRP if self.os_type == "ios" else _IOS).fullmatch(tail)
-            if other:
-                raise OperationError("SWITCH_DESYNCHRONIZED")
-            if match:
-                if not initial and tail != self.prompt:
+            body = tail_text[:len(tail_text) - len(tail_text.rsplit("\n", 1)[-1])]
+            if (other or _UNEXPECTED_VIEW.fullmatch(tail)
+                    or (match and not initial and tail != self.prompt)):
+                if initial or not newline:
                     raise OperationError("SWITCH_DESYNCHRONIZED")
-                body = tail_text[:len(tail_text) - len(tail_text.rsplit("\n", 1)[-1])]
+                # Only already readable continuation can turn an apparent
+                # foreign prompt into body. Formatting alone leaves it invalid.
+                candidate = body, tail, None
+            elif match:
                 candidate = body, tail, match
-            if _UNEXPECTED_VIEW.fullmatch(tail):
-                raise OperationError("SWITCH_DESYNCHRONIZED")
 
     async def _send(self, command):
         if self.discarded:
@@ -198,7 +208,7 @@ class SwitchCLI:
                            "screen-length disable" if self.cli_profile == "comware" else
                            "screen-length 0 temporary")
                 used = await self._send(command)
-                body = self._body(await self._receive(used=used), command)
+                body = self._body(await self._receive(command, used=used), command)
                 if self.cli_profile == "comware":
                     body = "\n".join(line for line in body.split("\n")
                                      if line != _COMWARE_PAGING_SUCCESS)
@@ -214,7 +224,7 @@ class SwitchCLI:
             raise OperationError("SESSION_UNAVAILABLE")
         try:
             used = await self._send(command)
-            body = self._body(await self._receive(used=used), command)
+            body = self._body(await self._receive(command, used=used), command)
             if any(secret in body for secret in self._privilege_secrets):
                 raise OperationError("SWITCH_DESYNCHRONIZED")
             self.synced = True

@@ -26,6 +26,7 @@ class BytesTerminal:
 
     def write(self, data):
         self.writes.append(data)
+        self.waiting.clear()
         self.written.set()
         if self.responses:
             for chunk in self.responses.popleft():
@@ -144,6 +145,8 @@ def test_ambiguous_dialogue_discards_without_reply(response):
     [b"\x1b[0m" * 10 + b"edge>"],
     [b"show version\r\nedge>", b"\r\n" + b"x" * 32 + b"\r\nedge>"],
     [b"show version\r\nedge>", b"\x1b[0m" * 10],
+    [b"show version\r\nother>", b"\x1b[0m" * 10],
+    [b"edge>", b"show version\r\n" + b"x" * 32 + b"\r\nedge>"],
 ])
 def test_receive_budget_counts_raw_bytes_including_ANSI_and_candidate_continuation(chunks):
     async def scenario():
@@ -230,7 +233,7 @@ def test_exact_echo_accepts_known_prompt_prefix(prefix):
 
 def test_initialization_requires_pagination_echo():
     async def scenario():
-        terminal = BytesTerminal(responses=[[b"edge>"]])
+        terminal = BytesTerminal(responses=[[b"edge>", b""]])
         cli = dialogue(terminal)
         with pytest.raises(OperationError, match="SWITCH_DESYNCHRONIZED"):
             await cli.initialize(time.monotonic() + 1)
@@ -465,4 +468,149 @@ def test_exact_comware_success_exception_is_only_for_comware_initialization(os_t
                 await cli.initialize(time.monotonic() + 1)
             assert cli.discarded
         assert terminal.writes == [(command + "\n").encode()]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("os_type,profile,prompt,paging,query", [
+    ("ios", "ios", b"edge>", b"terminal length 0", "show version"),
+    ("ios", "ios", b"edge#", b"terminal length 0", "show version"),
+    ("vrp", "vrp", b"<edge>", b"screen-length 0 temporary", "display version"),
+    ("vrp", "comware", b"<edge>", b"screen-length disable", "display version"),
+])
+@pytest.mark.parametrize("operation", ["pagination", "query"])
+@pytest.mark.parametrize("formatting", [b"", b"\x1b[32m", b" \x1b[32m"])
+def test_prompt_prefix_waits_for_event_controlled_complete_echo(
+        os_type, profile, prompt, paging, query, operation, formatting):
+    async def scenario():
+        prefix = formatting + prompt + (b"\x1b[0m " if formatting else b"")
+        terminal = BytesTerminal(initial=prompt, responses=[
+            [prefix] if operation == "pagination" else [paging + b"\r\n" + prompt],
+            [prefix],
+            [query.encode() + b"\r\nnext\r\n" + prompt],
+        ])
+        cli = SwitchCLI(terminal, os_type, "utf-8", 4096, lambda: None, cli_profile=profile)
+        if operation == "query":
+            await cli.initialize(time.monotonic() + 1)
+        terminal.waiting.clear()
+        terminal.written.clear()
+        task = asyncio.create_task(
+            cli.initialize(time.monotonic() + 1) if operation == "pagination" else cli.query(query))
+        try:
+            await asyncio.wait_for(terminal.written.wait(), 1)
+            await asyncio.wait_for(terminal.waiting.wait(), 1)
+            # Yield only to settle read cleanup before inspecting the reader;
+            # continuation is released by events, never by a silence interval.
+            await asyncio.sleep(0)
+            assert not task.done() and terminal.active_reads == 1 and not cli.discarded
+            command = paging if operation == "pagination" else query.encode()
+            terminal.waiting.clear()
+            terminal.pending.put_nowait(command[:3])
+            await asyncio.wait_for(terminal.waiting.wait(), 1)
+            assert not task.done()
+            terminal.pending.put_nowait(command[3:] + b"\r\nOK\r\n" + prompt)
+            result = await asyncio.wait_for(task, 1)
+            if operation == "query":
+                assert result == ("OK", False)
+                assert await cli.query(query) == ("next", False)
+            assert cli.synced and not cli.discarded and cli.prompt == prompt.decode()
+            assert terminal.pending.empty() and terminal.active_reads == 0
+            assert terminal.writes == [paging + b"\n"] + (
+                [query.encode() + b"\n"] * 2 if operation == "query" else [])
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("os_type,prompt,paging,query,fake", [
+    ("ios", b"edge>", b"terminal length 0", "show version", b"other>"),
+    ("ios", b"edge>", b"terminal length 0", "show version", b"edge#"),
+    ("ios", b"edge>", b"terminal length 0", "show version", b"edge(config)#"),
+    ("ios", b"edge>", b"terminal length 0", "show version", b"<edge>"),
+    ("vrp", b"<edge>", b"screen-length 0 temporary", "display version", b"<other>"),
+    ("vrp", b"<edge>", b"screen-length 0 temporary", "display version", b"[edge]"),
+    ("vrp", b"<edge>", b"screen-length 0 temporary", "display version", b"edge>"),
+])
+def test_foreign_prompt_body_boundary_requires_readable_continuation(
+        os_type, prompt, paging, query, fake):
+    async def scenario():
+        terminal = BytesTerminal(initial=prompt, responses=[
+            [paging + b"\r\n" + prompt],
+            [query.encode() + b"\r\nfirst\r\n\x1b[32m" + fake,
+             b"\x1b[0m ", b"\r\ncontinued\r\n" + prompt],
+            [query.encode() + b"\r\nsecond\r\n" + prompt],
+        ])
+        cli = SwitchCLI(terminal, os_type, "utf-8", 4096, lambda: None)
+        await cli.initialize(time.monotonic() + 1)
+        assert await cli.query(query) == ("first\n" + fake.decode() + " \ncontinued", False)
+        assert await cli.query(query) == ("second", False)
+        assert cli.synced and not cli.discarded
+        assert terminal.pending.empty() and terminal.active_reads == 0
+        assert terminal.writes == [paging + b"\n", query.encode() + b"\n", query.encode() + b"\n"]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fake", [b"other>", b"edge#", b"edge(config)#", b"[edge]", b"<edge>"])
+@pytest.mark.parametrize("suffix", [[], [b" "], [b"\x1b[", b"0m "]])
+def test_true_foreign_prompt_tail_rejects_even_with_readable_formatting(fake, suffix):
+    async def scenario():
+        terminal = BytesTerminal(responses=[
+            [b"terminal length 0\r\nedge>"],
+            [b"show version\r\nbody\r\n" + fake, *suffix],
+        ])
+        cli = dialogue(terminal)
+        await cli.initialize(time.monotonic() + 1)
+        with pytest.raises(OperationError, match="SWITCH_DESYNCHRONIZED"):
+            await asyncio.wait_for(cli.query("show version"), 1)
+        assert cli.discarded and not cli.synced and terminal.closed.is_set()
+        with pytest.raises(OperationError, match="SESSION_UNAVAILABLE"):
+            await cli.query("show version")
+        await cli.logout(time.monotonic() + 1)
+        assert terminal.active_reads == 0
+        assert terminal.writes == [b"terminal length 0\n", b"show version\n"]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("os_type,prompt,paging,query", [
+    ("ios", b"edge>", b"terminal length 0", "show version"),
+    ("vrp", b"<edge>", b"screen-length 0 temporary", "display version"),
+])
+@pytest.mark.parametrize("operation", ["pagination", "query"])
+@pytest.mark.parametrize("ending", ["eof", "timeout"])
+def test_prompt_without_echo_fails_on_eof_or_timeout(os_type, prompt, paging, query, operation, ending):
+    async def scenario():
+        terminal = BytesTerminal(initial=prompt, responses=[
+            [prompt] if operation == "pagination" else [paging + b"\r\n" + prompt],
+            [prompt],
+        ])
+        cli = SwitchCLI(terminal, os_type, "utf-8", 4096, lambda: None)
+        if operation == "query":
+            await cli.initialize(time.monotonic() + 1)
+        terminal.waiting.clear()
+        terminal.written.clear()
+        task = asyncio.create_task(
+            cli.initialize(time.monotonic() + 0.1) if operation == "pagination" else cli.query(query))
+        try:
+            await asyncio.wait_for(terminal.written.wait(), 1)
+            await asyncio.wait_for(terminal.waiting.wait(), 1)
+            assert not task.done() and terminal.active_reads == 1
+            if ending == "eof":
+                terminal.pending.put_nowait(b"")
+                with pytest.raises(OperationError, match="SWITCH_DESYNCHRONIZED"):
+                    await asyncio.wait_for(task, 1)
+            else:
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(task, 0.1 if operation == "query" else 1)
+            assert cli.discarded and not cli.synced and terminal.closed.is_set()
+            with pytest.raises(OperationError, match="SESSION_UNAVAILABLE"):
+                await cli.query(query)
+            await cli.logout(time.monotonic() + 1)
+            assert terminal.active_reads == 0
+            assert terminal.writes == [paging + b"\n"] + (
+                [query.encode() + b"\n"] if operation == "query" else [])
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
     asyncio.run(scenario())

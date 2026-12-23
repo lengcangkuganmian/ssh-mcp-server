@@ -20,7 +20,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_MODULES = {'sessions', 'commands', 'ssh', 'inventory', 'reload', 'inventory_watch', 'switch_cli'}
-CHECKS = ('cli_help', 'cli_version', 'installed_origin', 'five_tools', 'ssh_exec', 'switch_pty', 'switch_privilege', 'audit', 'cleanup')
+CHECKS = ('cli_help', 'cli_version', 'installed_origin', 'five_tools', 'ssh_exec', 'switch_pty', 'switch_privilege', 'legacy_interop', 'audit', 'cleanup')
 HELPER = r'''import asyncio, hashlib, json, socket, sys, uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -35,6 +35,12 @@ from ssh_mcp_server.known_hosts import HostKeyStore, canonical_public_key
 from ssh_mcp_server.inventory_watch import _PENDING_WINDOWS
 
 TOOLS = ["list_nodes", "connect_node", "execute_command", "close_session", "set_switch_privilege"]
+LEGACY_SAMPLES = (
+    ("ios-cbc", "ios", "ios", "legacy-cbc", "diffie-hellman-group14-sha1", "aes256-cbc"),
+    ("comware-cbc", "vrp", "comware", "legacy-cbc", "diffie-hellman-group14-sha1", "aes128-cbc"),
+    ("ios-kex", "ios", "ios", "legacy-kex", "diffie-hellman-group1-sha1", "aes256-cbc"),
+)
+
 
 def envelope(result, code=None):
     payload = result.structuredContent if hasattr(result, "structuredContent") else result["structuredContent"]
@@ -110,7 +116,7 @@ async def exercise_switch(client, expected_version, manager):
         assert envelope(await session.call_tool("close_session", {"session_id": sid})) == {"session_id": sid, "closed": True}
         return sid
 
-async def main():
+async def standard_main():
     root, expected, source = Path.cwd(), sys.argv[1], Path(sys.argv[2]).resolve()
     package = Path(ssh_mcp_server.__file__).resolve()
     dist = Path(distribution("ssh-mcp-server").locate_file("")).resolve()
@@ -351,11 +357,282 @@ async def main():
     serialized = json.dumps(rows)
     assert all(secret not in serialized for secret in [session_id, switch_id, "TEST_ONLY_PASSWORD", "TEST_ONLY_ENABLE_PASSWORD",
         "TEST_ONLY_SMOKE_TOKEN", "artifact-ok", "artifact-switch", "PRIVATE_LOGIN_BANNER", "Password:"])
-    print(json.dumps({"package": str(package), "distribution": str(dist), "version": expected, "tools": TOOLS,
+    return {"package": str(package), "distribution": str(dist), "version": expected, "tools": TOOLS,
         "installed_origin": True, "five_tools": True, "ssh_exec": True, "switch_pty": True, "switch_privilege": True,
         "audit": True, "cleanup": True, "ssh_connections": len(accepted), "exec_count": len(observations),
         "pty_count": len(switch_requests), "privilege_changes": 2, "credential_submissions": len(credentials),
-        "sessions": 0, "physicals": 0, "reservations": 0, "owned_tasks": 0}))
+        "sessions": 0, "physicals": 0, "reservations": 0, "owned_tasks": 0}
+
+def negotiation_evidence(sample, client, server):
+    _, _, _, profile, kex, cipher = sample
+    peers = {}
+    for name, peer in (("client", client), ("server", server)):
+        peers[name] = {direction + "_" + kind: peer.get_extra_info(direction + "_" + kind)
+                       for direction in ("send", "recv") for kind in ("cipher", "mac")}
+        assert peers[name] == {"send_cipher": cipher, "recv_cipher": cipher,
+                               "send_mac": "hmac-sha1", "recv_mac": "hmac-sha1"}
+    signature = None
+    if profile == "legacy-kex":
+        signature = server.get_server_host_key().sig_algorithm.decode("ascii")
+        assert signature == "ssh-rsa"
+    # The listener offers exactly one KEX; reaching authenticated PTY proves the handshake.
+    return {"offered_kex": [kex], "kex": kex, "kex_evidence": "sole_offer_completed_handshake",
+            "peers": peers, "host_key_signature": signature}
+
+async def exercise_legacy(client, expected_version, sample, manager):
+    name, os_type, _, _, _, _ = sample
+    query = "show version" if os_type == "ios" else "display version"
+    async with client() as session:
+        assert (await session.initialize()).serverInfo.version == expected_version
+        nodes = envelope(await session.call_tool("list_nodes", {"name": name}))["nodes"]
+        assert nodes == [{"name": name, "group": "legacy-group", "tags": [], "description": "", "os_type": os_type}]
+        connected = envelope(await session.call_tool("connect_node", {"name": name}))
+        sid = connected["session_id"]
+        assert type(sid) is str and sid and connected["idle_timeout_s"] == 1800
+        assert connected["mode"] == "user" and connected["query_mode"] == "whitelist"
+        physical = manager._sessions[sid].physical
+        cli = physical.transport.switch_cli
+        assert cli.mode == "user" and cli.synced and not cli.discarded
+        queries = []
+        for index in (1, 2):
+            result = envelope(await session.call_tool("execute_command", {"session_id": sid, "command": query}))
+            assert type(result["duration_ms"]) is int and result["duration_ms"] >= 0
+            body = f"模拟版本 {index}\nbody > # text"
+            assert {key: value for key, value in result.items() if key != "duration_ms"} == {
+                "stdout": body, "stderr": "", "exit_code": None, "timed_out": False,
+                "output_limited": False, "remote_process_may_continue": True}
+            queries.append({"stdout_sha256": hashlib.sha256(result["stdout"].encode("utf-8")).hexdigest(),
+                            "stdout_chars": len(result["stdout"]), "stdout_lines": len(result["stdout"].splitlines()),
+                            **{key: result[key] for key in ("stderr", "exit_code", "timed_out", "output_limited",
+                                                           "remote_process_may_continue")}})
+        assert cli.synced and not cli.discarded and cli.mode == "user"
+        assert envelope(await session.call_tool("close_session", {"session_id": sid})) == {"session_id": sid, "closed": True}
+    return sid, physical, queries
+
+async def legacy_sample(sample, expected_version):
+    name, os_type, cli_profile, profile, kex, cipher = sample
+    root = Path.cwd() / name
+    root.mkdir()
+    accepted, methods, handlers, requests, commands, operations = [], [], set(), [], [], []
+    attempts, exited = 0, asyncio.Event()
+    query = "show version" if os_type == "ios" else "display version"
+    paging = "terminal length 0" if os_type == "ios" else "screen-length disable"
+    logout = "exit" if os_type == "ios" else "quit"
+    prompt = "lab-edge>" if os_type == "ios" else "<lab-edge>"
+    host_key = asyncssh.generate_private_key("ssh-rsa")
+    server_key = host_key
+    if profile == "legacy-kex":
+        server_key = asyncssh.load_keypairs([host_key])[0]
+        server_key.host_key_algorithms = (b"ssh-rsa",)
+    class FixtureSSH(asyncssh.SSHServer):
+        def connection_made(self, connection):
+            accepted.append(connection)
+        def begin_auth(self, username):
+            assert username == "TEST_ONLY_USER"
+            return True
+        def password_auth_supported(self):
+            return True
+        def validate_password(self, username, password):
+            methods.append("password")
+            return username == "TEST_ONLY_USER" and password == "TEST_ONLY_PASSWORD"
+    async def write(process, text):
+        data = text.encode("utf-8")
+        for offset in range(0, len(data), 3):
+            process.stdout.write(data[offset:offset + 3])
+            await process.stdout.drain()
+            await asyncio.sleep(0)
+    async def process_handler(process):
+        task = asyncio.current_task()
+        handlers.add(task)
+        try:
+            requests.append((process.command, process.term_type, process.term_size, dict(process.env)))
+            assert requests == [(None, "vt100", (120, 40, 0, 0), {})]
+            await write(process, "PRIVATE_LOGIN_BANNER\r\n\x1b[32m" + prompt + "\x1b[0m")
+            count = 0
+            async for raw in process.stdin:
+                command = raw.decode("utf-8").rstrip("\r\n")
+                commands.append(command)
+                if command == logout:
+                    exited.set()
+                    process.exit(0)
+                    await process.wait_closed()
+                    return
+                await write(process, command + "\r\n")
+                if command == paging:
+                    if cli_profile == "comware":
+                        await write(process, "% Screen-length configuration is disabled for current user.\r\n")
+                else:
+                    assert command == query
+                    count += 1
+                    await write(process, f"模拟版本 {count}\r\nbody > # text\r\n")
+                await write(process, "\x1b[32m" + prompt + "\x1b[0m")
+        finally:
+            handlers.discard(task)
+    listener = await asyncssh.listen("127.0.0.1", 0, config=None, server_factory=FixtureSSH,
+        server_host_keys=[server_key], process_factory=process_handler, encoding=None, line_editor=False,
+        kex_algs=[kex], encryption_algs=[cipher], mac_algs=["hmac-sha1"])
+    ssh_port = listener.get_port()
+    original_connect, original_server = asyncssh.connect, app._Server
+    async def only_fixture(host, port, **kwargs):
+        nonlocal attempts
+        assert (host, port) == ("127.0.0.1", ssh_port)
+        assert kwargs.get("config") is None and kwargs.get("agent_path") is None
+        assert kwargs.get("tunnel") is None and kwargs.get("proxy_command") is None
+        attempts += 1
+        assert attempts == 1
+        return await original_connect(host, port, **kwargs)
+    ready, servers = asyncio.Event(), []
+    class Server(original_server):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            servers.append(self)
+            reserve = self.runner.sessions.reserve_execute
+            async def observed(*args, **kwargs):
+                operation = await reserve(*args, **kwargs)
+                operations.append(operation)
+                return operation
+            self.runner.sessions.reserve_execute = observed
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            ready.set()
+    task = waiter = None
+    try:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 5002))
+        (root / "inventory.json").write_text(json.dumps({"groups": [{"name": "legacy-group", "nodes": [{
+            "name": name, "host": "127.0.0.1", "port": ssh_port, "username": "TEST_ONLY_USER",
+            "password": {"env": "TEST_SWITCH_PASSWORD"}, "os_type": os_type, "template": "basic",
+            "ssh_profile": profile, "host_key_sha256": host_key.get_fingerprint("sha256")}]}]}), encoding="utf-8")
+        (root / "config.json").write_text(json.dumps({"inventory_file": "inventory.json",
+            "http": {"host": "127.0.0.1", "port": 5002},
+            "switch_templates": {"basic": {"os_type": os_type, "cli_profile": cli_profile, "whitelist": [query]}},
+            "filter": {"mode": "whitelist", "whitelist": [query]}}), encoding="utf-8")
+        (root / "env").write_text("SSH_MCP_BEARER_TOKEN=TEST_ONLY_SMOKE_TOKEN\n"
+            "TEST_SWITCH_PASSWORD=TEST_ONLY_PASSWORD\n", encoding="utf-8")
+        snapshot = app.prepare(root / "config.json", root / "env", env_file_explicit=True, environ={})
+        asyncssh.connect, app._Server = only_fixture, Server
+        task = asyncio.create_task(app.serve(snapshot))
+        waiter = asyncio.create_task(ready.wait())
+        done, _ = await asyncio.wait((task, waiter), timeout=10, return_when=asyncio.FIRST_COMPLETED)
+        if task in done:
+            await task
+        assert waiter in done and servers and servers[0].started and not task.done()
+        runner, manager = servers[0].runner, servers[0].runner.sessions
+        @asynccontextmanager
+        async def client():
+            async with httpx.AsyncClient(headers={"Authorization": "Bearer TEST_ONLY_SMOKE_TOKEN"}, trust_env=False) as http:
+                async with streamable_http_client("http://127.0.0.1:5002/mcp", http_client=http) as (read, write, get_id):
+                    async with ClientSession(read, write) as session:
+                        assert get_id() is None
+                        yield session
+                        assert get_id() is None
+        sid, physical, queries = await exercise_legacy(client, expected_version, sample, manager)
+        connection, cli = physical.transport.connection, physical.transport.switch_cli
+        assert attempts == len(accepted) == 1 and methods == ["password"]
+        negotiation = negotiation_evidence(sample, connection, accepted[0])
+        assert requests == [(None, "vt100", (120, 40, 0, 0), {})]
+        assert commands == [paging, query, query, logout] and exited.is_set()
+        assert len(operations) == 2
+        for operation in operations:
+            await asyncio.wait_for(asyncio.shield(operation.terminal), 5)
+            assert operation.physical is physical and operation.attempt is cli
+            assert all(t.done() for t in (operation.worker, operation.resources, operation.finalizer, *operation.readers))
+        async with asyncio.timeout(5):
+            while any(not t.done() for t in manager._tasks if t is not manager._reaper):
+                await asyncio.sleep(0)
+            await cli.terminal.wait_closed()
+            await physical.transport.wait_closed()
+            await accepted[0].wait_closed()
+        assert not cli.discarded and (cli._reader is None or cli._reader.done())
+        assert not physical.ids and not physical.reservations
+        assert physical.close_task.done() and physical.flight.task.done()
+        assert connection.is_closed() and accepted[0].is_closed() and not handlers
+        assert not manager._sessions and not any(p.physicals for p in manager._pools.values())
+        assert not runner._active and not runner._admissions
+        pin = json.loads(snapshot.state.known_hosts.read_text(encoding="utf-8"))["pins"]
+        assert pin == [{"host": "127.0.0.1", "port": ssh_port, "public_key": canonical_public_key(host_key)}]
+        assert canonical_public_key(connection.get_server_host_key()) == canonical_public_key(host_key)
+        assert connection.get_server_host_key().get_fingerprint("sha256") == snapshot.nodes[0].host_key_sha256
+    finally:
+        if waiter is not None:
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+        if servers:
+            servers[0].should_exit = True
+        try:
+            if task is not None:
+                await asyncio.wait_for(task, 15)
+        finally:
+            listener.close()
+            await listener.wait_closed()
+            # Abort only on failure; the success assertions above require normal logout and closure.
+            try:
+                for peer in accepted:
+                    if not peer.is_closed():
+                        peer.abort()
+                await asyncio.wait_for(asyncio.gather(*(c.wait_closed() for c in accepted)), 5)
+                if handlers:
+                    await asyncio.wait_for(asyncio.gather(*handlers, return_exceptions=True), 5)
+            finally:
+                asyncssh.connect, app._Server = original_connect, original_server
+                for filename in ("env", "config.json", "inventory.json"):
+                    (root / filename).unlink(missing_ok=True)
+    assert not manager._tasks and manager._reaper.done()
+    assert not runner._active and not runner._admissions
+    reloader = runner.reloader
+    assert reloader.close_complete and reloader._pump_task.done() and reloader._worker_task.done()
+    watcher = reloader.watcher
+    assert getattr(watcher, "handle", None) is None and getattr(watcher, "event", None) is None
+    assert getattr(watcher, "fd", None) is None and not getattr(watcher, "pending", False)
+    assert all(value is not watcher for value in _PENDING_WINDOWS)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 5002))
+    store = HostKeyStore(snapshot.state.known_hosts)
+    await store.start()
+    await store.aclose()
+    moved = snapshot.logging.path.with_suffix(".checked")
+    snapshot.logging.path.rename(moved)
+    rows = [json.loads(line) for line in moved.read_text(encoding="utf-8").splitlines()]
+    tool_rows = [row for row in rows if "tool" in row]
+    assert len(tool_rows) == 10
+    assert [row["tool"] for row in tool_rows] == [tool for tool in
+        ("list_nodes", "connect_node", "execute_command", "execute_command", "close_session") for _ in (0, 1)]
+    reference = hashlib.sha256(sid.encode()).hexdigest()
+    for index in range(0, len(tool_rows), 2):
+        started, finished = tool_rows[index:index + 2]
+        assert started["event"] == "started" and finished["event"] == "finished"
+        assert started["operation_id"] == finished["operation_id"]
+        assert finished["success"] is True and finished["error_code"] is None
+        assert started["session_ref"] == (reference if index >= 4 else None)
+        assert finished["session_ref"] == (reference if index >= 2 else None)
+        if finished["tool"] == "execute_command":
+            assert started["inputs"] == finished["inputs"] == {}
+            assert finished["exit_code"] is None
+    assert len({row["operation_id"] for row in tool_rows}) == 5
+    serialized = json.dumps(rows, ensure_ascii=False)
+    assert all(secret not in serialized for secret in (sid, "TEST_ONLY_PASSWORD", "TEST_ONLY_SMOKE_TOKEN",
+        "PRIVATE_LOGIN_BANNER", "模拟版本", prompt, paging, query, host_key.get_fingerprint("sha256"),
+        canonical_public_key(host_key), "Password:"))
+    return {"os_type": os_type, "cli_profile": cli_profile, "ssh_profile": profile, "negotiation": negotiation,
+        "discovered": True, "mode": "user", "query_mode": "whitelist", "ssh_connections": len(accepted),
+        "connect_attempts": attempts, "password_authentications": len(methods), "pty_count": len(requests),
+        "pty": {"command": requests[0][0], "term_type": requests[0][1], "term_size": list(requests[0][2]), "env": requests[0][3]},
+        "commands": commands, "same_session_id": True, "exact_stdout": True, "queries": queries,
+        "trust": {"node_fingerprint_matched": True, "pin_matched": True, "pins": len(pin)},
+        "audit": {"pairs": 5, "tool_pairs": {"list_nodes": 1, "connect_node": 1, "execute_command": 2, "close_session": 1},
+                  "same_session_ref": True, "redacted": True},
+        "cleanup": {"normal_exit": exited.is_set(), "terminal_closed": True, "ssh_closed": connection.is_closed(),
+            "server_ssh_closed": accepted[0].is_closed(), "http_port_released": True, "trust_lock_released": True,
+            "audit_file_released": True, "watcher_closed": True, "sessions": 0, "physicals": 0, "reservations": 0,
+            "owned_tasks": len(manager._tasks), "handlers": len(handlers)}}
+
+async def main():
+    summary = await standard_main()
+    samples = {}
+    for sample in LEGACY_SAMPLES:
+        samples[sample[0]] = await legacy_sample(sample, sys.argv[1])
+    summary.update(legacy_interop=True, legacy_samples=samples)
+    print(json.dumps(summary))
 
 if __name__ == "__main__":
     try:
@@ -587,11 +864,61 @@ class CommandRunner:
                 (self.run / record['log']).write_text(json.dumps(record, indent=2), encoding='utf-8')
 
 
+def expected_legacy_samples():
+    """Independent, exact evidence contract for the three installed-runtime samples."""
+    samples = {}
+    for name, os_type, cli, profile, kex, cipher in (
+        ('ios-cbc', 'ios', 'ios', 'legacy-cbc', 'diffie-hellman-group14-sha1', 'aes256-cbc'),
+        ('comware-cbc', 'vrp', 'comware', 'legacy-cbc', 'diffie-hellman-group14-sha1', 'aes128-cbc'),
+        ('ios-kex', 'ios', 'ios', 'legacy-kex', 'diffie-hellman-group1-sha1', 'aes256-cbc'),
+    ):
+        query = 'show version' if os_type == 'ios' else 'display version'
+        bodies = [f'模拟版本 {index}\nbody > # text' for index in (1, 2)]
+        samples[name] = {
+            'os_type': os_type, 'cli_profile': cli, 'ssh_profile': profile,
+            'negotiation': {'offered_kex': [kex], 'kex': kex, 'kex_evidence': 'sole_offer_completed_handshake',
+                'peers': {peer: {'send_cipher': cipher, 'recv_cipher': cipher,
+                                 'send_mac': 'hmac-sha1', 'recv_mac': 'hmac-sha1'} for peer in ('client', 'server')},
+                'host_key_signature': 'ssh-rsa' if profile == 'legacy-kex' else None},
+            'discovered': True, 'mode': 'user', 'query_mode': 'whitelist', 'ssh_connections': 1,
+            'connect_attempts': 1, 'password_authentications': 1, 'pty_count': 1,
+            'pty': {'command': None, 'term_type': 'vt100', 'term_size': [120, 40, 0, 0], 'env': {}},
+            'commands': ['terminal length 0' if os_type == 'ios' else 'screen-length disable', query, query,
+                         'exit' if os_type == 'ios' else 'quit'],
+            'same_session_id': True, 'exact_stdout': True,
+            'queries': [{'stdout_sha256': hashlib.sha256(body.encode('utf-8')).hexdigest(),
+                'stdout_chars': len(body), 'stdout_lines': len(body.splitlines()), 'stderr': '', 'exit_code': None,
+                'timed_out': False, 'output_limited': False, 'remote_process_may_continue': True} for body in bodies],
+            'trust': {'node_fingerprint_matched': True, 'pin_matched': True, 'pins': 1},
+            'audit': {'pairs': 5, 'tool_pairs': {'list_nodes': 1, 'connect_node': 1, 'execute_command': 2, 'close_session': 1},
+                      'same_session_ref': True, 'redacted': True},
+            'cleanup': {'normal_exit': True, 'terminal_closed': True, 'ssh_closed': True, 'server_ssh_closed': True,
+                'http_port_released': True, 'trust_lock_released': True, 'audit_file_released': True, 'watcher_closed': True,
+                'sessions': 0, 'physicals': 0, 'reservations': 0, 'owned_tasks': 0, 'handlers': 0},
+        }
+    return samples
+
+
+def exact_evidence(actual, expected):
+    """Reject missing/extra fields and bool/int substitutions at every depth."""
+    assert type(actual) is type(expected)
+    if isinstance(expected, dict):
+        assert actual.keys() == expected.keys()
+        for key in expected:
+            exact_evidence(actual[key], expected[key])
+    elif isinstance(expected, list):
+        assert len(actual) == len(expected)
+        for value, wanted in zip(actual, expected, strict=True):
+            exact_evidence(value, wanted)
+    else:
+        assert actual == expected
+
+
 def validate_summary(summary, venv, expected):
     assert set(summary) == {'package', 'distribution', 'version', 'tools', 'installed_origin',
         'five_tools', 'ssh_exec', 'switch_pty', 'switch_privilege', 'audit', 'cleanup', 'ssh_connections', 'exec_count',
         'pty_count', 'privilege_changes', 'credential_submissions',
-        'sessions', 'physicals', 'reservations', 'owned_tasks'}
+        'sessions', 'physicals', 'reservations', 'owned_tasks', 'legacy_interop', 'legacy_samples'}
     assert all(summary.get(key) is True for key in CHECKS if not key.startswith('cli_'))
     assert summary['version'] == expected
     assert summary['tools'] == ['list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege']
@@ -602,6 +929,7 @@ def validate_summary(summary, venv, expected):
                        'privilege_changes': 2, 'credential_submissions': 1}.items():
         assert type(summary[key]) is int and summary[key] == count
     assert all(type(summary[key]) is int and summary[key] == 0 for key in ('sessions', 'physicals', 'reservations', 'owned_tasks'))
+    exact_evidence(summary['legacy_samples'], expected_legacy_samples())
 
 
 def verify(run, wheel, sdist, uv, offline=False, runner_factory=CommandRunner):
@@ -674,7 +1002,7 @@ def verify(run, wheel, sdist, uv, offline=False, runner_factory=CommandRunner):
             with command.check(name + '-version-contract'):
                 assert version_text == 'ssh-mcp-server ' + project['version']
                 state['cli_version'] = True
-            smoke = command(name + '-http', [python, '-I', helper, project['version'], ROOT], cwd, timeout=60)
+            smoke = command(name + '-http', [python, '-I', helper, project['version'], ROOT], cwd, timeout=120)
             with command.check(name + '-summary'):
                 summary = json.loads(smoke.strip().splitlines()[-1])
                 validate_summary(summary, venv, project['version'])
@@ -692,11 +1020,12 @@ def verify(run, wheel, sdist, uv, offline=False, runner_factory=CommandRunner):
     finally:
         cleanup = True
         for name in ('wheel', 'sdist'):
-            for filename in ('env', 'config.json', 'inventory.json'):
-                try:
-                    (run / (name + '-work') / filename).unlink(missing_ok=True)
-                except OSError:
-                    cleanup = False
+            for relative in ('', 'ios-cbc', 'comware-cbc', 'ios-kex'):
+                for filename in ('env', 'config.json', 'inventory.json'):
+                    try:
+                        (run / (name + '-work') / relative / filename).unlink(missing_ok=True)
+                    except OSError:
+                        cleanup = False
         result['temporary_inputs_removed'] = cleanup
         if not cleanup:
             result['status'] = 'failed'

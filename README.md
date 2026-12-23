@@ -41,7 +41,8 @@ uv run --locked ssh-mcp-server --config .\config.json
 
 1. 不知道节点名或组名时，第一步**仅调用 `list_nodes({})`（或无参数）**。无需用户提供 `group`/`host`，不要猜参数；返回按配置顺序排列的全部公开节点元数据，不会连接 SSH。
 2. 只有已知精确值时才可选筛选，例如 `group`。`name`、`group`、标签均精确匹配且区分大小写，字段间为 AND，标签间为 ALL；`tags: []` 不限制标签。不筛选应省略整个字段，不用空串、空格、`null`、`all` 或 `*` 表示全部；`all`/`*` 仍是合法普通字面值，不是通配符。不接受 `item`/`host`，也不自动修剪或归一化参数。
-3. 从结果中选择全局唯一的 `name` 调用 `connect_node`，不需要 `group`，不能用 `host`/`item` 替代。保存返回的 `data.session_id`，用于执行命令和关闭连接。
+3. 选定全局唯一的 `name`。对于交换机（`os_type` 为 `ios` 或 `vrp`），可先用 `list_switch_command` 查看白名单，无需连接。
+4. 要执行命令时，用该 `name` 调用 `connect_node`，不需要 `group`，不能用 `host`/`item` 替代。保存返回的 `data.session_id`，用于执行命令和关闭连接。
 
 ### 服务器：独立执行
 
@@ -63,10 +64,19 @@ uv run --locked ssh-mcp-server --config .\config.json
 
 ### 交换机：查询与可选的 IOS 权限切换
 
+`list_switch_command` 只接受 `list_nodes` 返回的精确节点名 `name`，不建立 SSH 连接，也不需要 `session_id`。它按配置顺序原样返回当前节点生效模板的规则（包括继承或覆盖后的 `*`），不展开通配符。例如，若模板包含两条规则，响应中的 `data` 可以是：
+
+```json
+{"name":"example-ios-node","whitelist":["show version","show interface *"]}
+```
+
+客户端可据此选择 `show interface status` 等具体命令，不要直接发送 `*`。这份清单不探测设备实际支持的语法，也不代替全局 `filter` 和设备权限检查。节点不存在返回 `NODE_NOT_FOUND`，非交换机返回 `SWITCH_UNSUPPORTED`，参数格式错误返回 `INVALID_ARGUMENT`。
+
 以下示例假设发现了 `example-ios-node`，连接返回 `mode: user` 和 `query_mode: whitelist`。**仅查询时跳过两行 `set_switch_privilege`**。只有获得授权且已配置独立提权凭据时才演示升降权；VRP 家族查询改用 `display version`，不调用权限工具。
 
 ```json
 {"name":"list_nodes","arguments":{}}
+{"name":"list_switch_command","arguments":{"name":"example-ios-node"}}
 {"name":"connect_node","arguments":{"name":"example-ios-node"}}
 {"name":"execute_command","arguments":{"session_id":"<returned-session-id>","command":"show version"}}
 {"name":"set_switch_privilege","arguments":{"session_id":"<returned-session-id>","enabled":true}}
@@ -157,9 +167,35 @@ MY_SSH_PASSWORD=replace-with-your-ssh-password
 | H3C Comware | `vrp` | `h3c-basic` | 显式 `comware` | `display version` |
 
 - 交换机登录必须用 `password: {"env":"变量名"}`，不用私钥或明文。仅 IOS 可另设 `enable_password`，同样只能引用环境，不借用登录密码。该字段可继承、覆盖或在节点用 `null` 取消继承。变量名见 [.env.example](.env.example)。
-- 查询必须同时通过全局 `filter` 和模板 `whitelist`。样例全局空黑名单**不限制服务器命令**，部署前按需收紧。模板不是正则：整行匹配，以完整小写 `show` 或 `display` 开头，词间单个 ASCII 空格，不允许串联、管道、重定向或控制字符。只在已识别的参数位支持 `*`，如 `show vlan id *`（1–4094）或 `show interfaces GigabitEthernet*`（数字编号后缀）；客户端传具体值。新增规则前需核实该设备上的查询语义和输出敏感性。
+- 查询必须同时通过全局 `filter` 和模板 `whitelist`。样例全局空黑名单**不限制服务器命令**，部署前按需收紧。模板不是正则：区分大小写、整行匹配，以完整小写 `show`（IOS）或 `display`（VRP/Comware）开头，词间单个 ASCII 空格，不允许串联、管道、重定向或控制字符。
 - **所有交换机默认首次信任**，包括旧设备兼容档。请在可信网络中首次连接。SSH 认证成功后，服务按主机地址和端口将公钥保存到 `state.known_hosts`（默认 `./runtime/known_hosts`）。重连时公钥一致则静默通过；不一致则在发送密码前返回 `HOST_KEY_CHANGED`，不覆盖原记录。此时请先核实设备是否更换或重新生成了主机密钥。
 - `host_key_sha256` 可省略。若已在节点上指定指纹（`SHA256:` 加不带填充的 Base64 摘要），首次连接也会核对它，且不能与已有信任记录冲突。旧版示例中的全零占位指纹应删除。
+
+#### 交换机白名单通配符
+
+例如，在 `switch_templates` 中为 VRP 设备配置以下模板，再让组或节点引用 `vrp-query`：
+
+```json
+{
+  "vrp-query": {
+    "os_type": "vrp",
+    "whitelist": [
+      "display vlan *",
+      "display interface *",
+      "display ip *",
+      "display arp *",
+      "display mac-address *",
+      "display stp *",
+      "display eth-trunk *"
+    ]
+  }
+}
+```
+
+- 末尾独立的 `*` 匹配零个或多个完整参数。`display ip *` 允许 `display ip` 和 `display ip routing-table summary`，不允许 `display ipv6`。IOS 同理：`show interface *` 不匹配 `show interfaces`。
+- 中间独立的 `*` 匹配一个参数；词内的 `*` 匹配该词内零个或多个字符，不跨空格。没有 `*` 时仅匹配原命令。
+- 兼容原有的两种特殊规则：`show vlan id *` 只接受 1–4094，`show interfaces GigabitEthernet*` 只接受数字接口编号后缀；`display` 同理。白名单各条规则是**或**关系，更宽的规则也可单独放行命令。
+- `*` 只写在模板中，客户端执行时传具体命令。`show *` 或 `display *` 范围很广，可能包含敏感配置；建议按需开放子命令。
 
 #### 旧交换机：只为指定节点选档
 

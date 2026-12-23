@@ -249,6 +249,17 @@ class ConnectNodeInput(StrictModel):
         return _label(value)
 
 
+class ListSwitchCommandInput(ConnectNodeInput):
+    """Read a switch template using the same exact global name as connect."""
+
+
+class ListSwitchCommandData(StrictModel):
+    """Only the node name and unchanged, ordered template entries are public."""
+
+    name: str
+    whitelist: tuple[str, ...]
+
+
 class ConnectNodeData(StrictModel):
     session_id: str = Field(min_length=1, max_length=128)
     name: str

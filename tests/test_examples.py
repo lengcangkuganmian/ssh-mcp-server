@@ -148,7 +148,7 @@ def test_example_client_real_http(http_service, monkeypatch, capsys, empty):
     asyncio.run(scenario())
     captured = capsys.readouterr()
     lines = captured.out.strip().splitlines()
-    assert lines[0] == 'Tools: list_nodes, connect_node, execute_command, close_session, set_switch_privilege'
+    assert lines[0] == 'Tools: list_nodes, connect_node, execute_command, close_session, set_switch_privilege, list_switch_command'
     envelope = ast.literal_eval('\n'.join(lines[1:]))
     assert set(envelope) == {"ok", "operation_id", "data", "error", "audit_warning"}
     assert envelope["ok"] is True and envelope["error"] is None and envelope["audit_warning"] is False
@@ -283,6 +283,7 @@ def test_readme_switch_snippet_real_http(http_service, ssh_service):
     requests = [json.loads(line) for line in snippets[0].splitlines()]
     assert requests == [
         {'name': 'list_nodes', 'arguments': {}},
+        {'name': 'list_switch_command', 'arguments': {'name': 'example-ios-node'}},
         {'name': 'connect_node', 'arguments': {'name': 'example-ios-node'}},
         {'name': 'execute_command', 'arguments': {'session_id': '<returned-session-id>', 'command': 'show version'}},
         {'name': 'set_switch_privilege', 'arguments': {'session_id': '<returned-session-id>', 'enabled': True}},
@@ -299,7 +300,7 @@ def test_readme_switch_snippet_real_http(http_service, ssh_service):
                 sid = None
                 async with switch_sdk(runtime) as sdk:
                     assert [tool.name for tool in (await sdk.list_tools()).tools] == [
-                        'list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege']
+                        'list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege', 'list_switch_command']
                     try:
                         for request in requests:
                             arguments = dict(request['arguments'])
@@ -315,6 +316,9 @@ def test_readme_switch_snippet_real_http(http_service, ssh_service):
                             data = payload['data']
                             if request['name'] == 'list_nodes':
                                 assert [node['name'] for node in data['nodes']] == ['example-ios-node']
+                            elif request['name'] == 'list_switch_command':
+                                assert data == {'name': 'example-ios-node', 'whitelist': [sim.query]}
+                                assert not manager._sessions and not sim.ssh.connections and not sim.requests
                             elif request['name'] == 'connect_node':
                                 sid = data['session_id']
                                 physical = manager._sessions[sid].physical

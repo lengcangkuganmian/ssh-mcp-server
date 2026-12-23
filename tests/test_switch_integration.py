@@ -45,7 +45,7 @@ def test_official_HTTP_5002_switch_readonly_round_trip(ssh_service, http_service
                 async with switch_sdk(runtime) as sdk:
                     tools = (await sdk.list_tools()).tools
                     assert [tool.name for tool in tools] == [
-                        "list_nodes", "connect_node", "execute_command", "close_session", "set_switch_privilege"]
+                        "list_nodes", "connect_node", "execute_command", "close_session", "set_switch_privilege", "list_switch_command"]
                     assert tools[2].inputSchema["required"] == ["session_id", "command"]
                     found = await call(sdk, "list_nodes")
                     assert found["ok"] and found["data"]["nodes"][0]["os_type"] == os_type
@@ -709,4 +709,55 @@ def test_mixed_node_profiles_keep_negotiation_and_rejection_isolated(ssh_service
                         assert sim.requests == [(None, "vt100", (120, 40, 0, 0))]
                         assert sim.ssh.methods == ["password"]
         assert defaults() == original_defaults
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("os_type,cli_profile", [("ios", "ios"), ("vrp", "vrp"), ("vrp", "comware")])
+@pytest.mark.parametrize("filter_mode", ["blacklist", "whitelist"])
+def test_generic_wildcards_HTTP_execution_and_global_intersection(
+    ssh_service, http_service, os_type, cli_profile, filter_mode,
+):
+    async def scenario():
+        async with switch_server(ssh_service, os_type, cli_profile=cli_profile) as sim:
+            prefix = "show" if os_type == "ios" else "display"
+            document = sim.document()
+            rules = [f"{prefix} interface *", f"{prefix} arbitrary* * detail**"]
+            queries = [f"{prefix} interface", f"{prefix} interface Eth-Trunk1",
+                       f"{prefix} interface GigabitEthernet0/0/1 brief",
+                       f"{prefix} interface TenGigabitEthernet1/0/1",
+                       f"{prefix} arbitrary-query Eth-Trunk1 details"]
+            if os_type == "vrp":
+                for word, argument in (("vlan", "100"), ("ip", "interface brief"), ("arp", "all"),
+                                       ("mac-address", "dynamic"), ("stp", "brief"), ("eth-trunk", "1")):
+                    rules.append(f"display {word} *")
+                    queries.extend((f"display {word}", f"display {word} {argument}"))
+            document["switch_templates"]["basic"]["whitelist"] = rules
+            document["filter"] = ({"mode": "blacklist", "blacklist": ["blocked"]}
+                                  if filter_mode == "blacklist" else
+                                  {"mode": "whitelist", "whitelist": [f"{prefix} (?!.*blocked).*"]})
+            async with http_service(config=document, environ=sim.environment, listener_port=5002) as runtime:
+                async with switch_sdk(runtime) as sdk:
+                    connected = await call(sdk, "connect_node", name="edge")
+                    assert connected["ok"], connected
+                    sid = connected["data"]["session_id"]
+                    for count, query in enumerate(queries, 1):
+                        # The existing fixture responds to exactly this query with a known body.
+                        sim.query = query
+                        result = await call(sdk, "execute_command", session_id=sid, command=query)
+                        assert result["ok"], result
+                        assert result["data"]["stdout"] == f"模拟版本 {count}\nbody > # text"
+                    before = list(sim.commands)
+                    idle = runtime.runner.sessions._sessions[sid].idle_since
+                    for query in (f"{prefix} interface blocked", f"{prefix} interfaceXYZ",
+                                  f"{prefix} Interface Eth-Trunk1", f"{prefix} version",
+                                  f"{prefix} arbitrary-query details", f"{prefix} interface *",
+                                  f"{prefix} interface;reboot", f"{prefix} interface | include x",
+                                  f"{prefix} interface > file", f"{prefix} interface\nreboot",
+                                  f"{prefix} interface\x00", f"{prefix} interface\tbrief"):
+                        rejected = await call(sdk, "execute_command", session_id=sid, command=query)
+                        assert rejected["error"]["code"] == "COMMAND_REJECTED", rejected
+                    assert sim.commands == before == [sim.initialize, *queries]
+                    assert runtime.runner.sessions._sessions[sid].idle_since == idle
+                    assert (await call(sdk, "close_session", session_id=sid))["ok"]
+                    assert sim.commands == [sim.initialize, *queries, sim.exit]
     asyncio.run(scenario())

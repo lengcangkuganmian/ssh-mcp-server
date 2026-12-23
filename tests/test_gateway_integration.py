@@ -42,7 +42,7 @@ def test_two_tools_http_ssh_audit(ssh_service, http_service, tmp_path, keys, aut
                     async with streamable_http_client(runtime.url, http_client=client) as (read, write, _):
                         async with ClientSession(read, write) as session:
                             await session.initialize()
-                            assert [t.name for t in (await session.list_tools()).tools] == ["list_nodes", "connect_node", "execute_command", "close_session", "set_switch_privilege"]
+                            assert [t.name for t in (await session.list_tools()).tools] == ["list_nodes", "connect_node", "execute_command", "close_session", "set_switch_privilege", "list_switch_command"]
                             results = []
                             async def call(tool, args, error=None):
                                 response = await session.call_tool(tool, args)
@@ -397,7 +397,7 @@ def test_retired_tools_do_not_disturb_inflight_command(ssh_service, http_service
                         async with ClientSession(read, write) as session:
                             await session.initialize()
                             assert get_id() is None
-                            assert [t.name for t in (await session.list_tools()).tools] == ['list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege']
+                            assert [t.name for t in (await session.list_tools()).tools] == ['list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege', 'list_switch_command']
                             result = await session.call_tool('execute_command', {'session_id': sid, 'command': 'after'})
                             results.append(result.structuredContent)
                             assert result.structuredContent['data']['stdout'] == 'healthy'

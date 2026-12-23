@@ -1,6 +1,65 @@
 # 兼容性与验证记录
 
-当前四工具契约沿用文末 **TASK-012 四工具契约更新与待验证范围**；TASK-013 交付工作包开发证据及最新 **审查前独立验证与审查断言补强** 见 TASK-013 节。审查前独立验证为 1335 passed、0 failed、7 个原有平台 skip，离线新构建及双安装通过；审查后的定向补强为 22 passed。两者均不预先代替主 agent 后续对最终代码的全量/构建/双安装验收。历史各节中的“当前”“本次”仅指该节任务和执行时间，计数/产物/实测原样保留；TASK-011 两工具及更早文件传输步骤不再是当前操作说明。
+## 当前契约：五工具与交换机只读接入
+
+调用及配置见 [README](../README.md)。`list_nodes`、`connect_node`、`execute_command`、`close_session` 保留原参数；新增 `set_switch_privilege(session_id, enabled)`，只接收会话 ID 和严格布尔值。服务器（未标系统、Linux、Windows）仍使用无 PTY 的独立 `exec`，误调权限工具返回 `SWITCH_UNSUPPORTED`，不发远端命令。本轮不增加服务器真机覆盖。
+
+### 交互与版本查询
+
+`os_type` 描述 CLI 风格，不是固件鉴定。交换机每个 ID 独占 SSH 连接及持续 shell（`vt100`，120 列 × 40 行）。服务端自行确认初始视图、关闭本会话分页并等到原提示符返回，不猜模板、不改持久配置。下表的分页和退出命令均为内部动作，不是客户端可调用的查询。
+
+| 设备类别 | `os_type` / `cli_profile` | 初始视图 | 会话分页初始化 | 查询 / 正常退出 |
+| --- | --- | --- | --- | --- |
+| Cisco IOS | `ios` / `ios` | `名称>` 或 `名称#` | `terminal length 0` | `show version` / `exit` |
+| 原生 VRP、FutureMatrix、Huawei YunShan OS | `vrp` / `vrp` | `<名称>` | `screen-length 0 temporary` | `display version` / `quit` |
+| H3C Comware | `vrp` / `comware` | `<名称>` | `screen-length disable` | `display version` / `quit` |
+
+Comware 的 `% Screen-length configuration is disabled for current user.` 仅在分页初始化中按完整成功行识别。初始化失败不发 ID。查询成功返回 `stdout` 正文和 `exit_code: null`，不以短暂静默、孤立的 `>` 或 `#` 当作结束。裸 PTY 仍有边界限制：正文行与完整提示符恰好相同、后续分片尚未到达时，无法可靠区分二者。失步时丢弃会话，不自动应答、重连或重发。只有同步且空闲时才正常退出。
+
+### MCP 真机证据（仅限相应提交与获准目标）
+
+每个只读会话均通过正式 HTTP MCP 客户端发现、连接，在同一 ID 连续查询版本两次并正常关闭。各阶段有重复设备，不累加为独立设备总数。
+
+| 阶段 / 提交 | 通过范围 | 身份核验与限制 |
+| --- | --- | --- |
+| A · `87135d9` | FutureMatrix 原生 VRP，`standard` 1 台通过 | 经当次授权使用隔离库首次信任，未独立核实身份。 |
+| B · `44224dc` | 3 台、4 个组合通过：原生 VRP 和 YunShan 各 `standard`；同一旧 IOS 分别 `legacy-ctr`、`standard` | 原生 VRP 与 IOS 对照已有 OpenSSH 公钥及隔离信任库。YunShan 经当次授权比对历史 RSA 采集值，非带外核验。H3C 明确跳过，B 仅部分覆盖。 |
+| C · `8e32099` | 原生 VRP、YunShan、旧 IOS 各 1 台，均 `standard`，3 台通过 | 经当次授权首次信任，未独立核验。首次 VRP 退出后同步标志断言不当，改为退出前查同步、退出后查连接释放，单独获准补验通过。未回归权限、旧档或 H3C。 |
+
+B 和 C 中，原生 VRP 与旧 IOS 实际协商 AES-256-CTR，YunShan 为 AES-256-GCM。各次版本正文未见回显、提示符、分页残留或串流，验证了关闭、资源释放和审计脱敏。**只有 B** 在一台旧 IOS 上额外实测 `user → privileged → user`：服务端仅响应一次索密，两次 `changed: true`，恢复用户态；特权态未执行查询或配置。不是对 C 提交的权限实测，也不是对其他设备、命令或固件的保证。以上授权不延续至新的验证。
+
+### 连接档与未测范围
+
+`ssh_profile` 与终端模板无关。下列协商结果来自锁定的 AsyncSSH 2.24.1 本机回环（`tests/test_switch_profiles.py`），不是实机清单。节点配置的 `host_key_sha256` 与已有 `known_hosts` 任一冲突，都在密码认证前拒绝；不覆盖旧信任，不自动降档。
+
+| 节点档位 | 行为与回环结果 |
+| --- | --- |
+| `standard` | 不改库默认算法；默认模拟端协商 ChaCha20-Poly1305。未指定指纹沿用首次信任。 |
+| `legacy-ctr` | 必须逐节点配置经独立核实的指纹，仅将加密算法限制在默认范围内的 AES-CTR；默认模拟端协商 AES-256-CTR。 |
+| `legacy-cbc`、`legacy-kex` | 非标准档须有节点指纹；即使已配置，也在分配连接前报 `SSH_PROFILE_INCOMPATIBLE`，不发起网络动作。 |
+
+两个可用档在受限 IOS 模拟端均协商 `diffie-hellman-group14-sha1` / `aes128-ctr` / `hmac-sha1`；对仅 CBC、仅 group1 或仅截断 MAC 的模拟广告均在认证前以 `SSH_PROFILE_INCOMPATIBLE` 拒绝。历史采集有 2 台仅 CBC 且无 EtM 的 IOS、1 台仅 group1 且仅 CBC 的 IOS，以及 1 台仅 CBC 且无 EtM 的 H3C。按原广告这 4 台不兼容，未用新服务试连。H3C 曾协商 AES-128-CBC 不代表当前可连；仅 Web 管理的设备不能代替 SSH 验证。此前 TCP 拒绝目标未重试，其余未抽测设备也不推定通过。
+
+### 本地复验入口
+
+Windows / Python 3.14 下串行运行，确保开发端口 `127.0.0.1:5002` 空闲。只用回环模拟 SSH、临时凭据和独立工作目录，不读取部署清单。`tests/test_examples.py` 覆盖公开样例与 README 的服务器、IOS 调用；`tests/test_switch_*.py` 覆盖三种终端交互、权限、分片、并发、审计、超时及清理。故障注入和并发压力只在本地进行。
+
+```powershell
+uv sync --locked --python 3.14
+uv lock --check --python 3.14
+$work = New-Item -ItemType Directory -Path (Join-Path $env:TEMP (New-Guid).Guid)
+uv run --locked python -m pytest -q -rs --basetemp "$work\tests"
+uv build --out-dir "$work\dist"
+$wheel = (Get-Item "$work\dist\*.whl").FullName
+$sdist = (Get-Item "$work\dist\*.tar.gz").FullName
+uv run --locked python scripts\verify_artifacts.py --wheel $wheel --sdist $sdist --output-dir "$work\verify" --offline
+```
+
+`--offline` 要求本机已有依赖及构建缓存。验证脚本分别安装直接构建的 wheel 和由 sdist 重建的 wheel；核对 `result.json` 中两个环境的安装来源、CLI、五工具 HTTP、服务器 `exec`、模拟 IOS 终端与权限切换、审计和清理结果。回环证据不能替代实机验证。
+
+---
+
+**以下为历史记录。** “当前”“本次”仅指所在章节的任务和执行时间。早期文件传输、两工具、四工具说明及旧测试计数不代表现行契约。
 
 ## Windows 本地基线
 

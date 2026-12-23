@@ -17,12 +17,15 @@ class StartupCode(StrEnum):
 ErrorCode = Literal[
     "INVALID_ARGUMENT", "NODE_NOT_FOUND", "COMMAND_REJECTED",
     "SSH_CONNECT_FAILED", "SSH_AUTH_FAILED", "HOST_KEY_CHANGED",
+    "SSH_PROFILE_INCOMPATIBLE",
     "HOST_KEY_STORE_FAILED", "OPERATION_TIMEOUT", "OUTPUT_LIMIT_EXCEEDED",
     "REMOTE_EXIT_NONZERO", "EXECUTION_FAILED", "AUDIT_UNAVAILABLE",
-    "SERVICE_STOPPING", "INTERNAL_ERROR",
-    "SESSION_ID_REQUIRED", "SESSION_UNAVAILABLE", "SESSION_BUSY",
-    "SESSION_CLOSING", "SESSION_CLOSE_FAILED", "NODE_CAPACITY_EXCEEDED",
-    "NODE_CHANGED", "OPERATION_CANCELLED",
+    "SERVICE_STOPPING", "INTERNAL_ERROR", "SESSION_ID_REQUIRED",
+    "SESSION_UNAVAILABLE", "SESSION_BUSY", "SESSION_CLOSING",
+    "SESSION_CLOSE_FAILED", "NODE_CAPACITY_EXCEEDED", "NODE_CHANGED",
+    "OPERATION_CANCELLED", "SWITCH_UNSUPPORTED",
+    "SWITCH_INIT_FAILED", "SWITCH_DEVICE_ERROR", "SWITCH_DESYNCHRONIZED",
+    "SWITCH_PRIVILEGE_FAILED",
 ]
 
 _MESSAGES = {
@@ -64,6 +67,7 @@ _MESSAGES = {
     "COMMAND_REJECTED": "操作被策略拒绝。",
     "SSH_CONNECT_FAILED": "无法连接目标节点。",
     "SSH_AUTH_FAILED": "目标节点认证失败。",
+    "SSH_PROFILE_INCOMPATIBLE": "目标交换机 SSH 连接档或算法与安全基线不兼容。",
     "HOST_KEY_CHANGED": "目标节点主机密钥已变化。",
     "HOST_KEY_STORE_FAILED": "主机密钥状态无法保存。",
     "OPERATION_TIMEOUT": "操作超时。",
@@ -73,6 +77,11 @@ _MESSAGES = {
     "AUDIT_UNAVAILABLE": "操作日志不可用，操作未执行。",
     "SERVICE_STOPPING": "服务正在停止。",
     "INTERNAL_ERROR": "内部操作失败。",
+    "SWITCH_UNSUPPORTED": "交换机交互或连接档尚未实现。",
+    "SWITCH_INIT_FAILED": "交换机终端初始化失败。",
+    "SWITCH_DEVICE_ERROR": "交换机拒绝查询或返回设备错误。",
+    "SWITCH_PRIVILEGE_FAILED": "交换机权限切换失败。",
+    "SWITCH_DESYNCHRONIZED": "交换机终端失去同步；请显式重新连接。"
 }
 
 _FIELDS = frozenset(
@@ -84,7 +93,8 @@ _FIELDS = frozenset(
     "nodes username password private_key passphrase tags description "
     "os_type encoding value env config env_file token destination inventory_file "
     "max_sessions_per_connection max_connections_per_node session_idle_timeout_s "
-    "ssh_keepalive_interval_s".split()
+    "ssh_keepalive_interval_s ssh_profile host_key_sha256 enable_password template "
+    "switch_templates".split()
 )
 PUBLIC_CODES = frozenset(get_args(ErrorCode))
 

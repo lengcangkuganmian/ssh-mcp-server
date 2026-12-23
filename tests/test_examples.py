@@ -26,8 +26,11 @@ def test_example_config_inheritance(tmp_path, keys):
     key_dir.mkdir()
     shutil.copyfile(keys[1], key_dir / "EXAMPLE_KEY")
     env = tmp_path / ".env"
-    env.write_text("SSH_MCP_BEARER_TOKEN=TEST_TOKEN\nEXAMPLE_NODE_PASSWORD=TEST_PASSWORD\n"
-                   f"EXAMPLE_KEY_PASSPHRASE={FAKE_PASSPHRASE}\n", encoding="utf-8")
+    fake_environment = {'SSH_MCP_BEARER_TOKEN': 'TEST_TOKEN', 'EXAMPLE_NODE_PASSWORD': 'TEST_PASSWORD',
+                        'EXAMPLE_KEY_PASSPHRASE': FAKE_PASSPHRASE,
+                        **{name: 'TEST_ONLY_' + name for name in ('EXAMPLE_WINDOWS_PASSWORD', 'EXAMPLE_IOS_PASSWORD',
+                            'EXAMPLE_IOS_ENABLE_PASSWORD', 'EXAMPLE_VRP_PASSWORD')}}
+    env.write_text(''.join(f'{name}={value}\n' for name, value in fake_environment.items()), encoding='utf-8')
     snapshot = prepare(config, env, env_file_explicit=True, environ={})
     assert asdict(snapshot.limits) == limits
     # Every retired key is rejected by the real loader, not merely absent in the sample.
@@ -43,7 +46,7 @@ def test_example_config_inheritance(tmp_path, keys):
     raw_service.pop('limits')
     config.write_text(json.dumps(raw_service), encoding='utf-8')
     assert asdict(prepare(config, env, env_file_explicit=True, environ={}).limits) == limits
-    key, password, windows = snapshot.nodes
+    key, password, windows, ios, vrp, h3c = snapshot.nodes
     assert key.tags == ("example", "linux") and key.private_key is not None
     assert password.tags == () and password.private_key is None and password.passphrase is None
     assert password.password == "TEST_PASSWORD"
@@ -56,7 +59,22 @@ def test_example_config_inheritance(tmp_path, keys):
     assert key.encoding == password.encoding == 'utf-8' and windows.encoding == 'gbk'
     assert windows.tags == () and windows.passphrase is None
     raw = json.loads((tmp_path / "config.inventory.json").read_text(encoding="utf-8"))
-    assert raw["groups"][1]["defaults"]["password"]["value"].startswith("REPLACE_ME_")
+    assert raw['groups'][1]['defaults']['password'] == {'env': 'EXAMPLE_WINDOWS_PASSWORD'}
+    assert windows.password == fake_environment['EXAMPLE_WINDOWS_PASSWORD']
+    assert [node.name for node in (ios, vrp, h3c)] == ['example-ios-node', 'example-vrp-node', 'example-h3c-node']
+    for node, template, profile, query in ((ios, 'ios-basic', 'ios', 'show version'),
+            (vrp, 'vrp-basic', 'vrp', 'display version'), (h3c, 'h3c-basic', 'comware', 'display version')):
+        assert node.template.name == template and node.template.cli_profile == profile
+        assert node.template.whitelist == (query,) and node.os_type == node.template.os_type
+        assert node.private_key is node.passphrase is None and node.ssh_profile == 'standard'
+    assert ios.password == fake_environment['EXAMPLE_IOS_PASSWORD']
+    assert ios.enable_password == fake_environment['EXAMPLE_IOS_ENABLE_PASSWORD']
+    assert vrp.password == h3c.password == fake_environment['EXAMPLE_VRP_PASSWORD']
+    assert vrp.group == h3c.group == 'example-vrp' and vrp.enable_password is h3c.enable_password is None
+    assert raw['groups'][3]['defaults']['template'] == 'vrp-basic'
+    assert raw['groups'][3]['nodes'][1]['template'] == 'h3c-basic'
+    assert set(raw_service['switch_templates']) == {'ios-basic', 'vrp-basic', 'h3c-basic'}
+    assert set(fake_environment.values()) <= set(snapshot.known_secrets)
     assert all(line.split("=", 1)[1].startswith("REPLACE_ME_") for line in
                (ROOT / ".env.example").read_text(encoding="utf-8").splitlines() if line and not line.startswith("#"))
 
@@ -102,7 +120,7 @@ def test_example_client_real_http(http_service, monkeypatch, capsys, empty):
                 await application(scope, receive, checked)
             return wrapper
         monkeypatch.setattr(McpAdapter, 'asgi', observed)
-        async with http_service(config=config) as runtime:
+        async with http_service(config=config, listener_port=5002) as runtime:
             monkeypatch.setenv("SSH_MCP_BEARER_TOKEN", FAKE_TOKEN)
             monkeypatch.setenv("SSH_MCP_URL", runtime.url)
             await module.main()
@@ -116,7 +134,7 @@ def test_example_client_real_http(http_service, monkeypatch, capsys, empty):
     asyncio.run(scenario())
     captured = capsys.readouterr()
     lines = captured.out.strip().splitlines()
-    assert lines[0] == 'Tools: list_nodes, connect_node, execute_command, close_session'
+    assert lines[0] == 'Tools: list_nodes, connect_node, execute_command, close_session, set_switch_privilege'
     envelope = ast.literal_eval('\n'.join(lines[1:]))
     assert set(envelope) == {"ok", "operation_id", "data", "error", "audit_warning"}
     assert envelope["ok"] is True and envelope["error"] is None and envelope["audit_warning"] is False
@@ -143,7 +161,7 @@ def test_readme_four_tool_snippet_real_http(http_service, ssh_service, fail_afte
     from conftest import FAKE_PASSWORD, FAKE_TOKEN
 
     blocks = re.findall(r'^```json\n(.*?)^```', (ROOT / 'README.md').read_text(encoding='utf-8'), re.M | re.S)
-    snippets = [block for block in blocks if '"connect_node"' in block]
+    snippets = [block for block in blocks if '"connect_node"' in block and '"set_switch_privilege"' not in block]
     assert len(snippets) == 1
     requests = [json.loads(line) for line in snippets[0].splitlines()]
     assert [request['name'] for request in requests] == [
@@ -179,7 +197,7 @@ def test_readme_four_tool_snippet_real_http(http_service, ssh_service, fail_afte
             config = {'groups': [{'name': 'example-group', 'nodes': [{'name': 'example-node', 'host': '127.0.0.1',
                       'port': ssh.port, 'username': 'TEST_ONLY_USER', 'password': {'value': FAKE_PASSWORD}}]}],
                       'filter': {'mode': 'whitelist', 'whitelist': ['pwd']}}
-            async with http_service(config=config) as runtime:
+            async with http_service(config=config, listener_port=5002) as runtime:
                 async with httpx.AsyncClient(headers={'Authorization': 'Bearer ' + FAKE_TOKEN}, trust_env=False) as client:
                     async with streamable_http_client(runtime.url, http_client=client) as (read, write, get_id):
                         async with ClientSession(read, write) as session:
@@ -233,4 +251,92 @@ def test_readme_four_tool_snippet_real_http(http_service, ssh_service, fail_afte
             assert all(row['session_ref'] == reference for row in selected if row['tool'] in {'execute_command', 'close_session'})
             if session_id in json.dumps(rows):
                 raise AssertionError('README audit contains a raw logical ID')
+    asyncio.run(scenario())
+
+
+@pytest.mark.http_integration
+@pytest.mark.ssh_integration
+def test_readme_switch_snippet_real_http(http_service, ssh_service):
+    """Execute the independent switch JSON block, including real mode changes."""
+    import asyncio
+    import hashlib
+    import uuid
+    from switch_support import switch_sdk, switch_server
+
+    blocks = re.findall(r'^```json\n(.*?)^```', (ROOT / 'README.md').read_text(encoding='utf-8'), re.M | re.S)
+    snippets = [block for block in blocks if '"connect_node"' in block and '"set_switch_privilege"' in block]
+    assert len(snippets) == 1
+    requests = [json.loads(line) for line in snippets[0].splitlines()]
+    assert requests == [
+        {'name': 'list_nodes', 'arguments': {}},
+        {'name': 'connect_node', 'arguments': {'name': 'example-ios-node'}},
+        {'name': 'execute_command', 'arguments': {'session_id': '<returned-session-id>', 'command': 'show version'}},
+        {'name': 'set_switch_privilege', 'arguments': {'session_id': '<returned-session-id>', 'enabled': True}},
+        {'name': 'set_switch_privilege', 'arguments': {'session_id': '<returned-session-id>', 'enabled': False}},
+        {'name': 'close_session', 'arguments': {'session_id': '<returned-session-id>'}},
+    ]
+
+    async def scenario():
+        async with switch_server(ssh_service, enable_configured=True) as sim:
+            document = sim.document()
+            document['groups'][0]['nodes'][0]['name'] = 'example-ios-node'
+            async with http_service(config=document, environ=sim.environment, listener_port=5002) as runtime:
+                manager = runtime.runner.sessions
+                sid = None
+                async with switch_sdk(runtime) as sdk:
+                    assert [tool.name for tool in (await sdk.list_tools()).tools] == [
+                        'list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege']
+                    try:
+                        for request in requests:
+                            arguments = dict(request['arguments'])
+                            if 'session_id' in arguments:
+                                arguments['session_id'] = sid
+                            result = await sdk.call_tool(request['name'], arguments)
+                            payload = result.structuredContent
+                            assert json.loads(result.content[0].text) == payload
+                            assert set(payload) == {'ok', 'operation_id', 'data', 'error', 'audit_warning'}
+                            assert payload['ok'] is True and result.isError is False
+                            assert payload['error'] is None and payload['audit_warning'] is False
+                            assert str(uuid.UUID(payload['operation_id'])) == payload['operation_id']
+                            data = payload['data']
+                            if request['name'] == 'list_nodes':
+                                assert [node['name'] for node in data['nodes']] == ['example-ios-node']
+                            elif request['name'] == 'connect_node':
+                                sid = data['session_id']
+                                physical = manager._sessions[sid].physical
+                                assert data['mode'] == physical.transport.switch_cli.mode == 'user'
+                            elif request['name'] == 'execute_command':
+                                assert type(data['duration_ms']) is int and data['duration_ms'] >= 0
+                                assert {key: value for key, value in data.items() if key != 'duration_ms'} == {
+                                    'stdout': '模拟版本 1\nbody > # text', 'stderr': '', 'exit_code': None,
+                                    'timed_out': False, 'output_limited': False, 'remote_process_may_continue': True}
+                            elif request['name'] == 'set_switch_privilege':
+                                mode = 'privileged' if arguments['enabled'] else 'user'
+                                assert data == {'mode': mode, 'changed': True, 'reason': None}
+                                assert physical.transport.switch_cli.mode == mode
+                            else:
+                                assert data == {'session_id': sid, 'closed': True}
+                    finally:
+                        if sid in manager._sessions:
+                            await sdk.call_tool('close_session', {'session_id': sid})
+                assert sim.commands == [sim.initialize, sim.query, 'enable', 'disable', sim.exit]
+                assert sim.credentials == [sim.enable_password] and sim.exited.is_set()
+                assert len(sim.requests) == 1 and sim.requests[0][0] is None and sim.requests[0][1]
+                await asyncio.wait_for(sim.ssh.connections[0].wait_closed(), 5)
+                assert sim.ssh.connections[0].is_closed()
+                assert not manager._sessions and not any(pool.physicals for pool in manager._pools.values())
+                assert not physical.ids and not physical.reservations and physical.close_task.done()
+                assert not runtime.runner._active and not runtime.runner._admissions
+            assert not manager._tasks
+            rows = [json.loads(line) for line in runtime.snapshot.logging.path.read_text(encoding='utf-8').splitlines()]
+            operations = [row for row in rows if row.get('tool')]
+            assert [row['tool'] for row in operations] == [request['name'] for request in requests for _ in range(2)]
+            assert [row['event'] for row in operations] == ['started', 'finished'] * len(requests)
+            assert all(row['success'] is True for row in operations if row['event'] == 'finished')
+            reference = hashlib.sha256(sid.encode()).hexdigest()
+            assert all(row['session_ref'] == reference for row in operations
+                       if row['tool'] in {'execute_command', 'set_switch_privilege', 'close_session'})
+            evidence = json.dumps(rows)
+            assert all(secret not in evidence for secret in (sid, sim.enable_password, sim.password, sim.token,
+                       'Password:', 'PRIVATE_LOGIN_BANNER', '模拟版本'))
     asyncio.run(scenario())

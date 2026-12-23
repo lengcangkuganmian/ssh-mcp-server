@@ -59,14 +59,13 @@ class FilterPolicy:
 
 
 @dataclass(frozen=True, slots=True)
-class LoggingConfig:
-    """Resolved log settings."""
+class SwitchTemplate:
+    """Startup-frozen switch CLI template."""
 
-    path: Path
-    max_bytes: int
-    backup_count: int
-    redact_patterns: tuple[str, ...]
-    destination: Literal["file", "console", "both"] = "file"
+    name: str
+    os_type: Literal["ios", "vrp"]
+    cli_profile: Literal["ios", "vrp", "comware"]
+    whitelist: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -80,12 +79,16 @@ class ResolvedNode:
     username: str
     tags: tuple[str, ...]
     description: str
-    os_type: Literal["linux", "windows"] | None
+    os_type: Literal["linux", "windows", "ios", "vrp"] | None
     encoding: str
     password: str | None = field(repr=False)
     private_key: Path | None = field(repr=False)
     passphrase: str | None = field(repr=False)
     private_key_bytes: bytes | None = field(repr=False)
+    template: SwitchTemplate | None = None
+    ssh_profile: Literal["standard", "legacy-ctr", "legacy-cbc", "legacy-kex"] = "standard"
+    host_key_sha256: str | None = field(default=None, repr=False)
+    enable_password: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -99,15 +102,24 @@ class InventorySource:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class InventoryBootstrap:
-    """Independent environment snapshot and digest of the parsed bytes."""
+    """Independent environment, template snapshot and source digest."""
 
     source: InventorySource
     environment: Mapping[str, str]
     group_names: tuple[str, ...]
     known_secrets: tuple[str, ...]
     source_digest: bytes
+    switch_templates: Mapping[str, SwitchTemplate] = field(default_factory=dict, repr=False)
 
+@dataclass(frozen=True, slots=True)
+class LoggingConfig:
+    """Resolved log settings."""
 
+    path: Path
+    max_bytes: int
+    backup_count: int
+    redact_patterns: tuple[str, ...]
+    destination: Literal["file", "console", "both"] = "file"
 @dataclass(frozen=True, slots=True, repr=False)
 class InventoryCandidate:
     """Fully validated inventory, without mutable input models."""
@@ -172,7 +184,7 @@ class PublicNode(StrictModel):
     group: str
     tags: tuple[str, ...]
     description: str
-    os_type: Literal["linux", "windows"] | None = None
+    os_type: Literal["linux", "windows", "ios", "vrp"] | None = None
 
     @field_validator("name", "group")
     @classmethod
@@ -241,6 +253,16 @@ class ConnectNodeData(StrictModel):
     session_id: str = Field(min_length=1, max_length=128)
     name: str
     idle_timeout_s: float
+    mode: Literal["user", "privileged"] | None = None
+    query_mode: Literal["whitelist"] | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        value = handler(self)
+        if self.mode is None:
+            value.pop("mode", None)
+            value.pop("query_mode", None)
+        return value
 
 
 class CloseSessionInput(StrictModel):
@@ -253,6 +275,25 @@ class CloseSessionInput(StrictModel):
 class CloseSessionData(StrictModel):
     session_id: str = Field(min_length=1, max_length=128)
     closed: bool
+
+
+class SetSwitchPrivilegeInput(StrictModel):
+    """Only an opaque ID and an explicit direction may cross the MCP boundary."""
+
+    session_id: str = Field(min_length=1, max_length=128)
+    enabled: bool
+
+
+class SetSwitchPrivilegeData(StrictModel):
+    mode: Literal["user", "privileged"]
+    changed: bool
+    reason: Literal["already_in_mode", "not_configured", "not_applicable"] | None
+
+    @model_validator(mode="after")
+    def consistent(self):
+        if self.changed != (self.reason is None):
+            raise ValueError("inconsistent privilege result")
+        return self
 
 
 class ExecuteCommandInput(StrictModel):

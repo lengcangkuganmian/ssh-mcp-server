@@ -31,11 +31,40 @@
       "defaults": {
         "host": "windows.example.invalid",
         "username": "EXAMPLE_USER",
-        "password": {"value": "REPLACE_ME_EXAMPLE_PASSWORD"},
+        "password": {"env": "EXAMPLE_WINDOWS_PASSWORD"},
         "os_type": "windows",
         "encoding": "gbk"
       },
       "nodes": [{"name": "example-windows-node"}]
+    },
+    {
+      "name": "example-ios",
+      "defaults": {
+        "username": "EXAMPLE_USER",
+        "password": {"env": "EXAMPLE_IOS_PASSWORD"},
+        "os_type": "ios",
+        "template": "ios-basic"
+      },
+      "nodes": [
+        {
+          "name": "example-ios-node",
+          "host": "ios.example.invalid",
+          "enable_password": {"env": "EXAMPLE_IOS_ENABLE_PASSWORD"}
+        }
+      ]
+    },
+    {
+      "name": "example-vrp",
+      "defaults": {
+        "username": "EXAMPLE_USER",
+        "password": {"env": "EXAMPLE_VRP_PASSWORD"},
+        "os_type": "vrp",
+        "template": "vrp-basic"
+      },
+      "nodes": [
+        {"name": "example-vrp-node", "host": "vrp.example.invalid"},
+        {"name": "example-h3c-node", "host": "h3c.example.invalid", "template": "h3c-basic"}
+      ]
     }
   ]
 }

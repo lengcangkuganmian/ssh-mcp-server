@@ -20,7 +20,7 @@ from conftest import FAKE_TOKEN
 from inventory_support import settle_manager
 from test_http_integration import EMPTY_LIST_GUIDANCE, protocol_headers
 
-TOOLS = ('list_nodes', 'connect_node', 'execute_command', 'close_session')
+TOOLS = ('list_nodes', 'connect_node', 'execute_command', 'close_session', 'set_switch_privilege')
 TARGETS = ('file', 'console', 'both-file', 'both-console')
 
 
@@ -385,7 +385,8 @@ async def assert_gate(client, runtime, session_id, seen, connections):
     before = len(seen), len(connections)
     for tool, args in [('list_nodes', {}), ('connect_node', {'name': 'node'}),
             ('execute_command', {'session_id': session_id, 'command': 'never'}),
-            ('close_session', {'session_id': session_id, 'force': True})]:
+            ('close_session', {'session_id': session_id, 'force': True}),
+            ('set_switch_privilege', {'session_id': session_id, 'enabled': True})]:
         result = await raw_call(client, runtime.url, tool, args, 'AUDIT_UNAVAILABLE')
         assert result['data'] is None and not result['audit_warning']
     assert before == (len(seen), len(connections))

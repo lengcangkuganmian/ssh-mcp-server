@@ -26,6 +26,7 @@ from ssh_mcp_server.models import (
     CommandData, ConfigSnapshot, ExecuteCommandInput, ListNodesData, ListNodesInput,
     SecurityRecord, ToolResult, ConnectNodeInput, ConnectNodeData,
     CloseSessionInput, CloseSessionData, InvocationBinding, InventoryGeneration,
+    SetSwitchPrivilegeInput, SetSwitchPrivilegeData,
 )
 from ssh_mcp_server.operations import OperationOutcome, OperationRunner
 
@@ -97,7 +98,9 @@ class McpAdapter:
             ),
         )
         self.command_tool = types.Tool(
-            name="execute_command", description="使用显式 session_id，在独立无 PTY exec 通道执行原始命令。",
+            name="execute_command", description=("使用显式 session_id 执行命令；服务器使用独立无 PTY exec。"
+                "IOS/VRP 使用持续终端，仅接受全局策略和模板同时允许的单条只读查询；"
+                "交换机仅返回查询正文，exit_code 为 null，失步后需显式重新连接。"),
             inputSchema={"type": "object", "additionalProperties": False,
                          "required": ["session_id", "command"], "properties": {
                              "session_id": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -108,19 +111,32 @@ class McpAdapter:
         self.connect_tool = types.Tool(
             name="connect_node", description=(
                 "显式连接配置节点并创建新的逻辑 session_id。name 必须取自 list_nodes 返回结果，"
-                "节点名全局唯一，不需要 group；不能用 host/item 替代 name。"),
+                "节点名全局唯一，不需要 group；不能用 host/item 替代 name。"
+                "交换机在 PTY 分页初始化成功后发放独占 ID，另返回当前 mode 和 query_mode:whitelist。"),
             inputSchema={"type": "object", "additionalProperties": False,
                          "required": ["name"], "properties": {
                              "name": {"type": "string", "minLength": 1, "maxLength": 128,
                                       "description": "取自 list_nodes 返回结果的全局唯一节点名；不需要 group，不能用 host/item 替代。"}}},
             outputSchema=ToolResult[ConnectNodeData].model_json_schema())
         self.close_tool = types.Tool(
-            name="close_session", description="关闭逻辑 ID；force 局部取消该 ID 的在途命令，远端结果可能未知。",
+            name="close_session", description=("关闭逻辑 ID；交换机在同步且空闲时正常退出。"
+                "force 局部取消该 ID 的在途命令，失步交换机直接废弃连接，远端结果可能未知。"),
             inputSchema={"type": "object", "additionalProperties": False,
                          "required": ["session_id"], "properties": {
                              "session_id": {"type": "string", "minLength": 1, "maxLength": 128},
                              "force": {"type": "boolean", "default": False}}},
             outputSchema=ToolResult[CloseSessionData].model_json_schema())
+        self.privilege_tool = types.Tool(
+            name="set_switch_privilege", description=(
+                "仅使用 session_id 和严格布尔 enabled 切换本 ID 的 IOS 用户/特权视图。"
+                "凭据由服务端管理，客户端不得提交密码或命令；不改变查询白名单。"
+                "已在目标态、未配置提权或 VRP 不适用时不发送输入，返回实际 mode 和 reason。"
+                "服务器会话拒绝调用；失败不重试，失步后需显式重新连接。"),
+            inputSchema={"type": "object", "additionalProperties": False,
+                         "required": ["session_id", "enabled"], "properties": {
+                             "session_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                             "enabled": {"type": "boolean"}}},
+            outputSchema=ToolResult[SetSwitchPrivilegeData].model_json_schema())
         self.server.request_handlers[types.ListToolsRequest] = self._list_tools
         self.server.request_handlers[types.CallToolRequest] = self._call_tool
         for kind, handler in tuple(self.server.request_handlers.items()):
@@ -164,7 +180,7 @@ class McpAdapter:
 
     async def _list_tools(self, request: types.ListToolsRequest) -> types.ServerResult:
         return types.ServerResult(types.ListToolsResult(tools=[
-            self.tool, self.connect_tool, self.command_tool, self.close_tool]))
+            self.tool, self.connect_tool, self.command_tool, self.close_tool, self.privilege_tool]))
 
     async def _call_tool(self, request: types.CallToolRequest) -> types.ServerResult:
         """Every tools/call business and serialization failure stays in its envelope."""
@@ -194,19 +210,21 @@ class McpAdapter:
     async def _dispatch_tool(self, request):
         params, safe_inputs = request.params, {}
         name, args = params.name, request.params.arguments or {}
-        known = {"list_nodes", "connect_node", "execute_command", "close_session"}
+        known = {"list_nodes", "connect_node", "execute_command", "close_session", "set_switch_privilege"}
         tool_name = name if name in known else "unknown"
         models = {"list_nodes": ListNodesInput, "connect_node": ConnectNodeInput,
-                  "execute_command": ExecuteCommandInput, "close_session": CloseSessionInput}
+                  "execute_command": ExecuteCommandInput, "close_session": CloseSessionInput,
+                  "set_switch_privilege": SetSwitchPrivilegeInput}
         data_models = {"list_nodes": ListNodesData, "connect_node": ConnectNodeData,
-                       "execute_command": CommandData, "close_session": CloseSessionData}
+                       "execute_command": CommandData, "close_session": CloseSessionData,
+                       "set_switch_privilege": SetSwitchPrivilegeData}
         parsed = admission = None
         sessions = self.runner.sessions
 
         async def prepare(context):
             nonlocal parsed, admission
             # Missing ID has priority over legacy name, task extras and command shape.
-            if name in {"execute_command", "close_session"}:
+            if name in {"execute_command", "close_session", "set_switch_privilege"}:
                 if "session_id" not in args:
                     raise OperationError("SESSION_ID_REQUIRED")
                 if type(args["session_id"]) is not str:
@@ -219,12 +237,14 @@ class McpAdapter:
                 parsed = models[name].model_validate(args)
             except ValidationError:
                 raise OperationError("INVALID_ARGUMENT") from None
-            for key in ("name", "group", "tags", "command"):
+            for key in ("name", "group", "tags"):
                 value = getattr(parsed, key, None)
                 if value is not None:
                     safe_inputs[key] = list(value) if key == "tags" else value
             if name == "close_session":
                 context.force = parsed.force
+            if name == "set_switch_privilege":
+                safe_inputs["enabled"] = parsed.enabled
             def generation():
                 return (self.runner.registry.current if self.runner.registry is not None else
                         sessions.generation() if sessions is not None else
@@ -239,8 +259,15 @@ class McpAdapter:
                 raise OperationError("INTERNAL_ERROR")
             elif name == "connect_node":
                 admission = await sessions.reserve_connect(generation, parsed.name, context)
-            elif name == "execute_command":
-                admission = await sessions.reserve_execute(parsed.session_id, context, generation)
+            elif name in {"execute_command", "set_switch_privilege"}:
+                try:
+                    admission = await sessions.reserve_execute(parsed.session_id, context, generation)
+                finally:
+                    # Unknown IDs and switch dialogue must never enter command audit.
+                    binding = context.binding
+                    if (name == "execute_command" and binding is not None and binding.node is not None
+                            and binding.node.os_type not in {"ios", "vrp"}):
+                        safe_inputs["command"] = parsed.command
             else:
                 admission = await sessions.reserve_close(parsed.session_id, parsed.force, context, generation)
             return admission
@@ -255,6 +282,8 @@ class McpAdapter:
                 return OperationOutcome(data=await sessions.activate_connect(admission))
             if name == "close_session":
                 return OperationOutcome(data=await sessions.activate_close(admission))
+            if name == "set_switch_privilege":
+                return await self.commands.execute(admission, enabled=parsed.enabled)
             return await self.commands.execute(admission, parsed.command)
 
         async def finalize(context, token, outcome):
@@ -268,10 +297,11 @@ class McpAdapter:
 
         timeout = {"connect_node": self.snapshot.limits.connect_timeout_s,
                    "execute_command": self.snapshot.limits.command_timeout_s,
+                   "set_switch_privilege": self.snapshot.limits.command_timeout_s,
                    "close_session": self.snapshot.limits.shutdown_grace_s}.get(name)
         envelope = await self.runner.run(tool_name, {
             "list_nodes": "list", "connect_node": "connect", "execute_command": "execute",
-            "close_session": "close"}.get(name, "unknown"), safe_inputs, invoke,
+            "close_session": "close", "set_switch_privilege": "privilege"}.get(name, "unknown"), safe_inputs, invoke,
             timeout_s=timeout, prepare=prepare, finalize=finalize)
         return envelope, ToolResult[data_models.get(name, ListNodesData)]
 

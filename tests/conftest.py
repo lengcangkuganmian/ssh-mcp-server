@@ -189,7 +189,9 @@ def ssh_service(isolated):
     @asynccontextmanager
     async def running(*, host_key=None, user_key=None, password=FAKE_PASSWORD,
                       accept_key=True, none_auth=False, auth_gate=None, blackhole=False,
-                      process_factory=None, password_source=None):
+                      process_factory=None, password_source=None,
+                      encoding="utf-8", line_editor=True, connection_hook=None,
+                      kex_algs=(), encryption_algs=(), mac_algs=()):
         host_key = host_key or asyncssh.generate_private_key("ssh-ed25519")
         connections, methods, users, handlers = [], [], [], set()
         auth_entered = asyncio.Event()
@@ -198,6 +200,8 @@ def ssh_service(isolated):
         class TestServer(asyncssh.SSHServer):
             def connection_made(self, conn):
                 connections.append(conn)
+                if connection_hook is not None:
+                    connection_hook(conn)
                 accepted.set()
 
             def begin_auth(self, username):
@@ -243,6 +247,8 @@ def ssh_service(isolated):
                 listener = await asyncssh.listen(
                     "127.0.0.1", 0, config=None, server_factory=TestServer,
                     server_host_keys=[host_key], process_factory=process_factory,
+                    encoding=encoding, line_editor=line_editor,
+                    kex_algs=kex_algs, encryption_algs=encryption_algs, mac_algs=mac_algs,
                 )
                 port = listener.get_port()
         finally:
@@ -335,7 +341,7 @@ def http_service(load, document, tmp_path, monkeypatch, isolated, environment):
 
     @asynccontextmanager
     async def running(*, origins=(), config=None, config_path=None, env_file=None,
-                      environ=None, preserve_runtime_paths=False):
+                      environ=None, preserve_runtime_paths=False, listener_port=0):
         nonlocal run_number
         run_number += 1
         if config_path is not None:
@@ -344,12 +350,14 @@ def http_service(load, document, tmp_path, monkeypatch, isolated, environment):
             snapshot = app.prepare(config_path, env_file, env_file_explicit=True,
                                    environ=environment if environ is None else environ)
         else:
-            snapshot = load(document if config is None else config)
+            snapshot = load(document if config is None else config, env=environ)
         policy = isolated if isinstance(isolated, _SSHNetworkPolicy) else None
         token = policy.listener.set(True) if policy else None
         try:
+            if policy and listener_port:
+                policy.endpoints.add(("127.0.0.1", listener_port))
             with socket.socket() as probe:
-                probe.bind(("127.0.0.1", 0))
+                probe.bind(("127.0.0.1", listener_port))
                 port = probe.getsockname()[1]
             if policy:
                 policy.endpoints.add(("127.0.0.1", port))

@@ -231,3 +231,24 @@ def test_audit_only_accepts_fixed_records_and_input_projection(tmp_path):
             await sink.append(record("started", {"stdout": "SENTINEL"}))
         assert not sink.path.exists()
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('inputs', [{}, {'enabled': True}, {'enabled': False}])
+def test_privilege_audit_allows_only_boolean_direction(tmp_path, inputs):
+    from dataclasses import replace
+    sink = JsonlAuditSink(tmp_path / 'privilege.jsonl', 10000, 1, Redactor((), ()))
+    safe = sink._sanitize(replace(record('started', inputs), tool='set_switch_privilege', operation='privilege'))
+    assert safe['inputs'] == inputs
+
+
+@pytest.mark.parametrize('inputs', [
+    {'enabled': 1}, {'enabled': 'true'}, {'enabled': None}, {'enabled': []},
+    {'command': 'PRIVATE_INPUT'}, {'password': 'PRIVATE_INPUT'}, {'name': 'PRIVATE_INPUT'},
+    {'session_id': 'PRIVATE_INPUT'}, {'enabled': True, 'force': False},
+])
+def test_privilege_audit_rejects_dialogue_ID_and_nonboolean_direction(tmp_path, inputs):
+    from dataclasses import replace
+    sink = JsonlAuditSink(tmp_path / 'privilege.jsonl', 10000, 1, Redactor((), ()))
+    with pytest.raises(ValueError) as failure:
+        sink._sanitize(replace(record('started', inputs), tool='set_switch_privilege', operation='privilege'))
+    assert 'PRIVATE_INPUT' not in str(failure.value)
